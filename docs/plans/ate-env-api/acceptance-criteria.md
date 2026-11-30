@@ -11,10 +11,10 @@ grace. `AE-6` to `AE-10` (`ListEnvironments` and `Environment.create_time`, part
 by [469f18a](https://github.com/gke-labs/env-rl/commit/469f18a0697c7e3818961bc84a1b1f33434fc05e).
 `AE-11` (the atespaces that `ListEnvironments` reads, #32) is met by #33. `WF-9` to `WF-13` (pooled
 router connections, reactive wake, and `StartProcess` `request_id` deduplication) are met by #371.
-`WF-14` (a process reported as exited holds no concurrency slot, #25) is met by #42. Every criterion
-in this file is scoped to the Go `ate-env-api` server (with `WF-13` and `WF-14` also covering
-`guest/process` in `ate-env-guest`) and names the tests that check it on every pull request in the
-Go job (`go test -race ./...`).
+`WF-14` (a process reported as exited holds no concurrency slot, #25) is met by #42. `AE-12` and
+`AE-13` (`ForkEnvironment`) are met by #70. Every criterion in this file is scoped to the Go
+`ate-env-api` server (with `WF-13` and `WF-14` also covering `guest/process` in `ate-env-guest`) and
+names the tests that check it on every pull request in the Go job (`go test -race ./...`).
 
 ## Derived image templates
 
@@ -108,6 +108,27 @@ these criteria.
 | AE-9  | With `statuses`, a page holds only the environments of the page read from Substrate whose status is in the set, and `next_page_token` is unchanged by the filter. Thus a page can be shorter than `page_size`, or empty with a token. Empty `statuses` keeps all. `ENVIRONMENT_STATUS_PAUSED` selects the environments `GetEnvironment` reports as paused. A value outside `EnvironmentStatus` is `InvalidArgument`, and no list call reaches Substrate.                                                                                                                         | met by [469f18a](https://github.com/gke-labs/env-rl/commit/469f18a0697c7e3818961bc84a1b1f33434fc05e) | `TestListEnvironmentsStatusFilter`                                            |
 | AE-10 | `Environment.create_time` equals the actor's `metadata.create_time` in the responses of `CreateEnvironment`, `GetEnvironment` and `ListEnvironments`.                                                                                                                                                                                                                                                                                                                                                                                                                            | met by [469f18a](https://github.com/gke-labs/env-rl/commit/469f18a0697c7e3818961bc84a1b1f33434fc05e) | `TestEnvironmentCreateTime`                                                   |
 | AE-11 | `ListEnvironments` reads only the atespaces that `-list-environments-atespaces` names: `DefaultAtespace` alone by default, and `*` means any. A request for another atespace is `PermissionDenied`, and no list call reaches Substrate, whatever the other fields of the request are. `DefaultAtespace` is not implied: when the flag does not name it, a request with an empty `atespace` is refused too. An empty flag value, `*` next to a name, or a name that is not a DNS label, is an error at startup.                                                                   | met by #33                                                                                           | `TestListEnvironmentsAtespaceScope`, `TestAtespacesFlag`                      |
+
+## Forking an environment
+
+### Scope
+
+`ForkEnvironment` copies one environment `count` times, for search and group rollouts that branch
+from one state (`ForkEnvironment` in
+[internal/apiservice/fork.go](../../../internal/apiservice/fork.go)). It suspends the source with
+`SuspendLocal`, tags its snapshot with Substrate's `CreateTag`, and creates each copy with
+`CreateActor` and `source_tag` set to the tag, under the source's template. The tag stays after a
+fork that succeeds, because Substrate's `DeleteTag` makes a copy that has not suspended since
+unrecoverable. Removing such tags is not in these criteria. Copies get no labels, no deadline and no
+egress policy (the request has none of them, and the source's stay with the source), thus Substrate
+denies all egress from a copy.
+
+### Criteria
+
+| ID    | Criterion                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               | Status     | Tests                                                                                                                                                                                                                                |
+| ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| AE-12 | `ForkEnvironment` suspends the source locally, creates one tag of its snapshot, and creates `count` copies (1 to `MaxForkCount`, 64) in the source's atespace with `source_tag` set to that tag, the source's template, and the request's worker selector or else the source's. It returns the copies in the order of `ids`, or of `i` for `<id_prefix>-<i>`, and the tag. A count outside the range, ids that do not match the count or repeat, ids with `id_prefix`, or an id, given or generated, that is not a k8s short name (`shortName`, at most 63 characters) are `InvalidArgument` before any suspend or tag. A missing source is `NotFound`. | met by #70 | `TestForkEnvironment`, `TestForkEnvironmentRejects`, `TestFork`, `TestForkCommand`, `test_fork`                                                                                                                                      |
+| AE-13 | When a copy fails, the copies created are deleted, then the tag, and the error is returned. A copy whose create was cut off is deleted only when the fork's tag seeded it, thus an environment that held the id stays. A source that cannot be suspended, or a tag that fails, leaves no copy and no tag (a cut-off tag is deleted). A delete that fails, or a copy without a uid, is logged and leaves that copy and the tag. The copies are deleted 16 at a time.                                                                                                                                                                                     | met by #70 | `TestForkEnvironmentPartialFailure`, `TestForkEnvironmentCleansUpLostReply`, `TestForkEnvironmentKeepsHolderOfID`, `TestForkEnvironmentRejects`, `TestForkEnvironmentDeletesCutOffTag`, `TestForkEnvironmentKeepsTagOfUndeletedCopy` |
 
 ## Wake budgets, fail-fast, and cancellation
 
