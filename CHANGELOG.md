@@ -14,7 +14,16 @@ user needs to know across them.
   no rules denies all egress. A rule Substrate would refuse is
   `InvalidArgument` and creates nothing. A failed write deletes the actor
   again. `GetServerInfo` lists the feature `egress_policy`. Without the field
-  nothing changes: Substrate denies all egress. The Go and Python SDKs follow.
+  nothing changes: Substrate denies all egress.
+- `SetEnvironmentEgressPolicy` replaces an environment's egress policy, or
+  gives it one, without waking a suspended environment, and
+  `GetEnvironmentEgressPolicy` reads it. The Go client gains
+  `SetEgressPolicy` and `GetEgressPolicy` (and `Env.SetEgressPolicy`,
+  `Env.EgressPolicy`). The Python client gains `egress_policy` on `create`,
+  `set_egress_policy` and `get_egress_policy` (and the same on `Env`), which
+  take and return the frozen dataclasses `EgressPolicy`, `EgressRule`,
+  `HttpRule`, `HttpsRule`, `TlsPassthroughRule` and `Ports` from
+  `ate_env_rl`. Both are part of the feature `egress_policy`.
 
 ### Changed
 - `ate-env-fleet-site`: the Run page's trace waterfall labels each bar with

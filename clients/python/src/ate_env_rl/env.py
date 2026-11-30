@@ -40,6 +40,7 @@ from .telemetry.tracing import (
     start_span,
 )
 from .types import (
+    EgressPolicy,
     EnvironmentInfo,
     ProcessInfo,
     ProcessOutput,
@@ -142,6 +143,16 @@ class Env:
             id_prefix=id_prefix,
             worker_selector=worker_selector,
         )
+
+    async def set_egress_policy(self, egress_policy: EgressPolicy) -> EgressPolicy:
+        """Replace the environment's egress policy; as ``Client.set_egress_policy``."""
+        return await self._client.set_egress_policy(
+            self._id, egress_policy, atespace=self._atespace
+        )
+
+    async def egress_policy(self) -> EgressPolicy:
+        """Return the environment's egress policy; as ``Client.get_egress_policy``."""
+        return await self._client.get_egress_policy(self._id, atespace=self._atespace)
 
     # --- processes ---
 

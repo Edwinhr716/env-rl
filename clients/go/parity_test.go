@@ -514,6 +514,11 @@ func TestSpansParity(t *testing.T) {
 						t.Fatalf("setup write_file: %v", err)
 					}
 				}
+				if v.Operation == "get_environment_egress_policy" {
+					if _, err := c.SetEgressPolicy(ctx, atespace, id, &ateenvv1alpha.EgressPolicy{}); err != nil {
+						t.Fatalf("setup set_environment_egress_policy: %v", err)
+					}
+				}
 			}
 			_ = tp.ForceFlush(ctx)
 			recBefore := len(rec.Ended())
@@ -530,6 +535,10 @@ func TestSpansParity(t *testing.T) {
 				_, err = c.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{Atespace: atespace})
 			case "set_environment_time_to_live":
 				_, err = c.SetTimeToLive(ctx, atespace, id, time.Minute)
+			case "set_environment_egress_policy":
+				_, err = c.SetEgressPolicy(ctx, atespace, id, &ateenvv1alpha.EgressPolicy{})
+			case "get_environment_egress_policy":
+				_, err = c.GetEgressPolicy(ctx, atespace, id)
 			case "suspend_environment":
 				err = c.Suspend(ctx, atespace, id)
 			case "delete_environment":
