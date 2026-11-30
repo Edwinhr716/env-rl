@@ -50,6 +50,10 @@ func runScenarioCmd(args []string, stdout, stderr io.Writer) error {
 	instancesPath := fs.String("instances", "", "Alias for -dataset: optional dataset JSONL path.")
 	runID := fs.String("run-id", "bench-run", "Run identifier.")
 	cluster := fs.String("cluster", "local-cluster", "Cluster name recorded in system_description.json.")
+	snapshotInterval := fs.Duration("snapshot-interval", 0, "Sample cluster telemetry (-k8s, -prom-url) every interval into <dest>/"+measure.SnapshotsDirName+" while jobs run; bench report rolls the samples up.")
+	k8sCollect := fs.Bool("k8s", false, "With -snapshot-interval: collect Kubernetes/Substrate telemetry in each sample.")
+	promURL := fs.String("prom-url", "", "With -snapshot-interval: Prometheus HTTP base URL to scrape in each sample.")
+	atespace := fs.String("atespace", "ate-env", "With -snapshot-interval -k8s: Substrate atespace.")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -59,6 +63,9 @@ func runScenarioCmd(args []string, stdout, stderr io.Writer) error {
 	}
 	if *scenarioPath == "" || targetDir == "" {
 		return fmt.Errorf("-scenario and -dest (or -out-dir) are required")
+	}
+	if *snapshotInterval > 0 && !*k8sCollect && *promURL == "" {
+		return fmt.Errorf("-snapshot-interval needs -k8s and/or -prom-url to have something to sample")
 	}
 
 	raw, err := os.ReadFile(*scenarioPath)
@@ -101,12 +108,50 @@ func runScenarioCmd(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 	ctx := context.Background()
+
+	// Sample cluster telemetry for the whole job window so the rolled-up
+	// measurements reflect active sandboxes, not the idle cluster left after
+	// the jobs released them.
+	var startSampler samplerFactory
+	if *snapshotInterval > 0 {
+		startSampler = func(dir, samplerRunID string) func() error {
+			req := measure.CollectRequest{
+				RunID:     samplerRunID,
+				DestDir:   dir,
+				Scopes:    []schema.TelemetryScope{schema.ScopeSubstrate, schema.ScopeK8s},
+				EnableK8s: *k8sCollect,
+				K8s:       measure.K8sCollectOptions{Cluster: *cluster, Atespace: *atespace},
+			}
+			if *promURL != "" {
+				req.Scraper = &measure.PrometheusScraper{BaseURL: *promURL}
+				req.Queries = measure.MustDefaultPromQueries()
+			}
+			sctx, cancel := context.WithCancel(ctx)
+			done := make(chan struct{})
+			var samplerErr error
+			go func() {
+				defer close(done)
+				sr, err := measure.RunSnapshotSampler(sctx, req, measure.SamplerOptions{
+					Dir:      filepath.Join(dir, measure.SnapshotsDirName),
+					Interval: *snapshotInterval,
+					OnError:  func(err error) { fmt.Fprintf(stderr, "run: telemetry sample failed: %v\n", err) },
+				})
+				if err != nil {
+					samplerErr = err
+					return
+				}
+				fmt.Fprintf(stderr, "run: wrote %d telemetry snapshot(s) (%d failed)\n", sr.Written, sr.Failed)
+			}()
+			return func() error { cancel(); <-done; return samplerErr }
+		}
+	}
+
 	if len(overlays) <= 1 {
 		ovName := ""
 		if len(overlays) == 1 {
 			ovName = overlays[0]
 		}
-		if _, err := executeScenarioRun(ctx, &scen, sched, ovName, *runID, *cluster, targetDir); err != nil {
+		if _, err := executeScenarioRunWithSampler(ctx, &scen, sched, ovName, *runID, *cluster, targetDir, startSampler, stderr); err != nil {
 			return err
 		}
 		fmt.Fprintf(stdout, "completed benchmark run in %s\n", targetDir)
@@ -122,11 +167,11 @@ func runScenarioCmd(args []string, stdout, stderr io.Writer) error {
 	}
 	dirA := filepath.Join(targetDir, nameA)
 	dirB := filepath.Join(targetDir, nameB)
-	repA, err := executeScenarioRun(ctx, &scen, sched, nameA, *runID+"-a", *cluster, dirA)
+	repA, err := executeScenarioRunWithSampler(ctx, &scen, sched, nameA, *runID+"-a", *cluster, dirA, startSampler, stderr)
 	if err != nil {
 		return fmt.Errorf("run overlay %s: %w", nameA, err)
 	}
-	repB, err := executeScenarioRun(ctx, &scen, sched, nameB, *runID+"-b", *cluster, dirB)
+	repB, err := executeScenarioRunWithSampler(ctx, &scen, sched, nameB, *runID+"-b", *cluster, dirB, startSampler, stderr)
 	if err != nil {
 		return fmt.Errorf("run overlay %s: %w", nameB, err)
 	}
@@ -165,6 +210,12 @@ func parseOverlayFlag(raw string) []string {
 	return out
 }
 
+// samplerFactory starts a background telemetry sampler writing into
+// <dir>/measurements_snapshots with samplerRunID and returns a function that
+// stops it, waits for it to finish and reports its outcome (measure.ErrNoSnapshots
+// when no sample succeeded). A nil factory disables sampling.
+type samplerFactory func(dir, samplerRunID string) (stop func() error)
+
 func executeScenarioRun(
 	ctx context.Context,
 	scen *schema.Scenario,
@@ -174,6 +225,23 @@ func executeScenarioRun(
 	cluster string,
 	outDir string,
 ) (*swebench.Report, error) {
+	return executeScenarioRunWithSampler(ctx, scen, sched, overlayName, runID, cluster, outDir, nil, io.Discard)
+}
+
+func executeScenarioRunWithSampler(
+	ctx context.Context,
+	scen *schema.Scenario,
+	sched *schema.Schedule,
+	overlayName string,
+	runID string,
+	cluster string,
+	outDir string,
+	startSampler samplerFactory,
+	stderr io.Writer,
+) (*swebench.Report, error) {
+	if stderr == nil {
+		stderr = io.Discard
+	}
 	// Resolve the overlay before anything touches outDir, so a bad name
 	// creates no directory.
 	runScen := cloneScenario(scen)
@@ -240,18 +308,34 @@ func executeScenarioRun(
 		return nil, err
 	}
 
-	// 2. Write measurements.json.
+	// 2. Write measurements.json, keeping what an earlier step merged into it
+	// (bench spinup -dest records the WorkerPool spin-up there before bench
+	// run starts; overwriting the file would lose those timings).
 	meas, err := measure.CollectMeasurements(ctx, measure.CollectOptions{
 		RunID: runID,
 	})
 	if err != nil {
 		return nil, err
 	}
-	if err := measure.WriteMeasurements(filepath.Join(outDir, "measurements.json"), meas); err != nil {
+	measPath := filepath.Join(outDir, "measurements.json")
+	if raw, rerr := os.ReadFile(measPath); rerr == nil {
+		existing, derr := schema.DecodeJSONStrict[schema.Measurements](bytes.NewReader(raw))
+		if derr != nil {
+			return nil, fmt.Errorf("existing %s does not decode as measurements (move it aside to start over): %w", measPath, derr)
+		}
+		if existing.RunID == "" {
+			existing.RunID = runID
+		}
+		if len(existing.ServerSummary) > 0 || len(existing.PromMetrics) > 0 || len(existing.CustomMetrics) > 0 {
+			meas = &existing
+		}
+	}
+	if err := measure.WriteMeasurements(measPath, meas); err != nil {
 		return nil, err
 	}
 
-	// 3. Run ScenarioRunner across all jobs (writing schedule.json and events.jsonl).
+	// 3. Run ScenarioRunner across all jobs (writing schedule.json and events.jsonl),
+	// sampling cluster telemetry for exactly the job window.
 	execSched := executionSchedule(sched, &runScen, resolvedOv)
 	sr := &job.ScenarioRunner{
 		RunID:    runID,
@@ -262,9 +346,28 @@ func executeScenarioRun(
 			return &localScenarioEnvClient{source: defaultSource}
 		},
 		SleepFunc: func(_ context.Context, _ time.Duration) error { return nil },
+		Warnf:     func(format string, args ...any) { fmt.Fprintf(stderr, "run: "+format+"\n", args...) },
 	}
-	if err := sr.Run(ctx); err != nil {
-		return nil, err
+	stopSampler := func() error { return nil }
+	if startSampler != nil {
+		stopSampler = startSampler(outDir, runID)
+	}
+	runErr := sr.Run(ctx)
+	// The sampler's outcome is reported after every artifact below is on
+	// disk: a run whose telemetry never arrived is not a result, but its
+	// events, report and partial measurements are still worth keeping.
+	samplerErr := stopSampler()
+	if runErr != nil {
+		return nil, runErr
+	}
+	// Fold the in-window samples into measurements.json so the report sees
+	// active-window sandbox counts and packing instead of the idle post-run cluster.
+	snapFiles, _ := filepath.Glob(filepath.Join(outDir, measure.SnapshotsDirName, "*.json"))
+	if rollUpSnapshotsIntoMeasurements(outDir, meas) || len(snapFiles) > 0 {
+		meas.PromMetrics = buildPromSeriesFromSnapshotsOrSummary(outDir, meas)
+		if err := measure.WriteMeasurements(measPath, meas); err != nil {
+			return nil, err
+		}
 	}
 	// The runner wrote the execution schedule. Replace it with the base
 	// schedule, so both sides of an A/B pair hold identical schedule.json
@@ -330,6 +433,7 @@ func executeScenarioRun(
 		return nil, err
 	}
 	enrichSystemDescriptionFromArtifactDir(outDir, &sysDesc, rep, meas)
+	applyDeclaredLoad(&sysDesc, declaredLoadParams(&runScen))
 	if sysDesc.MaxConcurrentSandboxesCap <= 0 {
 		if sysDesc.MaxActivePods > 0 {
 			sysDesc.MaxConcurrentSandboxesCap = sysDesc.MaxActivePods
@@ -388,6 +492,9 @@ func executeScenarioRun(
 	if err := os.WriteFile(filepath.Join(outDir, "report.json"), append(repBytes, '\n'), 0o644); err != nil {
 		return nil, err
 	}
+	if samplerErr != nil {
+		return rep, fmt.Errorf("telemetry sampler: %w; the run's artifacts are in %s", samplerErr, outDir)
+	}
 	return rep, nil
 }
 
@@ -399,6 +506,10 @@ func cloneScenario(scen *schema.Scenario) schema.Scenario {
 		for i := range runScen.Jobs {
 			runScen.Jobs[i].TrainerCommand = slices.Clone(scen.Jobs[i].TrainerCommand)
 			runScen.Jobs[i].EnvVars = maps.Clone(scen.Jobs[i].EnvVars)
+			if scen.Jobs[i].TraceCollection != nil {
+				tc := *scen.Jobs[i].TraceCollection
+				runScen.Jobs[i].TraceCollection = &tc
+			}
 		}
 	}
 	return runScen
