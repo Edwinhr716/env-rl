@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"io"
@@ -1049,6 +1050,264 @@ func TestDirectSubstrateBackend(t *testing.T) {
 	}
 	if err := sb.Delete(ctx); err != nil {
 		t.Fatalf("sb.Delete: %v", err)
+	}
+}
+
+// sl17Client wraps a fake control plane's client for the SL-17 tests:
+// GetActor of the actor failGet fails Unavailable, and afterCreate, when
+// set, runs after each CreateActor with its request.
+type sl17Client struct {
+	ateapipb.ControlClient
+	failGet     string
+	afterCreate func(*ateapipb.CreateActorRequest)
+}
+
+func (c sl17Client) GetActor(ctx context.Context, in *ateapipb.GetActorRequest, opts ...grpc.CallOption) (*ateapipb.Actor, error) {
+	if c.failGet != "" && in.GetActor().GetName() == c.failGet {
+		return nil, status.Error(codes.Unavailable, "injected get failure")
+	}
+	return c.ControlClient.GetActor(ctx, in, opts...)
+}
+
+func (c sl17Client) CreateActor(ctx context.Context, in *ateapipb.CreateActorRequest, opts ...grpc.CallOption) (*ateapipb.Actor, error) {
+	out, err := c.ControlClient.CreateActor(ctx, in, opts...)
+	if c.afterCreate != nil {
+		c.afterCreate(in)
+	}
+	return out, err
+}
+
+// newSL17Fork returns a fake control plane that requires source tags, as
+// Substrate does, and a DirectSubstrateBackend on it through wrap (applied
+// to the fake's client) that has created the actor "src" from an image.
+func newSL17Fork(t *testing.T, wrap func(ateapipb.ControlClient) ateapipb.ControlClient) (*fakecontrol.Server, *DirectSubstrateBackend) {
+	t.Helper()
+	control := fakecontrol.New()
+	control.RequireSourceTag = true
+	control.AddTemplate(&ateapipb.ActorTemplate{
+		Metadata: &ateapipb.ResourceMetadata{Atespace: "ate-env", Name: "default-template"},
+		Containers: []*ateapipb.Container{{
+			Name:  "guest",
+			Image: "example.com/ate-env-guest@" + goodDigest,
+		}},
+	})
+	cc := control.Client()
+	if wrap != nil {
+		cc = wrap(cc)
+	}
+	b := NewDirectSubstrateBackendFromClient(ate.NewControlClient(cc), "ate-env", "default-template")
+	if _, err := b.Create(context.Background(), "src", "reg/img@"+goodDigest); err != nil {
+		t.Fatalf("Create(src): %v", err)
+	}
+	return control, b
+}
+
+// TestSL17DirectForkSeedsFromTag checks SL-17: DirectSubstrateBackend.Fork
+// suspends the source locally, tags its snapshot and creates the copy from
+// that tag under the source's template and worker selector. The tag stays.
+// A create refused outright deletes the tag again.
+func TestSL17DirectForkSeedsFromTag(t *testing.T) {
+	control, b := newSL17Fork(t, nil)
+	ctx := context.Background()
+	control.MutateActor("src", func(a *ateapipb.Actor) {
+		a.WorkerSelector = &ateapipb.Selector{MatchLabels: map[string]string{"pool": "a"}}
+	})
+
+	if _, err := b.Fork(ctx, "src", "src-fork"); err != nil {
+		t.Fatalf("Fork: %v", err)
+	}
+	tags := control.TagNames()
+	if len(tags) != 1 {
+		t.Fatalf("tags after Fork = %v, want one", tags)
+	}
+	srcActor, err := b.client.Get(ctx, "ate-env", "src")
+	if err != nil {
+		t.Fatalf("Get(src): %v", err)
+	}
+	if st := srcActor.GetStatus().GetState(); st != ateapipb.ActorState_ACTOR_STATE_SUSPENDED {
+		t.Errorf("source state = %v, want SUSPENDED", st)
+	}
+	if n := len(control.SuspendModes); n == 0 || control.SuspendModes[n-1] != ateapipb.DurabilityMode_DURABILITY_MODE_ASYNCHRONOUS {
+		t.Errorf("SuspendModes = %v, want last ASYNCHRONOUS", control.SuspendModes)
+	}
+	copyActor, err := b.client.Get(ctx, "ate-env", "src-fork")
+	if err != nil {
+		t.Fatalf("Get(src-fork): %v", err)
+	}
+	if got := copyActor.GetSourceTag().GetName(); got != tags[0] {
+		t.Errorf("copy source_tag = %q, want %q", got, tags[0])
+	}
+	srcTmpl := srcActor.GetActorTemplate().GetName()
+	if got := copyActor.GetActorTemplate().GetName(); got != srcTmpl || got == "default-template" {
+		t.Errorf("copy template = %q, want the source's derived template %q", got, srcTmpl)
+	}
+	if got := copyActor.GetWorkerSelector().GetMatchLabels(); !maps.Equal(got, map[string]string{"pool": "a"}) {
+		t.Errorf("copy worker selector = %v, want pool=a", got)
+	}
+
+	// The copy's id is taken, so the create is refused and the new tag goes.
+	if _, err := b.Fork(ctx, "src", "src-fork"); status.Code(err) != codes.AlreadyExists {
+		t.Fatalf("second Fork = %v, want AlreadyExists", err)
+	}
+	if got := control.TagNames(); !slices.Equal(got, tags) {
+		t.Errorf("tags after failed Fork = %v, want %v", got, tags)
+	}
+}
+
+// TestSL17DirectForkRejectsEmptyID checks SL-17: a Fork without a new id
+// fails before it suspends the source or creates a tag.
+func TestSL17DirectForkRejectsEmptyID(t *testing.T) {
+	control, b := newSL17Fork(t, nil)
+	if _, err := b.Fork(context.Background(), "src", ""); err == nil {
+		t.Fatal("Fork with an empty id succeeded")
+	}
+	if len(control.SuspendModes) != 0 {
+		t.Errorf("SuspendModes = %v, want none", control.SuspendModes)
+	}
+	if got := control.TagNames(); len(got) != 0 {
+		t.Errorf("tags = %v, want none", got)
+	}
+}
+
+// TestSL17DirectForkRefusedCreateDeletesTag checks SL-17: a CreateActor
+// refused outright, AlreadyExists or NotFound, deletes the tag without
+// reading the copy's id, so a read that would fail does not keep the tag.
+func TestSL17DirectForkRefusedCreateDeletesTag(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		id    string
+		setup func(*testing.T, *fakecontrol.Server, *DirectSubstrateBackend)
+		check func(error) bool
+	}{
+		{
+			name: "AlreadyExists",
+			id:   "taken",
+			setup: func(t *testing.T, _ *fakecontrol.Server, b *DirectSubstrateBackend) {
+				if _, err := b.Create(context.Background(), "taken", "reg/img@"+goodDigest); err != nil {
+					t.Fatalf("Create(taken): %v", err)
+				}
+			},
+			check: func(err error) bool { return status.Code(err) == codes.AlreadyExists },
+		},
+		{
+			// The ate client wraps NotFound in ate.ErrNotFound without its
+			// gRPC status.
+			name: "NotFound",
+			id:   "refused",
+			setup: func(_ *testing.T, control *fakecontrol.Server, _ *DirectSubstrateBackend) {
+				control.PlanCreates("refused", fakecontrol.CreateOutcome{Code: codes.NotFound, Msg: "template not found"})
+			},
+			check: func(err error) bool { return errors.Is(err, ate.ErrNotFound) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			control, b := newSL17Fork(t, func(cc ateapipb.ControlClient) ateapipb.ControlClient {
+				return sl17Client{ControlClient: cc, failGet: tc.id}
+			})
+			tc.setup(t, control, b)
+			if _, err := b.Fork(context.Background(), "src", tc.id); !tc.check(err) {
+				t.Fatalf("Fork = %v, want %s", err, tc.name)
+			}
+			if got := control.TagNames(); len(got) != 0 {
+				t.Errorf("tags = %v, want none", got)
+			}
+		})
+	}
+}
+
+// TestSL17DirectForkCutOffCreateTag checks SL-17: a CreateTag cut off after
+// it stored the tag deletes the tag, and one refused outright
+// (FailedPrecondition, or NotFound, which the ate client wraps in
+// ate.ErrNotFound) sends no DeleteTag.
+func TestSL17DirectForkCutOffCreateTag(t *testing.T) {
+	control, b := newSL17Fork(t, nil)
+	ctx := context.Background()
+
+	for _, code := range []codes.Code{codes.FailedPrecondition, codes.NotFound} {
+		control.FailCreateTags(1, code, false)
+		if _, err := b.Fork(ctx, "src", "src-fork"); err == nil {
+			t.Fatalf("Fork with a CreateTag refused %v succeeded", code)
+		}
+		if n := control.TagDeletes(); n != 0 {
+			t.Errorf("DeleteTag calls after a CreateTag refused %v = %d, want 0", code, n)
+		}
+	}
+
+	control.FailCreateTags(1, codes.Unavailable, true)
+	if _, err := b.Fork(ctx, "src", "src-fork"); status.Code(err) != codes.Unavailable {
+		t.Fatalf("Fork with a cut-off CreateTag = %v, want Unavailable", err)
+	}
+	if got := control.TagNames(); len(got) != 0 {
+		t.Errorf("tags after a cut-off CreateTag = %v, want none", got)
+	}
+	if slices.Contains(control.ActorNames(), "src-fork") {
+		t.Error("src-fork exists after a failed CreateTag")
+	}
+}
+
+// TestSL17DirectForkCutOffCreateUndoesCopy checks SL-17: a CreateActor cut
+// off after it stored the copy deletes the copy, then the tag. An actor that
+// held the id before the fork stays, and the tag still goes.
+func TestSL17DirectForkCutOffCreateUndoesCopy(t *testing.T) {
+	control, b := newSL17Fork(t, nil)
+	ctx := context.Background()
+
+	control.PlanCreates("src-fork", fakecontrol.CreateOutcome{Code: codes.Unavailable, Stored: true})
+	if _, err := b.Fork(ctx, "src", "src-fork"); status.Code(err) != codes.Unavailable {
+		t.Fatalf("Fork = %v, want Unavailable", err)
+	}
+	if slices.Contains(control.ActorNames(), "src-fork") {
+		t.Error("the copy a cut-off CreateActor stored is left")
+	}
+	if got := control.TagNames(); len(got) != 0 {
+		t.Errorf("tags = %v, want none", got)
+	}
+
+	taken, err := b.client.Create(ctx, ate.CreateOptions{ID: "taken", Atespace: "ate-env", Template: "default-template"})
+	if err != nil {
+		t.Fatalf("Create(taken): %v", err)
+	}
+	control.PlanCreates("taken", fakecontrol.CreateOutcome{Code: codes.Unavailable, Stored: true})
+	if _, err := b.Fork(ctx, "src", "taken"); status.Code(err) != codes.Unavailable {
+		t.Fatalf("Fork onto taken = %v, want Unavailable", err)
+	}
+	got, err := b.client.Get(ctx, "ate-env", "taken")
+	if err != nil {
+		t.Fatalf("the actor that held the id is gone: %v", err)
+	}
+	if got.GetMetadata().GetUid() != taken.GetMetadata().GetUid() {
+		t.Errorf("taken uid = %q, want %q", got.GetMetadata().GetUid(), taken.GetMetadata().GetUid())
+	}
+	if tags := control.TagNames(); len(tags) != 0 {
+		t.Errorf("tags after the fork onto taken = %v, want none", tags)
+	}
+}
+
+// TestSL17DirectForkCleanupOutlivesCanceledContext checks SL-17: when the
+// caller's context ends during CreateActor, the cleanup still deletes the
+// copy the call stored and the tag.
+func TestSL17DirectForkCleanupOutlivesCanceledContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	control, b := newSL17Fork(t, func(cc ateapipb.ControlClient) ateapipb.ControlClient {
+		return sl17Client{ControlClient: cc, afterCreate: func(req *ateapipb.CreateActorRequest) {
+			if req.GetActor().GetMetadata().GetName() == "src-fork" {
+				cancel()
+			}
+		}}
+	})
+	control.PlanCreates("src-fork", fakecontrol.CreateOutcome{Code: codes.Canceled, Stored: true})
+	if _, err := b.Fork(ctx, "src", "src-fork"); status.Code(err) != codes.Canceled {
+		t.Fatalf("Fork = %v, want Canceled", err)
+	}
+	if ctx.Err() == nil {
+		t.Fatal("the caller's context is not canceled")
+	}
+	if slices.Contains(control.ActorNames(), "src-fork") {
+		t.Error("the copy is left after the caller's context ended")
+	}
+	if got := control.TagNames(); len(got) != 0 {
+		t.Errorf("tags = %v, want none", got)
 	}
 }
 
