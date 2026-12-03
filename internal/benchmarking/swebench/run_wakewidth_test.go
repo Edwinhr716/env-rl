@@ -17,7 +17,10 @@ package swebench
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io/fs"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -72,6 +75,7 @@ type wakeLimitBackend struct {
 	wakeBarrier *wakeLimitBarrier
 	workBarrier *wakeLimitBarrier
 	wakeDelay   time.Duration
+	wakeErr     error
 }
 
 func recordMax(cur, maxVal *atomic.Int32, delta int32) {
@@ -134,6 +138,9 @@ func (s *wakeLimitSandbox) Run(ctx context.Context, command string, _ time.Durat
 			if err := s.b.wakeBarrier.wait(ctx); err != nil {
 				return Result{}, err
 			}
+		}
+		if s.b.wakeErr != nil {
+			return Result{}, s.b.wakeErr
 		}
 	}
 	if command == "work" && s.b.workBarrier != nil {
@@ -472,4 +479,154 @@ func TestSL15WakeWidthLabel(t *testing.T) {
 	if err := cfg.validate(); err == nil || !strings.Contains(err.Error(), "label wake_width") {
 		t.Errorf("validate() with -label wake_width = %v, want refused", err)
 	}
+}
+
+// TestWakeSemWaitMetrics verifies that when WakeWidth < Width, EventWake
+// records wake_sem_wait_ms and wake_with_wake_sem_ms, BuildReport surfaces them
+// on HeadlineBaseline, and runs with WakeWidth == 0 omit them.
+func TestWakeSemWaitMetrics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := &wakeLimitBackend{wakeDelay: 50 * time.Millisecond}
+		var buf bytes.Buffer
+		cfg := baseConfig(t, b, &buf)
+		cfg.Mode, cfg.Park, cfg.ParkEach = ModeSteps, ParkSuspend, true
+		cfg.Width, cfg.WakeWidth, cfg.Rollouts, cfg.Steps = 4, 2, 1, 2
+		cfg.Instances = instances(4)
+		cfg.Trajectory = &Trajectory{Name: "t", Steps: []Step{{Name: "probe", Run: "true"}}}
+
+		sum, err := Run(t.Context(), cfg)
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		if sum.Failed != 0 {
+			t.Fatalf("failed = %d, want 0", sum.Failed)
+		}
+
+		evs := parseEvents(t, buf.String())
+		var waited, wakeCount int
+		for _, ev := range evs {
+			if ev.Event != EventWake {
+				continue
+			}
+			wakeCount++
+			w, ok := ev.Metrics["wake_sem_wait_ms"]
+			if !ok {
+				t.Fatalf("EventWake missing wake_sem_wait_ms metric: %v", ev.Metrics)
+			}
+			e2e, ok := ev.Metrics["wake_with_wake_sem_ms"]
+			if !ok {
+				t.Fatalf("EventWake missing wake_with_wake_sem_ms metric: %v", ev.Metrics)
+			}
+			if w >= 40 {
+				waited++
+			}
+			if e2e < ev.DurMS+w-0.2 {
+				t.Errorf("wake_with_wake_sem_ms=%v < dur_ms(%v)+wait(%v)", e2e, ev.DurMS, w)
+			}
+		}
+		if wakeCount != 4 {
+			t.Fatalf("got wake=%d, want 4", wakeCount)
+		}
+		if waited < 2 {
+			t.Errorf("only %d of 4 wakes waited >=40ms on wakeSem, want >=2", waited)
+		}
+
+		evPath := filepath.Join(t.TempDir(), "events.jsonl")
+		if err := os.WriteFile(evPath, buf.Bytes(), 0o600); err != nil {
+			t.Fatalf("WriteFile: %v", err)
+		}
+		rep, err := BuildReport(evPath)
+		if err != nil {
+			t.Fatalf("BuildReport: %v", err)
+		}
+		if rep.Headline == nil {
+			t.Fatal("Headline is nil")
+		}
+		if rep.Headline.WakeSemWaitP99MS < 40 {
+			t.Errorf("Headline.WakeSemWaitP99MS = %v, want >= 40", rep.Headline.WakeSemWaitP99MS)
+		}
+		if rep.Headline.WakeWithWakeSemP99MS < rep.Headline.WakeP99MS+40-0.5 {
+			t.Errorf("Headline.WakeWithWakeSemP99MS = %v, want >= WakeP99(%v)+40", rep.Headline.WakeWithWakeSemP99MS, rep.Headline.WakeP99MS)
+		}
+		var md bytes.Buffer
+		rep.WriteMarkdown(&md)
+		if !strings.Contains(md.String(), "Loader Wake-Semaphore Wait") {
+			t.Errorf("markdown report missing Loader Wake-Semaphore Wait row")
+		}
+	})
+
+	t.Run("omitted when WakeWidth is 0", func(t *testing.T) {
+		var buf bytes.Buffer
+		cfg := baseConfig(t, newFake(), &buf)
+		cfg.Mode, cfg.Park, cfg.ParkEach = ModeSteps, ParkSuspend, true
+		cfg.Width, cfg.WakeWidth, cfg.Rollouts, cfg.Steps = 4, 0, 1, 2
+		cfg.Instances = instances(4)
+		if _, err := Run(t.Context(), cfg); err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		for _, ev := range parseEvents(t, buf.String()) {
+			if ev.Event == EventWake {
+				if _, ok := ev.Metrics["wake_sem_wait_ms"]; ok {
+					t.Errorf("unexpected wake_sem_wait_ms when WakeWidth=0: %v", ev.Metrics)
+				}
+			}
+		}
+	})
+
+	t.Run("omitted on failed wake command", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			b := &wakeLimitBackend{
+				wakeDelay: 50 * time.Millisecond,
+				wakeErr:   errors.New("wake failed"),
+			}
+			var buf bytes.Buffer
+			cfg := baseConfig(t, b, &buf)
+			cfg.Mode, cfg.Park, cfg.ParkEach = ModeSteps, ParkSuspend, true
+			cfg.Width, cfg.WakeWidth, cfg.Rollouts, cfg.Steps = 4, 2, 1, 2
+			cfg.Instances = instances(4)
+			cfg.Trajectory = &Trajectory{Name: "t", Steps: []Step{{Name: "probe", Run: "true"}}}
+
+			sum, err := Run(t.Context(), cfg)
+			if err != nil {
+				t.Fatalf("Run: %v", err)
+			}
+			if sum.Failed != 4 {
+				t.Fatalf("failed = %d, want 4", sum.Failed)
+			}
+
+			var wakeCount int
+			for _, ev := range parseEvents(t, buf.String()) {
+				if ev.Event != EventWake {
+					continue
+				}
+				wakeCount++
+				if ev.OK {
+					t.Fatalf("EventWake OK=true, want false")
+				}
+				for _, k := range []string{"wake_sem_wait_ms", "wake_with_wake_sem_ms"} {
+					if _, ok := ev.Metrics[k]; ok {
+						t.Errorf("failed EventWake unexpectedly recorded %s: %v", k, ev.Metrics)
+					}
+				}
+			}
+			if wakeCount != 4 {
+				t.Fatalf("got wake=%d, want 4", wakeCount)
+			}
+
+			evPath := filepath.Join(t.TempDir(), "events.jsonl")
+			if err := os.WriteFile(evPath, buf.Bytes(), 0o600); err != nil {
+				t.Fatalf("WriteFile: %v", err)
+			}
+			rep, err := BuildReport(evPath)
+			if err != nil {
+				t.Fatalf("BuildReport: %v", err)
+			}
+			if rep.Headline != nil {
+				if rep.Headline.WakeP99MS != 0 || rep.Headline.WakeSemWaitP99MS != 0 || rep.Headline.WakeWithWakeSemP99MS != 0 {
+					t.Errorf("failed wakes reported non-zero wake/wakeSem metrics: wake=%v wait=%v with_sem=%v",
+						rep.Headline.WakeP99MS, rep.Headline.WakeSemWaitP99MS, rep.Headline.WakeWithWakeSemP99MS)
+				}
+			}
+		})
+	})
 }
