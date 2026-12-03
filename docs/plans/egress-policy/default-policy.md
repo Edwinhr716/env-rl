@@ -182,7 +182,7 @@ default allows, and it can send data there.
   no caller reads the flag yet. A caller that needs it calls the RPC.
 - `ForkEnvironment`. Currently, a copy gets no policy, also when its source has one, so it does not
   get the default either. Giving each copy the rules of its source is a change to the fork, with or
-  without a default.
+  without a default (#101).
 - Paths that create actors without `ate-env-api`, such as the benchmark driver that calls Substrate
   directly.
 - Golden actors of derived templates. Substrate's template controller creates them, so they never
