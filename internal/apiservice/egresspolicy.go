@@ -26,6 +26,7 @@ import (
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
 	"k8s.io/apimachinery/pkg/api/validate/content"
 )
 
@@ -69,6 +70,46 @@ func checkEgressPolicy(p *ateenvv1alpha.EgressPolicy) error {
 		return status.Errorf(codes.InvalidArgument, "egress_policy: %v", err)
 	}
 	return nil
+}
+
+// ParseDefaultEgressPolicy reads the server's default egress policy from the
+// protobuf JSON of one EgressPolicy, with the checks a request's policy gets
+// (EG-23). A field the message does not have is an error. A policy with no
+// rules is valid, and denies all egress.
+func ParseDefaultEgressPolicy(data []byte) (*ateenvv1alpha.EgressPolicy, error) {
+	p := &ateenvv1alpha.EgressPolicy{}
+	if err := protojson.Unmarshal(data, p); err != nil {
+		return nil, fmt.Errorf("not the protobuf JSON of an EgressPolicy: %v", err)
+	}
+	if err := egressPolicyProblem(p); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// EgressPolicySummary names what a valid policy allows, one part for each
+// rule with the port defaults applied, for a log line.
+func EgressPolicySummary(p *ateenvv1alpha.EgressPolicy) string {
+	if len(p.GetRules()) == 0 {
+		return "no rules (denies all egress)"
+	}
+	var parts []string
+	for _, r := range p.GetRules() {
+		member, hostnames, ports, err := egressRuleFields(r)
+		if err != nil {
+			continue
+		}
+		keys, err := egressPortKeys(member, ports)
+		if err != nil {
+			continue
+		}
+		names := make([]string, len(keys))
+		for i, k := range keys {
+			names[i] = k.String()
+		}
+		parts = append(parts, fmt.Sprintf("%s to %s on %s", member, strings.Join(hostnames, ", "), strings.Join(names, ", ")))
+	}
+	return strings.Join(parts, "; ")
 }
 
 func egressPolicyProblem(p *ateenvv1alpha.EgressPolicy) error {

@@ -664,3 +664,114 @@ func TestEG10SetEgressPolicyRetriesAfterAConcurrentWriter(t *testing.T) {
 		})
 	}
 }
+
+// defaultPolicy is a server default for the EG-20 to EG-25 tests: the hosts
+// pip installs from.
+func defaultPolicy() *ateenvv1alpha.EgressPolicy {
+	return egPolicy(egTLS(egPorts(443), "pypi.org", "files.pythonhosted.org"))
+}
+
+// TestEG20CreateEnvironmentWritesDefaultEgressPolicy checks EG-20: on a
+// server with a default, a create without egress_policy stores the default's
+// rules as the actor's Substrate policy before it responds, and the actor is
+// still suspended then.
+func TestEG20CreateEnvironmentWritesDefaultEgressPolicy(t *testing.T) {
+	te := newFullTestEnv(t)
+	te.control.BornSuspended = true
+	te.srv.DefaultEgressPolicy = defaultPolicy()
+	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "eg-20"}); err != nil {
+		t.Fatalf("CreateEnvironment: %v", err)
+	}
+	if st := te.control.Status("eg-20"); st != ateapipb.ActorState_ACTOR_STATE_SUSPENDED {
+		t.Errorf("actor state = %v, want SUSPENDED: the default must be written before a wake", st)
+	}
+	if _, err := storedPolicy(t, te, "eg-20"); err != nil {
+		t.Fatalf("stored policy: %v, want the default written by the create", err)
+	}
+	got, err := te.envClient.GetEnvironmentEgressPolicy(t.Context(), &ateenvv1alpha.GetEnvironmentEgressPolicyRequest{Id: "eg-20"})
+	if err != nil {
+		t.Fatalf("GetEnvironmentEgressPolicy: %v", err)
+	}
+	if !proto.Equal(got.GetEgressPolicy(), defaultPolicy()) {
+		t.Errorf("policy = %v, want the default's rules %v", got.GetEgressPolicy(), defaultPolicy())
+	}
+}
+
+// TestEG21ExplicitEgressPolicyReplacesDefault checks EG-21: on a server with
+// a default, a create with egress_policy stores the rules of the request and
+// none of the default's, also for a policy with no rules.
+func TestEG21ExplicitEgressPolicyReplacesDefault(t *testing.T) {
+	te := newFullTestEnv(t)
+	te.srv.DefaultEgressPolicy = defaultPolicy()
+
+	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "eg-21", EgressPolicy: egPolicy(egTLS(egPorts(443), "github.com"))}); err != nil {
+		t.Fatalf("CreateEnvironment with a policy: %v", err)
+	}
+	got, err := te.envClient.GetEnvironmentEgressPolicy(t.Context(), &ateenvv1alpha.GetEnvironmentEgressPolicyRequest{Id: "eg-21"})
+	if err != nil {
+		t.Fatalf("GetEnvironmentEgressPolicy: %v", err)
+	}
+	if want := egPolicy(egTLS(egPorts(443), "github.com")); !proto.Equal(got.GetEgressPolicy(), want) {
+		t.Errorf("policy = %v, want the request's %v with none of the default's rules", got.GetEgressPolicy(), want)
+	}
+
+	if _, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "eg-21-deny", EgressPolicy: egPolicy()}); err != nil {
+		t.Fatalf("CreateEnvironment with no rules: %v", err)
+	}
+	stored, err := storedPolicy(t, te, "eg-21-deny")
+	if err != nil {
+		t.Fatalf("stored policy: %v, want a policy with no rules", err)
+	}
+	if n := len(stored.GetRules()); n != 0 {
+		t.Errorf("stored rules = %d, want 0 (deny all), not the default's", n)
+	}
+}
+
+// TestEG22DefaultEgressPolicyFailureDeletesActor checks EG-22: a failed
+// write of the default rolls back as EG-4 and EG-5 describe.
+func TestEG22DefaultEgressPolicyFailureDeletesActor(t *testing.T) {
+	te := newFullTestEnv(t)
+	te.srv.DefaultEgressPolicy = defaultPolicy()
+	te.control.OnCreateEgressPolicy = func(context.Context) error {
+		return status.Error(codes.ResourceExhausted, "policy store is full")
+	}
+	_, err := te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "eg-22"})
+	if status.Code(err) != codes.ResourceExhausted || !strings.Contains(err.Error(), "policy store is full") {
+		t.Errorf("CreateEnvironment = %v, want ResourceExhausted with the reason (EG-4)", err)
+	}
+	if te.control.Creates() != 1 || te.control.ActorCount() != 0 {
+		t.Errorf("after the failed create: %d CreateActor calls, %d actors; want the one actor created and deleted again", te.control.Creates(), te.control.ActorCount())
+	}
+
+	// EG-5: the delete fails too.
+	te.control.FailDeletes(1, codes.Internal)
+	_, err = te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "eg-22-kept"})
+	if status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "policy store is full") || !strings.Contains(err.Error(), "delete failed") {
+		t.Errorf("CreateEnvironment = %v, want Internal that names the policy write and the delete failure (EG-5)", err)
+	}
+	if n := te.control.ActorCount(); n != 1 {
+		t.Errorf("actors = %d, want 1: the delete failed, and the environment stays", n)
+	}
+}
+
+// TestEG24WarmImageProbesGetNoDefaultEgressPolicy checks EG-24: on a server
+// with a default, WarmImage probe actors get no egress policy.
+func TestEG24WarmImageProbesGetNoDefaultEgressPolicy(t *testing.T) {
+	te := newFullTestEnv(t)
+	te.srv.DefaultEgressPolicy = defaultPolicy()
+	seedDomains(t, te.control)
+	probes, cov, err := warm(t, te.envClient, &ateenvv1alpha.WarmImageRequest{
+		RootfsImage:    testRootfsImage,
+		WorkerSelector: map[string]string{"ate-env/domain": "d0"},
+		ProbesPerNode:  1,
+	})
+	if err != nil {
+		t.Fatalf("WarmImage: %v", err)
+	}
+	if len(probes) == 0 || !cov.GetComplete() {
+		t.Fatalf("probes = %v, coverage = %v; want probes that cover the domain", probes, cov)
+	}
+	if n := te.control.EgressPolicyCalls(); n != 0 {
+		t.Errorf("egress policy calls = %d, want 0: a probe gets no policy", n)
+	}
+}
