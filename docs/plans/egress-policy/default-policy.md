@@ -2,7 +2,7 @@
 
 Status: proposal against `main` at `084530db` and Substrate `v1.0.0`. It extends the
 [per-environment plan](./README.md), whose API is on `main` (#68, #71). No code of this plan exists
-yet. The criteria are rows `EG-20` to `EG-30` of [acceptance-criteria.md](./acceptance-criteria.md).
+yet. The criteria are rows `EG-20` to `EG-29` of [acceptance-criteria.md](./acceptance-criteria.md).
 Decisions `EG-F` to `EG-J` are proposals until the review. Issue: #48.
 
 ## Goal
@@ -88,7 +88,7 @@ server flag has no such limit, so an operator with a larger policy mounts the fi
 ### What applies to an environment
 
 - `GetServerInfo` lists the feature `default_egress_policy` when the flag is set.
-- The response of `GetEnvironmentEgressPolicy` gains a boolean, `server_default`.
+- The response of `GetEnvironmentEgressPolicy` gains a boolean, `matches_server_default`.
 - `GetEnvironmentEgressPolicy` on an environment with no policy still returns `NotFound` (`EG-12`).
   Such an environment was created before the default was configured.
 
@@ -112,8 +112,8 @@ common metadata. It has no labels and no annotations, so the policy itself canno
 Evaluation: Store is exact, but it makes every environment pay for a ConfigMap, which the
 environment metadata plan avoids. None does not meet CUJ 3.
 
-Decision (proposed, `EG-J`): Compare. `server_default` means "the rules equal the server's default
-now". The server compares the two policies in the canonical form of
+Decision (proposed, `EG-J`): Compare. `matches_server_default` means "the rules equal the server's
+default now". The server compares the two policies in the canonical form of
 [enforcement.md](./enforcement.md#removed-access): the set of `(protocol, hostname, port)` after the
 port defaults of `EG-13`, with `all` ports kept as one value. This means that one rule with two
 hostnames equals two rules with one hostname each.
@@ -126,9 +126,9 @@ Suppose the default allows `pypi.org`, and a caller creates environment `a` with
 operator then changes the file to also allow `github.com` and applies the manifest. The Deployment
 restarts. The caller creates environment `b` without a policy.
 
-- `b` gets the new default. Its get reports `server_default` as true.
+- `b` gets the new default. Its get reports `matches_server_default` as true.
 - `a` keeps the policy of its create. It cannot resolve `github.com`, and its get now reports
-  `server_default` as false.
+  `matches_server_default` as false.
 - In order to move `a` to the new rules, a caller sends them with `SetEnvironmentEgressPolicy`.
 
 The server does not rewrite the policies of existing environments. It cannot tell an old default
@@ -140,9 +140,9 @@ environment with the old rules until the pool recycles. An operator who changes 
 drain or recreate the warm pools.
 
 During the rollout, replicas with the old default and replicas with the new one serve together. A
-create gets the default of the replica that serves it, and `server_default` on a get depends on the
-replica that answers. Both end when the rollout ends. An operator who needs a clean switch can use a
-Recreate rollout, at the cost of a short outage of the API.
+create gets the default of the replica that serves it, and `matches_server_default` on a get depends
+on the replica that answers. Both end when the rollout ends. An operator who needs a clean switch
+can use a Recreate rollout, at the cost of a short outage of the API.
 
 ### Harbor and other integrations
 
@@ -178,6 +178,11 @@ default allows, and it can send data there.
   it.
 - A reload of the file without a restart.
 - An RPC that returns the default itself.
+- `matches_server_default` in the Go and Python SDKs. Their get methods return the policy alone, and
+  no caller reads the flag yet. A caller that needs it calls the RPC.
+- `ForkEnvironment`. Currently, a copy gets no policy, also when its source has one, so it does not
+  get the default either. Giving each copy the rules of its source is a change to the fork, with or
+  without a default.
 - Paths that create actors without `ate-env-api`, such as the benchmark driver that calls Substrate
   directly.
 - Golden actors of derived templates. Substrate's template controller creates them, so they never
@@ -194,12 +199,12 @@ Proposed, to be decided in the review:
 - **EG-H:** A default that allows hosts is an operator choice. It is off by default, and the threat
   model documents what it exposes.
 - **EG-I:** No default on the fleet configuration in this plan. The fleet plan has it.
-- **EG-J:** `server_default` is computed by comparing the stored rules with the default.
+- **EG-J:** `matches_server_default` is computed by comparing the stored rules with the default.
 
 ## Testing
 
 Unit tests run against `fakecontrol`, as in the per-environment plan. The Kind E2E job deploys
-`ate-env-api` with a default that allows one name. `EG-30` checks DNS only, for the reason the
+`ate-env-api` with a default that allows one name. `EG-29` checks DNS only, for the reason the
 [per-environment plan](./README.md#testing) gives. The other e2e tests set an explicit policy or do
 not depend on egress, so the default does not change them.
 
@@ -212,8 +217,7 @@ One change per pull request:
 
 1. `--default-egress-policy-file` on `ate-env-api`, the default on create, the
    `default_egress_policy` feature, and the egress rows of the threat model.
-2. `server_default` on `GetEnvironmentEgressPolicy`.
+2. `matches_server_default` on `GetEnvironmentEgressPolicy`.
 3. `ate-env manifest --default-egress-policy-file`.
-4. Go and Python SDKs: `server_default`.
-5. Deployment docs.
-6. Kind e2e test.
+4. Deployment docs.
+5. Kind e2e test.
