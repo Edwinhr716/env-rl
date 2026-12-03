@@ -78,11 +78,11 @@ protocol, `ValueError`) fails at acquire or warm time, before any create.
 
 `EgressPolicy` and its parts are frozen dataclasses of tuples, so the canonical value is hashable
 and is the key. Two policies with the same rules in any order get the same key, close to the set
-comparison #49 proposes for `server_default` (`EG-J`). Two policies that allow the same hosts with
-different rule shapes (one rule with two hostnames, or two rules) get different keys. They then use
-separate pools, which costs warm replicas and is never wrong. No policy keys as `None`, and a policy
-with no rules (deny-all) keys as `EgressPolicy()`. The two differ because a server default can allow
-hosts.
+comparison #49 proposes for `matches_server_default` (`EG-J`). Two policies that allow the same
+hosts with different rule shapes (one rule with two hostnames, or two rules) get different keys.
+They then use separate pools, which costs warm replicas and is never wrong. No policy keys as
+`None`, and a policy with no rules (deny-all) keys as `EgressPolicy()`. The two differ because a
+server default can allow hosts.
 
 ### Warm pools per policy
 
