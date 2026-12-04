@@ -471,14 +471,13 @@ type CreateEnvironmentRequest struct {
 	// has one (GetServerInfo lists "default_egress_policy"). A policy in the
 	// request replaces that default and is never merged with it. Unset on a
 	// server with no default writes no policy: Substrate then denies all
-	// egress too. A rule that
-	// Substrate would refuse is INVALID_ARGUMENT and creates nothing. When the
-	// write fails, the server deletes the actor and returns the write's error;
-	// when that delete fails too, INTERNAL, and the environment exists with no
-	// policy. An ate-env-api that predates this field
-	// refuses a request that sets it (INVALID_ARGUMENT); GetServerInfo lists
-	// "egress_policy" when the server accepts it and serves
-	// SetEnvironmentEgressPolicy and GetEnvironmentEgressPolicy.
+	// egress too. A rule that Substrate would refuse is INVALID_ARGUMENT and
+	// creates nothing. When the write fails, the server deletes the actor and
+	// returns the write's error; when that delete fails too, INTERNAL, and
+	// the environment exists with no policy. An ate-env-api that predates
+	// this field refuses a request that sets it (INVALID_ARGUMENT);
+	// GetServerInfo lists "egress_policy" when the server accepts it and
+	// serves SetEnvironmentEgressPolicy and GetEnvironmentEgressPolicy.
 	EgressPolicy  *EgressPolicy `protobuf:"bytes,7,opt,name=egress_policy,json=egressPolicy,proto3" json:"egress_policy,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -2215,9 +2214,8 @@ type GetServerInfoResponse struct {
 	SubstrateVersion string `protobuf:"bytes,3,opt,name=substrate_version,json=substrateVersion,proto3" json:"substrate_version,omitempty"`
 	// Optional features the server serves, e.g. "rootfs_image", "pty",
 	// "suspend_mode", "port_proxy", "time_to_live", "default_egress_policy".
-	// Clients must ignore names
-	// they do not know.
-	// A name keeps its meaning once published.
+	// Clients must ignore names they do not know. A name keeps its meaning
+	// once published.
 	Features      []string `protobuf:"bytes,4,rep,name=features,proto3" json:"features,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

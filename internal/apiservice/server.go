@@ -314,11 +314,12 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 	// A request's policy replaces the server's default and is never merged
 	// with it, also when it has no rules (EG-21).
 	p := req.GetEgressPolicy()
-	if p == nil {
+	serverDefault := p == nil
+	if serverDefault {
 		p = s.DefaultEgressPolicy
 	}
 	if p != nil {
-		if err := s.writeCreateEgressPolicy(ctx, atespace, actor, p); err != nil {
+		if err := s.writeCreateEgressPolicy(ctx, atespace, actor, p, serverDefault); err != nil {
 			return nil, err
 		}
 	}

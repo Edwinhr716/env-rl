@@ -23,10 +23,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/agent-substrate/env/internal/apiservice"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -739,8 +741,18 @@ func TestEG22DefaultEgressPolicyFailureDeletesActor(t *testing.T) {
 	if status.Code(err) != codes.ResourceExhausted || !strings.Contains(err.Error(), "policy store is full") {
 		t.Errorf("CreateEnvironment = %v, want ResourceExhausted with the reason (EG-4)", err)
 	}
+	// The caller sent no policy: the error names the server's default.
+	if !strings.Contains(err.Error(), "the server's default egress policy of environment") {
+		t.Errorf("CreateEnvironment = %v, want an error that names the server's default egress policy", err)
+	}
 	if te.control.Creates() != 1 || te.control.ActorCount() != 0 {
 		t.Errorf("after the failed create: %d CreateActor calls, %d actors; want the one actor created and deleted again", te.control.Creates(), te.control.ActorCount())
+	}
+
+	// A request's own policy is not named as the server's default.
+	_, err = te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "eg-22-own", EgressPolicy: egPolicy(egTLS(egPorts(443), "github.com"))})
+	if status.Code(err) != codes.ResourceExhausted || strings.Contains(err.Error(), "server's default") || !strings.Contains(err.Error(), "the egress policy of environment") {
+		t.Errorf("CreateEnvironment with a policy = %v, want ResourceExhausted that names the egress policy and not the server's default", err)
 	}
 
 	// EG-5: the delete fails too.
@@ -748,6 +760,9 @@ func TestEG22DefaultEgressPolicyFailureDeletesActor(t *testing.T) {
 	_, err = te.envClient.CreateEnvironment(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{Id: "eg-22-kept"})
 	if status.Code(err) != codes.Internal || !strings.Contains(err.Error(), "policy store is full") || !strings.Contains(err.Error(), "delete failed") {
 		t.Errorf("CreateEnvironment = %v, want Internal that names the policy write and the delete failure (EG-5)", err)
+	}
+	if !strings.Contains(err.Error(), "the server's default egress policy of environment") {
+		t.Errorf("CreateEnvironment = %v, want an error that names the server's default egress policy", err)
 	}
 	if n := te.control.ActorCount(); n != 1 {
 		t.Errorf("actors = %d, want 1: the delete failed, and the environment stays", n)
@@ -773,5 +788,66 @@ func TestEG24WarmImageProbesGetNoDefaultEgressPolicy(t *testing.T) {
 	}
 	if n := te.control.EgressPolicyCalls(); n != 0 {
 		t.Errorf("egress policy calls = %d, want 0: a probe gets no policy", n)
+	}
+}
+
+// TestEgressPolicySummary checks the line the server logs for its default
+// egress policy: what each rule allows after the port defaults, and a bounded
+// length for the largest valid policy.
+func TestEgressPolicySummary(t *testing.T) {
+	for name, tc := range map[string]struct {
+		policy *ateenvv1alpha.EgressPolicy
+		want   string
+	}{
+		"nil":            {nil, "no rules (denies all egress)"},
+		"no rules":       {egPolicy(), "no rules (denies all egress)"},
+		"default ports":  {egPolicy(egHTTP(nil, "example.com"), egHTTPS(nil, "pypi.org")), "2 rules, 2 hostnames: http to example.com on port 80; https to pypi.org on port 443"},
+		"explicit ports": {egPolicy(egTLS(egPorts(443, 8443), "pypi.org", "files.pythonhosted.org")), "1 rules, 2 hostnames: tls_passthrough to pypi.org, files.pythonhosted.org on port 443, port 8443"},
+		"all ports":      {egPolicy(egHTTP(egAllPorts(), "*.example.com")), "1 rules, 1 hostnames: http to *.example.com on every port"},
+	} {
+		if got := apiservice.EgressPolicySummary(tc.policy); got != tc.want {
+			t.Errorf("%s: summary = %q, want %q", name, got, tc.want)
+		}
+	}
+
+	// More hostnames than the summary names: the first ones, and a count.
+	hosts := make([]string, 10)
+	for i := range hosts {
+		hosts[i] = fmt.Sprintf("h%d.example.com", i)
+	}
+	got := apiservice.EgressPolicySummary(egPolicy(egHTTPS(nil, hosts...)))
+	if want := "1 rules, 10 hostnames: https to " + strings.Join(hosts[:8], ", ") + " and 2 more on port 443"; got != want {
+		t.Errorf("long rule: summary = %q, want %q", got, want)
+	}
+
+	// The largest valid policy: 256 rules of 256 hostnames of 253 bytes,
+	// each on 16 ports. The summary counts them all and stays one short line.
+	label := strings.Repeat("a", 63)
+	ports := make([]int32, 16)
+	for i := range ports {
+		ports[i] = int32(60000 + i)
+	}
+	rules := make([]*ateenvv1alpha.EgressRule, 256)
+	for r := range rules {
+		names := make([]string, 256)
+		for h := range names {
+			names[h] = fmt.Sprintf("r%03d-h%03d.%s.%s.%s.%s", r, h, label, label, label, strings.Repeat("a", 49))
+		}
+		rules[r] = egTLS(egPorts(ports...), names...)
+	}
+	largest := egPolicy(rules...)
+	data, err := protojson.Marshal(largest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := apiservice.ParseDefaultEgressPolicy(data); err != nil {
+		t.Fatalf("the largest policy is not a valid default, so the bound below proves nothing: %v", err)
+	}
+	got = apiservice.EgressPolicySummary(largest)
+	if !strings.HasPrefix(got, "256 rules, 65536 hostnames: ") || !strings.HasSuffix(got, "; and 248 more rules") || !strings.Contains(got, " and 248 more on port 60000, ") {
+		t.Errorf("largest policy: summary starts %q and ends %q, want the counts, 8 rules of 8 hostnames, and what is left out", got[:min(len(got), 60)], got[max(0, len(got)-40):])
+	}
+	if len(got) > 32<<10 {
+		t.Errorf("largest policy: summary is %d bytes, want at most 32 KiB", len(got))
 	}
 }
