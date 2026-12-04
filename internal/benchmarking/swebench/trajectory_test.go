@@ -16,7 +16,9 @@ package swebench
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -196,7 +198,7 @@ func TestGrades(t *testing.T) {
 	if !def.Grades() {
 		t.Fatal("the default trajectory grades")
 	}
-	for _, n := range []string{"workload-file-read-one", "workload-file-read", "workload-compile", "workload-read-all", "workload-rl-think"} {
+	for _, n := range []string{"workload-file-read-one", "workload-file-read", "workload-compile", "workload-read-all", "workload-rl-think", "workload-rl-coding"} {
 		tr, err := LoadTrajectory(n)
 		if err != nil {
 			t.Fatalf("%s: %v", n, err)
@@ -570,4 +572,214 @@ steps:
 	if got := phases(filepath.Join("..", "..", "..", "benchmarking", "swebench", "r2e-gold.yaml")); len(got) != 1 || got["grade"] != "grade" {
 		t.Errorf("r2e-gold phases = %v, want only grade: grade", got)
 	}
+}
+
+func TestWorkloadRLCodingRenderAndVars(t *testing.T) {
+	tr, err := LoadTrajectory("workload-rl-coding")
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := Instance{InstanceID: "x", Image: "reg/img@" + goodDigest}
+	def, err := tr.Render(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if time.Duration(def.Steps[1].Think) != 3*time.Second {
+		t.Fatalf("default think = %s, want 3s", time.Duration(def.Steps[1].Think))
+	}
+	used, err := tr.VarsUsed(in)
+	if err != nil {
+		t.Fatalf("VarsUsed: %v", err)
+	}
+	wantDefaults := map[string]string{
+		"THINK":      "3s",
+		"DIRTY_MB":   "0",
+		"DIRTY_FILE": "/tmp/.rl-coding-dirty.bin",
+		"READ_ROOT":  ".",
+		"READ_FILES": "15",
+		"CPU_ITERS":  "1150000",
+	}
+	for k, want := range wantDefaults {
+		if used[k] != want {
+			t.Errorf("VarsUsed[%q] = %q, want %q", k, used[k], want)
+		}
+	}
+
+	tr.Vars = map[string]string{
+		"THINK":      "5s",
+		"DIRTY_MB":   "24",
+		"READ_ROOT":  "/testbed",
+		"READ_FILES": "20",
+		"CPU_ITERS":  "500000",
+	}
+	custom, err := tr.Render(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if time.Duration(custom.Steps[1].Think) != 5*time.Second {
+		t.Fatalf("custom think = %s, want 5s", time.Duration(custom.Steps[1].Think))
+	}
+	for _, wantSub := range []string{"dirty_mb='24'", "cpu_iters='500000'", "read_files='20'", "dirty_file='/tmp/.rl-coding-dirty.bin'", "find '/testbed'", `head -n "$read_files"`, "tr '\\n' '\\0' | xargs -0 -r cat --"} {
+		if !strings.Contains(custom.Steps[1].Run, wantSub) {
+			t.Errorf("custom render missing %q in:\n%s", wantSub, custom.Steps[1].Run)
+		}
+	}
+}
+
+func TestWorkloadRLCodingShellExecution(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh not available")
+	}
+	// DIRTY_FILE points every subtest at a file of its own, so the test never
+	// touches the default /tmp/.rl-coding-dirty.bin that other runs on this
+	// host share.
+	dirtyFile := filepath.Join(t.TempDir(), "rl-coding-dirty.bin")
+	dirtyTmp := dirtyFile + ".tmp"
+	cleanupDirty := func() {
+		_ = os.Remove(dirtyFile)
+		_ = os.Remove(dirtyTmp)
+	}
+
+	// The only file under readRoot has a space in its name, so a read count
+	// of len(readContent) proves the file list reached cat NUL-separated.
+	const readContent = "hello world\n"
+	wantRead := fmt.Sprintf("ok read_bytes=%d", len(readContent))
+	readRoot := t.TempDir()
+	if err := os.WriteFile(filepath.Join(readRoot, "file with spaces.txt"), []byte(readContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	renderCmd := func(t *testing.T, vars map[string]string) string {
+		t.Helper()
+		tr, err := LoadTrajectory("workload-rl-coding")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tr.Vars = map[string]string{"DIRTY_FILE": dirtyFile}
+		for k, v := range vars {
+			tr.Vars[k] = v
+		}
+		out, err := tr.Render(Instance{InstanceID: "x", Image: "reg/img@" + goodDigest})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.Steps[1].Run
+	}
+
+	t.Run("rejects non-integer DIRTY_MB, CPU_ITERS and READ_FILES", func(t *testing.T) {
+		for _, tc := range []struct {
+			vars    map[string]string
+			wantErr string
+		}{
+			{map[string]string{"DIRTY_MB": "abc", "CPU_ITERS": "0", "READ_ROOT": readRoot}, "invalid DIRTY_MB"},
+			{map[string]string{"DIRTY_MB": "-1", "CPU_ITERS": "0", "READ_ROOT": readRoot}, "invalid DIRTY_MB"},
+			{map[string]string{"DIRTY_MB": "0", "CPU_ITERS": "abc", "READ_ROOT": readRoot}, "invalid CPU_ITERS"},
+			{map[string]string{"DIRTY_MB": "0", "CPU_ITERS": "0", "READ_FILES": "abc", "READ_ROOT": readRoot}, "invalid READ_FILES"},
+			{map[string]string{"DIRTY_MB": "0", "CPU_ITERS": "0", "READ_FILES": "", "READ_ROOT": readRoot}, "invalid READ_FILES"},
+		} {
+			cmd := exec.Command("sh", "-c", renderCmd(t, tc.vars))
+			out, err := cmd.CombinedOutput()
+			if err == nil {
+				t.Errorf("vars=%v: expected non-zero exit, got success (%q)", tc.vars, string(out))
+			}
+			if !strings.Contains(string(out), tc.wantErr) {
+				t.Errorf("vars=%v: output = %q, want it to contain %q", tc.vars, string(out), tc.wantErr)
+			}
+		}
+	})
+
+	t.Run("fails step and leaves no partial file when dd fails", func(t *testing.T) {
+		cleanupDirty()
+		fakeBin := t.TempDir()
+		fakeDD := filepath.Join(fakeBin, "dd")
+		// Simulate dd writing a partial file and exiting 1 (e.g. ENOSPC).
+		script := "#!/bin/sh\nfor a in \"$@\"; do case \"$a\" in of=*) printf partial > \"${a#of=}\" ;; esac; done\nexit 1\n"
+		if err := os.WriteFile(fakeDD, []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("sh", "-c", renderCmd(t, map[string]string{
+			"DIRTY_MB":  "1",
+			"CPU_ITERS": "0",
+			"READ_ROOT": readRoot,
+		}))
+		cmd.Env = append(os.Environ(), "PATH="+fakeBin+":"+os.Getenv("PATH"))
+		if out, err := cmd.CombinedOutput(); err == nil {
+			t.Fatalf("expected failure when dd exits 1, got success (%q)", string(out))
+		}
+		if _, err := os.Stat(dirtyFile); !os.IsNotExist(err) {
+			t.Errorf("expected %s not to exist after dd failure", dirtyFile)
+		}
+		if _, err := os.Stat(dirtyTmp); !os.IsNotExist(err) {
+			t.Errorf("expected %s to be cleaned up after dd failure", dirtyTmp)
+		}
+	})
+
+	t.Run("writes dirty file atomically and reads a file with spaces in its name", func(t *testing.T) {
+		cleanupDirty()
+		cmd := exec.Command("sh", "-c", renderCmd(t, map[string]string{
+			"DIRTY_MB":  "1",
+			"CPU_ITERS": "10",
+			"READ_ROOT": readRoot,
+		}))
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("expected success, got %v: %s", err, string(out))
+		}
+		if got := strings.TrimSpace(string(out)); got != wantRead {
+			t.Errorf("output = %q, want %q", got, wantRead)
+		}
+		info, err := os.Stat(dirtyFile)
+		if err != nil {
+			t.Fatalf("expected %s to exist: %v", dirtyFile, err)
+		}
+		if info.Size() != 1048576 {
+			t.Errorf("dirty file size = %d, want 1048576", info.Size())
+		}
+		if _, err := os.Stat(dirtyTmp); !os.IsNotExist(err) {
+			t.Errorf("expected %s to be moved away", dirtyTmp)
+		}
+	})
+
+	t.Run("fallback without awk respects CPU_ITERS", func(t *testing.T) {
+		cleanupDirty()
+		noAwkBin := t.TempDir()
+		for _, tool := range []string{"find", "head", "tr", "xargs", "cat", "wc"} {
+			p, err := exec.LookPath(tool)
+			if err != nil {
+				t.Skipf("tool %s not available: %v", tool, err)
+			}
+			if err := os.Symlink(p, filepath.Join(noAwkBin, tool)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cmd := exec.Command("sh", "-c", renderCmd(t, map[string]string{
+			"DIRTY_MB":  "0",
+			"CPU_ITERS": "0",
+			"READ_ROOT": readRoot,
+		}))
+		cmd.Env = []string{"PATH=" + noAwkBin}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("fallback without awk (CPU_ITERS=0) failed: %v: %s", err, string(out))
+		}
+		if got := strings.TrimSpace(string(out)); got != wantRead {
+			t.Errorf("output = %q, want %q", got, wantRead)
+		}
+	})
+
+	t.Run("reports zero bytes and still succeeds when READ_ROOT has no file", func(t *testing.T) {
+		cleanupDirty()
+		cmd := exec.Command("sh", "-c", renderCmd(t, map[string]string{
+			"DIRTY_MB":  "0",
+			"CPU_ITERS": "0",
+			"READ_ROOT": t.TempDir(),
+		}))
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("expected success, got %v: %s", err, string(out))
+		}
+		if got := strings.TrimSpace(string(out)); got != "ok read_bytes=0" {
+			t.Errorf("output = %q, want %q", got, "ok read_bytes=0")
+		}
+	})
 }
