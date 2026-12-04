@@ -16,12 +16,14 @@ package main
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -176,6 +178,10 @@ type manifestConfig struct {
 	// (ate-env-api's -list-environments-atespaces); empty leaves the
 	// server default.
 	listAtespaces string
+	// defaultEgressPolicy is the content of --default-egress-policy-file,
+	// checked: the default egress policy of ate-env-api, rendered as a
+	// ConfigMap that the Deployment mounts (EG-28). Nil renders none.
+	defaultEgressPolicy []byte
 	// portProxyHostSuffix is the domain of the port proxy's hostname form
 	// (ate-env-api's -port-proxy-host-suffix); empty leaves the form off.
 	portProxyHostSuffix string
@@ -643,6 +649,7 @@ binaries default it to the ate-env-guest image published with the release
 func newManifestCommand() *cobra.Command {
 	mCfg := manifestConfig{}
 	var nodeSelector nodeSelectorFlag
+	var defaultEgressPolicyFile string
 
 	cmd := &cobra.Command{
 		Use:   "manifest",
@@ -689,6 +696,13 @@ ate-env manifest workerpool`,
 					return fmt.Errorf("--port-proxy-host-suffix: %w", err)
 				}
 			}
+			if defaultEgressPolicyFile != "" {
+				policy, err := readDefaultEgressPolicy(defaultEgressPolicyFile, os.ReadFile)
+				if err != nil {
+					return err
+				}
+				mCfg.defaultEgressPolicy = policy
+			}
 			if err := writeManifests(cmd.OutOrStdout(), buildManifests(mCfg)); err != nil {
 				return err
 			}
@@ -710,6 +724,7 @@ ate-env manifest workerpool`,
 	cmd.Flags().StringVar(&mCfg.authTokenSecret, "auth-token-secret", defaultAuthTokenSecret, "Kubernetes Secret (key 'token') mounted into ate-env-api; its value is the bearer token ate-env-api requires from callers. Create it with 'ate-env manifest auth-secret'")
 	cmd.Flags().BoolVar(&mCfg.insecureNoAuth, "insecure-no-auth", false, "deploy ate-env-api without a caller token: anyone who can reach its Service can create environments, run commands in them and reach their ports")
 	cmd.Flags().StringVar(&mCfg.listAtespaces, "list-environments-atespaces", "", "comma-separated atespaces whose environments ate-env-api's ListEnvironments returns, or * for any (defaults to ate-env)")
+	cmd.Flags().StringVar(&defaultEgressPolicyFile, "default-egress-policy-file", "", "local file with the default egress policy of ate-env-api, as the protobuf JSON of an EgressPolicy: the policy of each environment created without egress_policy. The manifest carries the file in a ConfigMap, mounts it into ate-env-api and passes it as --default-egress-policy-file; a changed file restarts the Deployment when the manifest is applied. A file that ate-env-api would refuse, or one larger than a ConfigMap holds (1 MiB), is an error. The policy applies to every such environment in every atespace, and the code in an environment can send data to each host the policy allows: name the hosts tasks install from, and avoid *. Limits: docs/security/threat-model.md")
 	cmd.Flags().BoolVar(&mCfg.environmentMetadata, "environment-metadata", false, "let ate-env-api keep the labels and the deadline of an environment, which Substrate has no field for, in one ConfigMap for each such environment in its namespace (--environment-store=configmaps). This gives ate-env-api what it does not have by default: the Kubernetes API token in its pod, and a Role to list, watch, create, update and delete the ConfigMaps of the namespace. Limits: docs/security/threat-model.md")
 	cmd.Flags().StringVar(&mCfg.portProxyAtespaces, "port-proxy-atespaces", "", "comma-separated atespaces whose environments ate-env-api's port proxy forwards to, or * for any (defaults to ate-env)")
 	cmd.Flags().StringVar(&mCfg.portProxyHostSuffix, "port-proxy-host-suffix", "", "domain of two labels or more that turns on the hostname form of ate-env-api's port proxy: <port>-<id>.<domain> and <port>-<id>.<atespace>.<domain> reach an environment port; the manifest renders no Ingress, DNS record or certificate for it (off when empty)")
@@ -990,6 +1005,9 @@ func buildManifests(cfg manifestConfig) []any {
 		role, binding := buildEnvironmentStoreRole(cfg)
 		objs = append(objs, role, binding)
 	}
+	if cfg.defaultEgressPolicy != nil {
+		objs = append(objs, buildDefaultEgressPolicyConfigMap(cfg))
+	}
 	objs = append(objs,
 		buildAPIDeployment(cfg),
 		buildAPIService(cfg),
@@ -998,6 +1016,49 @@ func buildManifests(cfg manifestConfig) []any {
 		objs = append(objs, buildPodMonitoring(apiName, cfg.namespace))
 	}
 	return objs
+}
+
+// The default egress policy of ate-env-api (EG-28): one ConfigMap with the
+// operator's file under one key, mounted read-only into the pod.
+const (
+	defaultEgressPolicyConfigMap = apiName + "-default-egress-policy"
+	defaultEgressPolicyKey       = "policy.json"
+	defaultEgressPolicyMountPath = "/etc/ate-env/default-egress-policy"
+	// defaultEgressPolicyHashAnnotation is on the pod template, with the
+	// SHA-256 of the file: ate-env-api reads the file once at start, so a
+	// changed file must replace the pods, and a changed annotation does.
+	defaultEgressPolicyHashAnnotation = "ate-env.dev/default-egress-policy-sha256"
+	// maxConfigMapBytes is the most the keys and values of one ConfigMap
+	// hold together (Kubernetes' MaxSecretSize, which also bounds a
+	// ConfigMap).
+	maxConfigMapBytes = 1 << 20
+)
+
+// readDefaultEgressPolicy reads the file of --default-egress-policy-file and
+// returns its content when ate-env-api would accept it and a ConfigMap can
+// hold it (EG-28).
+func readDefaultEgressPolicy(path string, readFile func(string) ([]byte, error)) ([]byte, error) {
+	data, err := readFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("--default-egress-policy-file: %w", err)
+	}
+	if _, err := apiservice.ParseDefaultEgressPolicy(data); err != nil {
+		return nil, fmt.Errorf("--default-egress-policy-file %s: %w", path, err)
+	}
+	if size := len(defaultEgressPolicyKey) + len(data); size > maxConfigMapBytes {
+		return nil, fmt.Errorf("--default-egress-policy-file %s: %d bytes, and a ConfigMap holds at most %d (1 MiB) with its key; mount a larger file into ate-env-api another way and set its --default-egress-policy-file", path, len(data), maxConfigMapBytes)
+	}
+	return data, nil
+}
+
+// buildDefaultEgressPolicyConfigMap returns the ConfigMap with the default
+// egress policy, as the operator's file has it.
+func buildDefaultEgressPolicyConfigMap(cfg manifestConfig) *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "ConfigMap"},
+		ObjectMeta: metav1.ObjectMeta{Name: defaultEgressPolicyConfigMap, Namespace: cfg.namespace, Labels: map[string]string{"app": apiName}},
+		Data:       map[string]string{defaultEgressPolicyKey: string(cfg.defaultEgressPolicy)},
+	}
 }
 
 // environmentStoreRoleName names the Role and the RoleBinding of ate-env-api's
@@ -1540,6 +1601,26 @@ func buildAPIDeployment(cfg manifestConfig) *appsv1.Deployment {
 			"prometheus.io/port":   fmt.Sprint(cfg.metricsPort),
 			"prometheus.io/path":   "/metrics",
 		}
+	}
+	if cfg.defaultEgressPolicy != nil {
+		args = append(args, "-default-egress-policy-file="+defaultEgressPolicyMountPath+"/"+defaultEgressPolicyKey)
+		mounts = append(mounts, corev1.VolumeMount{
+			Name:      "default-egress-policy",
+			MountPath: defaultEgressPolicyMountPath,
+			ReadOnly:  true,
+		})
+		volumes = append(volumes, corev1.Volume{
+			Name: "default-egress-policy",
+			VolumeSource: corev1.VolumeSource{
+				ConfigMap: &corev1.ConfigMapVolumeSource{
+					LocalObjectReference: corev1.LocalObjectReference{Name: defaultEgressPolicyConfigMap},
+				},
+			},
+		})
+		if podAnnotations == nil {
+			podAnnotations = map[string]string{}
+		}
+		podAnnotations[defaultEgressPolicyHashAnnotation] = fmt.Sprintf("%x", sha256.Sum256(cfg.defaultEgressPolicy))
 	}
 	// POD_NAMESPACE lets ate-env-api name its own Service for the Host
 	// check when /etc/resolv.conf has no search list.

@@ -7,6 +7,15 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `ate-env manifest --default-egress-policy-file` deploys `ate-env-api` with
+  a default egress policy. It reads a local file, checks it as `ate-env-api`
+  does at start, and renders it into a ConfigMap that the Deployment mounts
+  read-only and passes as `--default-egress-policy-file`. A pod annotation
+  carries a hash of the file, so applying a changed file restarts the
+  Deployment. A file that the server would refuse, or one larger than a
+  ConfigMap holds (1 MiB), fails the command and prints no manifest. Without
+  the flag the manifest is unchanged
+  (docs/plans/egress-policy/default-policy.md).
 - `ate-env-api --default-egress-policy-file` names a file with one egress
   policy, as the protobuf JSON of an `EgressPolicy`. `CreateEnvironment`
   without `egress_policy` then writes that policy before the environment's
