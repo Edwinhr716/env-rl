@@ -442,7 +442,10 @@ func (s *Server) writeEgressPolicy(ctx context.Context, atespace, id string, rul
 // SetEnvironmentEgressPolicy compares policies in (egressPairs). The split of
 // hostnames into rules, and the order of rules, hostnames and ports, do not
 // count. The comparison is literal: "*.example.com" and "a.example.com"
-// differ, and all ports differs from any list of numbers.
+// differ, and all ports differs from any list of numbers. egressPairs skips
+// a rule it cannot read (no protocol, or ports that are not valid), so both
+// policies must be checked ones: a stored policy and the parsed default have
+// no such rule.
 func sameEgressAccess(a, b *ateenvv1alpha.EgressPolicy) bool {
 	as, bs := egressPairs(a), egressPairs(b)
 	if len(as) != len(bs) {
