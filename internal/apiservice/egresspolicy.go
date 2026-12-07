@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/agent-substrate/env/internal/ate"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
@@ -349,7 +350,9 @@ const egressPolicyWriteTries = 3
 
 // SetEnvironmentEgressPolicy replaces the egress policy of an environment, or
 // creates it when the environment has none, and returns it as stored. It is a
-// control plane write: a suspended environment is not woken (EG-8).
+// control plane write: a suspended environment is not woken (EG-8). With
+// wait_for_enforcement it then waits for the removed access to be enforced
+// (waitEgressEnforced); without it, it makes no guest call (EG-35).
 func (s *Server) SetEnvironmentEgressPolicy(ctx context.Context, req *ateenvv1alpha.SetEnvironmentEgressPolicyRequest) (*ateenvv1alpha.SetEnvironmentEgressPolicyResponse, error) {
 	if req.GetId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "id is required")
@@ -364,6 +367,7 @@ func (s *Server) SetEnvironmentEgressPolicy(ctx context.Context, req *ateenvv1al
 	if atespace == "" {
 		atespace = DefaultAtespace
 	}
+	received := time.Now()
 	setSpanEnvAttributes(ctx, atespace, req.GetId())
 	actor, err := s.client.Get(ctx, atespace, req.GetId())
 	if err != nil {
@@ -372,13 +376,22 @@ func (s *Server) SetEnvironmentEgressPolicy(ctx context.Context, req *ateenvv1al
 	setSpanActorAttributes(ctx, actor)
 	rules := substrateEgressRules(req.GetEgressPolicy())
 	for range egressPolicyWriteTries {
-		stored, retry, err := s.writeEgressPolicy(ctx, atespace, req.GetId(), rules)
+		prev, stored, retry, err := s.writeEgressPolicy(ctx, atespace, req.GetId(), rules)
 		if err != nil {
 			return nil, err
 		}
-		if !retry {
-			return &ateenvv1alpha.SetEnvironmentEgressPolicyResponse{EgressPolicy: envEgressPolicy(stored)}, nil
+		if retry {
+			continue
 		}
+		resp := &ateenvv1alpha.SetEnvironmentEgressPolicyResponse{EgressPolicy: envEgressPolicy(stored)}
+		if !req.GetWaitForEnforcement() {
+			return resp, nil
+		}
+		resp.Enforcement, err = s.waitEgressEnforced(ctx, atespace, req.GetId(), prev, req.GetEgressPolicy(), received, time.Now())
+		if err != nil {
+			return nil, err
+		}
+		return resp, nil
 	}
 	// The last retry can come from a delete of the environment: tell it
 	// from a concurrent writer.
@@ -390,81 +403,53 @@ func (s *Server) SetEnvironmentEgressPolicy(ctx context.Context, req *ateenvv1al
 
 // writeEgressPolicy makes one attempt of SetEnvironmentEgressPolicy: it reads
 // the policy, then updates it with the read uid and version as
-// preconditions, or creates it when there is none. retry is true when a
-// concurrent writer won the race (Aborted, AlreadyExists, or a policy deleted
-// between the read and the update).
-func (s *Server) writeEgressPolicy(ctx context.Context, atespace, id string, rules []*ateapipb.EgressRule) (stored *ateapipb.EgressPolicy, retry bool, err error) {
+// preconditions, or creates it when there is none. prev is the policy the
+// write replaced, nil when there was none. retry is true when a concurrent
+// writer won the race (Aborted, AlreadyExists, or a policy deleted between
+// the read and the update).
+func (s *Server) writeEgressPolicy(ctx context.Context, atespace, id string, rules []*ateapipb.EgressRule) (prev, stored *ateapipb.EgressPolicy, retry bool, err error) {
 	cur, err := s.client.GetEgressPolicy(ctx, atespace, id)
 	if errors.Is(err, ate.ErrNotFound) {
 		stored, err = s.client.CreateEgressPolicy(ctx, atespace, id, rules)
 		switch {
 		case err == nil:
-			return stored, false, nil
+			return nil, stored, false, nil
 		case errors.Is(err, ate.ErrAlreadyExists):
-			return nil, true, nil
+			return nil, nil, true, nil
 		case status.Code(err) == codes.FailedPrecondition:
 			// Substrate's answer for a policy under a missing actor: the
 			// environment was deleted after the read of its actor.
-			return nil, false, status.Errorf(codes.NotFound, "environment %q not found", id)
+			return nil, nil, false, status.Errorf(codes.NotFound, "environment %q not found", id)
 		}
-		return nil, false, toGRPCError(err)
+		return nil, nil, false, toGRPCError(err)
 	}
 	if err != nil {
-		return nil, false, toGRPCError(err)
+		return nil, nil, false, toGRPCError(err)
 	}
 	md := cur.GetMetadata()
 	stored, err = s.client.UpdateEgressPolicy(ctx, atespace, id, md.GetUid(), md.GetVersion(), rules)
 	switch {
 	case err == nil:
-		return stored, false, nil
+		return cur, stored, false, nil
 	case status.Code(err) == codes.Aborted, errors.Is(err, ate.ErrNotFound):
-		return nil, true, nil
+		return nil, nil, true, nil
 	}
-	return nil, false, toGRPCError(err)
+	return nil, nil, false, toGRPCError(err)
 }
 
-// egressAccess is one thing a policy allows, in the canonical form of
-// docs/plans/egress-policy/enforcement.md: a protocol to a hostname on a
-// port, after the port defaults, with all ports kept as one value.
-type egressAccess struct {
-	protocol string
-	hostname string
-	port     egressPortKey
-}
-
-// egressAccessSet returns what a policy allows as a set. A rule that sets no
-// protocol or has no valid ports adds nothing: a stored policy has none.
-func egressAccessSet(p *ateenvv1alpha.EgressPolicy) map[egressAccess]struct{} {
-	set := map[egressAccess]struct{}{}
-	for _, r := range p.GetRules() {
-		member, hostnames, ports, err := egressRuleFields(r)
-		if err != nil {
-			continue
-		}
-		keys, err := egressPortKeys(member, ports)
-		if err != nil {
-			continue
-		}
-		for _, h := range hostnames {
-			for _, k := range keys {
-				set[egressAccess{member, h, k}] = struct{}{}
-			}
-		}
-	}
-	return set
-}
-
-// sameEgressAccess reports whether two policies allow the same set (EG-26).
-// The split of hostnames into rules, and the order of rules, hostnames and
-// ports, do not count. The comparison is literal: "*.example.com" and
-// "a.example.com" differ, and all ports differs from any list of numbers.
+// sameEgressAccess reports whether two policies allow the same set of
+// (protocol, hostname, port) after the port defaults (EG-26), in the form
+// SetEnvironmentEgressPolicy compares policies in (egressPairs). The split of
+// hostnames into rules, and the order of rules, hostnames and ports, do not
+// count. The comparison is literal: "*.example.com" and "a.example.com"
+// differ, and all ports differs from any list of numbers.
 func sameEgressAccess(a, b *ateenvv1alpha.EgressPolicy) bool {
-	as, bs := egressAccessSet(a), egressAccessSet(b)
+	as, bs := egressPairs(a), egressPairs(b)
 	if len(as) != len(bs) {
 		return false
 	}
-	for access := range as {
-		if _, ok := bs[access]; !ok {
+	for pair := range as {
+		if !bs[pair] {
 			return false
 		}
 	}

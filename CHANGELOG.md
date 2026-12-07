@@ -16,6 +16,43 @@ user needs to know across them.
   for an environment created under a default that the operator changed since.
   False on a server with no default. The Go and Python clients do not return
   it yet (docs/plans/egress-policy/default-policy.md).
+- Python fleet: `Task.egress_policy` is sent as the `egress_policy` of the
+  task's create, on `SandboxFleet` and `AsyncSandboxFleet`. A task with a
+  policy is always cold-created, since the warm pools hold sandboxes created
+  without one, and a recycle deletes its sandbox. A rule with more than one
+  protocol raises `ValueError` at acquire, before the task's create. Tasks
+  without a policy create as before
+  (docs/plans/fleet-sdk/egress-policy.md, FL-20, FL-21).
+- Go client: `ClientOptions.MetricsRegisterer` also registers the Python
+  client's `ate_env_client_ttfi_seconds`, `ate_env_client_grade_seconds`,
+  `ate_env_client_read_file_seconds` and `ate_env_client_write_file_seconds`
+  (`{status,source}`, `source="direct"`), and the
+  `ate_env_client_<op>_{max,min}_seconds` gauges of every client histogram.
+  The first command of an `Env` from `Create` or `Fork` records `ttfi` from
+  that call. `ShellRequest.Phase` `"grade"` makes `Run` record `grade`.
+  `ReadFile` records `read_file` when the reader ends, `WriteFile` and
+  `WriteFileAt` record `write_file`. `metric_families.json` lists the gauges,
+  and both clients' parity tests check them (#109).
+- Python SDK: `SandboxHandle.set_egress_policy(policy)` and
+  `get_egress_policy()`, with `_async` forms, store and read the egress policy
+  of the handle's environment through its runtime (`Env.set_egress_policy`,
+  `Env.egress_policy`). Both return the stored policy with the port defaults
+  and raise the client's errors. The mock runtime raises
+  `NotImplementedError` (docs/plans/fleet-sdk/egress-policy.md, FL-30).
+- `SetEnvironmentEgressPolicy` accepts `wait_for_enforcement`. The call then
+  returns once the access the change removes is enforced: each removed
+  hostname answers NXDOMAIN inside the environment, and the egress gateway's
+  policy cache has expired, `max(TTL + 5s, 7s)` after the write (15 seconds
+  with the default TTL). A change that removes nothing returns after the
+  write. The probes do not wake a suspended environment. The wait ends with
+  `DeadlineExceeded` at 60 seconds or 1 second before the caller's deadline,
+  and with `FailedPrecondition` on a guest without `NetworkService`. The
+  policy stays written in both cases. Connections opened before the change
+  stay open. The response reports the probed hostnames and the time waited.
+  `GetServerInfo` lists the feature `egress_policy_wait`.
+  `ate-env-api --egress-policy-cache-ttl` (default 10s) sets the gateway's TTL,
+  and `ate-env manifest --egress-policy-cache-ttl` renders it
+  (docs/plans/egress-policy/enforcement.md, EG-35 to EG-43, EG-49, EG-50).
 - `ate-env-api --default-egress-policy-file` names a file with one egress
   policy, as the protobuf JSON of an `EgressPolicy`. `CreateEnvironment`
   without `egress_policy` then writes that policy before the environment's
@@ -24,16 +61,38 @@ user needs to know across them.
   network with no client change. A request's `egress_policy` replaces the
   default, also one with no rules. `GetServerInfo` lists the feature
   `default_egress_policy`. The server reads the file once at start, and a file
-  that is missing or not valid ends the process. `WarmImage` probes and
-  `ForkEnvironment` copies do not get the default. Without the flag nothing
+  that is missing or not valid ends the process. `WarmImage` probes do not
+  get the default. A `ForkEnvironment` copy gets the rules of its source,
+  thus the default's when its source got them. Without the flag nothing
   changes (docs/plans/egress-policy/default-policy.md).
+- E2B classes: `allow_internet_access` and `network` of `create` set the
+  environment's egress policy. `allow_internet_access=False` denies all egress.
+  A `network` that denies `ALL_TRAFFIC` and allows hostnames allows HTTP on
+  port 80 and TLS on port 443 (passthrough on the SNI) to them. A create with
+  neither argument gets the server's default policy, where E2B allows the
+  internet. `allow_internet_access=True` needs a server default. On a server
+  without one, `SUBSTRATE_ENV_E2B_INTERNET_ACCESS=allow-all` allows ports 80
+  and 443 to every host for both; unset, the first gets no egress and the
+  second is refused.
+  IP addresses, CIDR blocks, deny entries other than `ALL_TRAFFIC` and the
+  other `network` keys stay refused, and `update_network` stays refused (see
+  `integrations/e2b/README.md`, E2B-38 to E2B-45).
+- Harbor provider: `network_mode` `no-network` and `allowlist` run on
+  ate-env. `start` writes the policy on the create: `no-network` denies all
+  egress, and `allowlist` allows TLS on port 443 (passthrough on the SNI) and
+  HTTP on port 80 to the allowed hostnames, exact or `*.<name>`. Harbor
+  refuses IP and CIDR entries. A hostname env-rl refuses fails `start`
+  before the image build. Both modes need a server that lists the feature
+  `egress_policy`. A separate verifier environment gets its own policy.
+  `public` changed (see Changed). The policy does not change after start, so
+  Harbor refuses a task whose phases need different policies in one
+  environment (see `docs/plans/harbor`, HB-31 to HB-36 and HB-40).
 - `ate-env-guest` serves `NetworkService.ResolveHosts`: A and AAAA lookups
   sent straight to the nameservers of the environment's `/etc/resolv.conf`,
   without `/etc/hosts` or a cache, so the answer is the one the sandbox's DNS
   relay gives now. It tells NXDOMAIN from an empty answer and from a failure,
-  and asks again over TCP after a truncated UDP reply. `ate-env-api` does not
-  call it yet. `CheckEnvironmentEgress` and the wait for an egress policy
-  change build on it (docs/plans/egress-policy/enforcement.md).
+  and asks again over TCP after a truncated UDP reply. The wait for an egress
+  policy change builds on it (docs/plans/egress-policy/enforcement.md).
 - `ate-env-api -ateapi-ca-file` verifies the control plane's TLS certificate
   against a PEM trust bundle (the servicedns bundle), for
   `-ateapi-server-name` (default `api.ate-system.svc`). It re-reads the file
@@ -43,6 +102,22 @@ user needs to know across them.
   `-skip-verify` decides as before, and the server logs a warning when it
   skips verification.
   `-skip-verify=true` set next to `-ateapi-ca-file` fails at startup.
+- `ate-env-reporter` takes `-ateapi-ca-file` and `-ateapi-server-name` and
+  verifies the control plane's certificate as `ate-env-api` does.
+  `ate-env manifest reporter` mounts the servicedns trust bundle and passes
+  `-ateapi-ca-file`, so a reporter it deploys no longer skips verification.
+  The cluster must serve that bundle as a ClusterTrustBundle, as
+  `ate-env manifest` with router TLS on already requires. Rebuild the
+  reporter image from this release: an older reporter exits on the new flag.
+- `CheckEnvironmentEgress` resolves hostnames from inside an environment with
+  the guest's `ResolveHosts` and returns one result per hostname:
+  addresses, `nxdomain` (the egress policy blocks the name, or it does not
+  exist), `no_records` or an error. It checks DNS only. It wakes a suspended
+  environment, but checks the hostnames first, so a bad request or an empty
+  list does not wake it. A guest that predates `NetworkService` is
+  `FailedPrecondition`. The Go client gains `CheckEgress` (and
+  `Env.CheckEgress`), and the Python client `check_egress` on `Client` and
+  `Env`, which returns the frozen dataclass `EgressHostCheck`.
 - `CreateEnvironment` takes an optional `egress_policy` and writes it as the
   actor's Substrate egress policy before `CreateEnvironment` returns, while the actor is suspended. Each rule
   allows `http`, `https` (intercepted: the task image must trust the egress
@@ -55,7 +130,11 @@ user needs to know across them.
   gives it one, without waking a suspended environment, and
   `GetEnvironmentEgressPolicy` reads it. The Go client gains
   `SetEgressPolicy` and `GetEgressPolicy` (and `Env.SetEgressPolicy`,
-  `Env.EgressPolicy`). The Python client gains `egress_policy` on `create`,
+  `Env.EgressPolicy`). `SetEgressPolicy` returns the
+  `SetEnvironmentEgressPolicyResponse`. Its option `WaitForEnforcement()`
+  sends `wait_for_enforcement`, and the response's `Enforcement` then lists
+  the probed hostnames and the time waited (feature `egress_policy_wait`,
+  EG-44). The Python client gains `egress_policy` on `create`,
   `set_egress_policy` and `get_egress_policy` (and the same on `Env`), which
   take and return the frozen dataclasses `EgressPolicy`, `EgressRule`,
   `HttpRule`, `HttpsRule`, `TlsPassthroughRule` and `Ports` from
@@ -66,8 +145,38 @@ user needs to know across them.
   lands in `ate_env_client_grade_seconds`. `swebench-gold` sets it on
   `run_tests`, and `command-default` and `r2e-gold` on their reward step.
   A trajectory that names no phase keeps its reward step as the grade step.
+- `bench measure -window-start/-window-end` (RFC3339) set the window that the
+  client and `ate-env-api` histogram queries read. They are now range queries
+  in `queries.yaml`, and the window defaults to `start_ts`/`end_ts` of
+  `<dest>/run_window.json`. One `bench measure` after the run thus gives
+  `bench report` in-window histograms, and the report takes those latency
+  stats from Prometheus instead of the traces. A series that first appears
+  inside the window counts from zero. Without a window the queries run as
+  instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- Harbor provider (breaking): a `public` task gets the server's default
+  egress policy. On an `ate-env-api` that does not list the feature
+  `default_egress_policy`, `start` now fails before the image build and the
+  create, and the error names `--default-egress-policy-file` and
+  `public_policy="allow-all"`. On such a server, `public` used to create the
+  environment with no policy, and Substrate denied all its egress. A separate
+  verifier environment that is `public` fails at its own `start`, after the
+  agent ran. Either start `ate-env-api`
+  with `--default-egress-policy-file`, or pass `--ek public_policy=allow-all`,
+  which writes TLS on port 443 (passthrough on the SNI) and HTTP on port 80
+  to every host (`*`). `allow-all` needs the feature `egress_policy`. Another
+  `public_policy` value is a `ValueError`, in `preflight` on Harbor 0.26
+  before a trial is queued (see `docs/plans/harbor`, HB-37 to
+  HB-39).
+- `swebench-loader run -access direct -ateapi-ca-file` verifies the control
+  plane's certificate for `-ateapi-server-name` (default
+  `api.ate-system.svc`), as `ate-env-api` does, whatever address
+  `-control-addr` dials. Before, it checked the host of `-control-addr`, which
+  the servicedns certificate does not carry for
+  `api.ate-system.svc.cluster.local`. It re-reads the bundle when it changes.
+  `-ateapi-skip-verify=true` set next to `-ateapi-ca-file` now fails before
+  the run.
 - `bench run` streams each pod's `trace_collection` archive into the
   extractor instead of buffering it, so harvest memory stays near one copy
   buffer rather than the size of the archive. A failed extraction kills the
@@ -208,9 +317,12 @@ user needs to know across them.
   source's template, so every copy resumes from the source's memory and
   files. Copies are born suspended and wake on their first call. All or
   nothing: a failed copy deletes the others and the tag. The tag of a fork
-  that succeeds stays and is returned in `source_tag`. Copies get no labels,
-  no deadline and no egress policy from the source, thus Substrate denies
-  all their egress. `GetServerInfo` lists `fork_environment`.
+  that succeeds stays and is returned in `source_tag`. Copies get no labels
+  and no deadline from the source. Each copy gets the rules of the source's
+  egress policy, read once before the suspend and written right after the
+  copy's actor is created; a failed write fails the fork like any failed
+  copy. A source with no policy gives copies with none, thus Substrate
+  denies all their egress (#101). `GetServerInfo` lists `fork_environment`.
   The Go client adds `Client.Fork` and `Env.Fork`, the Python client
   `Client.fork` and `Env.fork`, and the CLI `ate-env fork <id> --count N`.
 - `ate-env-api` with `--enable-tracing` stamps the environment or template

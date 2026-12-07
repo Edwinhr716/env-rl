@@ -143,23 +143,36 @@ def test_metric_families(monkeypatch):
     # as test_telemetry_metrics.py does, so the module's maps are untouched.
     monkeypatch.setattr(metrics, "_HISTOGRAMS", {})
     monkeypatch.setattr(metrics, "_SUBPHASE_HISTOGRAMS", {})
-    metrics._histogram("exec")
-    metrics._histogram("suspend")
-    metrics._subphase_histogram("ready_to_first_command")
+    monkeypatch.setattr(metrics, "_EXTREMES", {})
+    monkeypatch.setattr(metrics, "_EXTREME_VALUES", {})
+    collectors = []
+    # The families both clients record (the Go client: AC-G10 of
+    # docs/plans/go-client-parity), each with its max and min gauges.
+    for op in ("exec", "suspend"):
+        collectors.append(metrics._histogram(op))
+        name, doc = metrics.CLIENT_FAMILIES[op]
+        metrics._observe_extremes(name, doc, ["status"], {"status": "ok"}, 0.0)
+    for phase in ("ready_to_first_command", "ttfi", "grade", "read_file", "write_file"):
+        collectors.append(metrics._subphase_histogram(phase))
+        name, doc = metrics.SUBPHASE_FAMILIES[phase]
+        metrics._observe_extremes(
+            name, doc, ["status", "source"], {"status": "ok", "source": "direct"}, 0.0
+        )
+    for mx, mn in metrics._EXTREMES.values():
+        collectors += [mx, mn]
+    kinds = {"histogram": "Histogram", "gauge": "Gauge"}
 
     vectors = load_vector("metric_families.json")
+    assert sorted(v["name"] for v in vectors) == sorted(c._name for c in collectors)
     for v in vectors:
-        found = False
-        name = v["name"]
-        all_hists = {**metrics._HISTOGRAMS, **metrics._SUBPHASE_HISTOGRAMS}
-        for key, hist in all_hists.items():
-            if hist._name == name:
-                found = True
-                assert hist._documentation == v["help"]
-                assert list(hist._labelnames) == v["labels"]
-                assert list(hist._kwargs.get("buckets", [])) == v["buckets"]
-                break
-        assert found, f"metric family {name} not found in client metrics"
+        found = [c for c in collectors if c._name == v["name"]]
+        assert found, f"metric family {v['name']} not found in client metrics"
+        c = found[0]
+        assert type(c).__name__ == kinds[v["type"]]
+        assert c._documentation == v["help"]
+        assert list(c._labelnames) == v["labels"]
+        if v["type"] == "histogram":
+            assert list(c._kwargs.get("buckets", [])) == v["buckets"]
 
 
 def test_rpc_coverage():
@@ -185,6 +198,7 @@ SHARED_SPAN_OPERATIONS = {
     "set_environment_time_to_live",
     "set_environment_egress_policy",
     "get_environment_egress_policy",
+    "check_environment_egress",
     "suspend_environment",
     "delete_environment",
     "fork_environment",
@@ -290,6 +304,9 @@ async def test_spans_parity(v, spans, fake_stack):
             env_pb2.EgressPolicy()
         )
         await client.get_egress_policy(id_val, **atespace_kw)
+    elif op == "check_environment_egress":
+        # No hostnames: the server answers without a guest.
+        await client.check_egress(id_val, [], **atespace_kw)
     elif op == "suspend_environment":
         await client.suspend(id_val, **atespace_kw)
     elif op == "delete_environment":

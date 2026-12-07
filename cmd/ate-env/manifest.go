@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -69,6 +70,22 @@ const (
 	routerCredentialBundlePath = "/run/podidentity.podcert.ate.dev/credential-bundle.pem"
 	routerTrustBundlePath      = "/run/servicedns-ca/trust-bundle.pem"
 )
+
+// servicednsTrustBundle returns the mount and the volume that project the
+// servicedns trust bundle at routerTrustBundlePath. The bundle signs the
+// router's and ate-api-server's serving certificates, and the kubelet
+// rewrites it on rotation.
+func servicednsTrustBundle() (corev1.VolumeMount, corev1.Volume) {
+	signer := "servicedns.podcert.ate.dev/identity"
+	return corev1.VolumeMount{Name: "servicedns-ca", MountPath: path.Dir(routerTrustBundlePath), ReadOnly: true},
+		corev1.Volume{Name: "servicedns-ca", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
+			Sources: []corev1.VolumeProjection{{ClusterTrustBundle: &corev1.ClusterTrustBundleProjection{
+				SignerName:    &signer,
+				LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"podcert.ate.dev/canarying": "live"}},
+				Path:          path.Base(routerTrustBundlePath),
+			}}},
+		}}}
+}
 
 // workerPoolLabel labels the WorkerPool with its own name, and templates
 // select their pool by it. Substrate copies a pool's labels to its workers and
@@ -179,6 +196,10 @@ type manifestConfig struct {
 	// portProxyHostSuffix is the domain of the port proxy's hostname form
 	// (ate-env-api's -port-proxy-host-suffix); empty leaves the form off.
 	portProxyHostSuffix string
+	// egressPolicyCacheTTL is ate-env-api's -egress-policy-cache-ttl,
+	// rendered only when egressPolicyCacheTTLSet: 0 is a valid TTL.
+	egressPolicyCacheTTL    time.Duration
+	egressPolicyCacheTTLSet bool
 	// environmentMetadata turns on ate-env-api's store for the labels and
 	// the deadline of an environment: the server flag, a Role and a
 	// RoleBinding on ConfigMaps in the namespace, and the Kubernetes API
@@ -677,6 +698,10 @@ ate-env manifest workerpool`,
 			if err := mCfg.resolveImages(); err != nil {
 				return err
 			}
+			mCfg.egressPolicyCacheTTLSet = cmd.Flags().Changed("egress-policy-cache-ttl")
+			if mCfg.egressPolicyCacheTTL < 0 {
+				return fmt.Errorf("--egress-policy-cache-ttl %s: want 0 or more", mCfg.egressPolicyCacheTTL)
+			}
 			if _, err := hostcheck.New(mCfg.allowedHosts); err != nil {
 				return fmt.Errorf("--api-allowed-hosts: %w", err)
 			}
@@ -710,6 +735,7 @@ ate-env manifest workerpool`,
 	cmd.Flags().StringVar(&mCfg.authTokenSecret, "auth-token-secret", defaultAuthTokenSecret, "Kubernetes Secret (key 'token') mounted into ate-env-api; its value is the bearer token ate-env-api requires from callers. Create it with 'ate-env manifest auth-secret'")
 	cmd.Flags().BoolVar(&mCfg.insecureNoAuth, "insecure-no-auth", false, "deploy ate-env-api without a caller token: anyone who can reach its Service can create environments, run commands in them and reach their ports")
 	cmd.Flags().StringVar(&mCfg.listAtespaces, "list-environments-atespaces", "", "comma-separated atespaces whose environments ate-env-api's ListEnvironments returns, or * for any (defaults to ate-env)")
+	cmd.Flags().DurationVar(&mCfg.egressPolicyCacheTTL, "egress-policy-cache-ttl", 0, "render ate-env-api's --egress-policy-cache-ttl: the TTL of the egress gateway's policy cache (Substrate's --egress-policy-cache-ttl), which the wait of SetEnvironmentEgressPolicy uses. Unset leaves the server's default, 10s, Substrate's default")
 	cmd.Flags().BoolVar(&mCfg.environmentMetadata, "environment-metadata", false, "let ate-env-api keep the labels and the deadline of an environment, which Substrate has no field for, in one ConfigMap for each such environment in its namespace (--environment-store=configmaps). This gives ate-env-api what it does not have by default: the Kubernetes API token in its pod, and a Role to list, watch, create, update and delete the ConfigMaps of the namespace. Limits: docs/security/threat-model.md")
 	cmd.Flags().StringVar(&mCfg.portProxyAtespaces, "port-proxy-atespaces", "", "comma-separated atespaces whose environments ate-env-api's port proxy forwards to, or * for any (defaults to ate-env)")
 	cmd.Flags().StringVar(&mCfg.portProxyHostSuffix, "port-proxy-host-suffix", "", "domain of two labels or more that turns on the hostname form of ate-env-api's port proxy: <port>-<id>.<domain> and <port>-<id>.<atespace>.<domain> reach an environment port; the manifest renders no Ingress, DNS record or certificate for it (off when empty)")
@@ -1479,10 +1505,10 @@ func buildAPIDeployment(cfg manifestConfig) *appsv1.Deployment {
 			// certificate, so the control plane connection is verified
 			// with it instead of skipping verification.
 			"-ateapi-ca-file="+routerTrustBundlePath)
+		trustMount, trustVolume := servicednsTrustBundle()
 		mounts = append(mounts,
 			corev1.VolumeMount{Name: "podidentity", MountPath: "/run/podidentity.podcert.ate.dev", ReadOnly: true},
-			corev1.VolumeMount{Name: "servicedns-ca", MountPath: "/run/servicedns-ca", ReadOnly: true})
-		servicednsSigner := "servicedns.podcert.ate.dev/identity"
+			trustMount)
 		volumes = append(volumes,
 			corev1.Volume{Name: "podidentity", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
 				Sources: []corev1.VolumeProjection{{PodCertificate: &corev1.PodCertificateProjection{
@@ -1491,13 +1517,7 @@ func buildAPIDeployment(cfg manifestConfig) *appsv1.Deployment {
 					CredentialBundlePath: "credential-bundle.pem",
 				}}},
 			}}},
-			corev1.Volume{Name: "servicedns-ca", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
-				Sources: []corev1.VolumeProjection{{ClusterTrustBundle: &corev1.ClusterTrustBundleProjection{
-					SignerName:    &servicednsSigner,
-					LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"podcert.ate.dev/canarying": "live"}},
-					Path:          "trust-bundle.pem",
-				}}},
-			}}})
+			trustVolume)
 	}
 	if cfg.authTokenSecret != "" {
 		args = append(args, "-auth-token-file="+authTokenMountPath+"/"+authTokenSecretKey)
@@ -1526,6 +1546,9 @@ func buildAPIDeployment(cfg manifestConfig) *appsv1.Deployment {
 	}
 	if cfg.environmentMetadata {
 		args = append(args, "-environment-store=configmaps")
+	}
+	if cfg.egressPolicyCacheTTLSet {
+		args = append(args, "-egress-policy-cache-ttl="+cfg.egressPolicyCacheTTL.String())
 	}
 	ports := []corev1.ContainerPort{{ContainerPort: cfg.apiPort}}
 	var podAnnotations map[string]string

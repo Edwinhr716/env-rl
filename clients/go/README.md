@@ -58,7 +58,7 @@ defer client.Close()
 The `Client` lifecycle methods operate on environments. You can `Create` an environment and get an
 `Env` handle. The `Env` struct exposes `ID`, `Info`, and `Atespace` methods. Other lifecycle
 operations include `Get`, `List`, `SetTimeToLive`, `Fork`, `SetEgressPolicy`, `GetEgressPolicy`,
-`ServerInfo`, `EnsureImageTemplate`, and `ListPlacementDomains`.
+`CheckEgress`, `ServerInfo`, `EnsureImageTemplate`, and `ListPlacementDomains`.
 
 ```go
 env, err := client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "dev1"})
@@ -171,6 +171,20 @@ with no rules denies all egress. Without it, the server writes its default polic
 (`Env.EgressPolicy`) reads it, with the port defaults applied. Check the feature `egress_policy` in
 `ServerInfo` first: an older server refuses the field and the calls.
 
+`SetEgressPolicy` returns once the policy is written. With the option `WaitForEnforcement()`, it
+returns once the access the change removes is enforced for new connections and for DNS (15 seconds
+with the server's default TTL), and the response's `Enforcement` lists the hostnames the server
+probed and the time it waited. The client adds no deadline: the server ends the wait at 60 seconds,
+or 1 second before the caller's deadline, with `codes.DeadlineExceeded`. The policy stays written,
+so a second call with the same policy probes nothing: check with `CheckEgress` instead. Connections
+opened before the change stay open. Check the feature `egress_policy_wait` first: an older server
+refuses the option with `ErrInvalidArgument`.
+
+`CheckEgress` (on `Client` and on `Env`) resolves hostnames from inside the environment and returns
+one `EgressHostCheck` per hostname. `Nxdomain` means that the policy blocks the name, or that the
+name does not exist. It checks DNS only, and it wakes a suspended environment. A server that
+predates it answers `codes.Unimplemented`, and a guest that predates it `ErrFailedPrecondition`.
+
 ```go
 allow := &ateenvv1alpha.EgressPolicy{Rules: []*ateenvv1alpha.EgressRule{{
 	Protocol: &ateenvv1alpha.EgressRule_TlsPassthrough{TlsPassthrough: &ateenvv1alpha.TlsPassthroughRule{
@@ -182,10 +196,12 @@ env, err := client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "dev3
 if err != nil {
 	panic(err)
 }
-// Close the network for a verifier phase.
-if _, err := env.SetEgressPolicy(ctx, &ateenvv1alpha.EgressPolicy{}); err != nil {
+// Close the network for a verifier phase, and wait until it is closed.
+resp, err := env.SetEgressPolicy(ctx, &ateenvv1alpha.EgressPolicy{}, envclient.WaitForEnforcement())
+if err != nil {
 	panic(err)
 }
+fmt.Println(resp.GetEnforcement().GetProbedHostnames(), resp.GetEnforcement().GetWaited().AsDuration())
 ```
 
 ## Give an environment a deadline
@@ -218,9 +234,10 @@ fmt.Println(info.GetExpireTime().AsTime())
 snapshot and creates each copy from the tag, so every copy resumes from the source's memory and
 files. Copies are born suspended and wake on their first call, and the source wakes on its next
 call. A failed copy deletes the others and the tag (a delete that fails is logged by the server and
-leaves that copy). Copies get no labels, no deadline and no egress policy from the source, thus
-Substrate denies all their egress. With `Connections` above one, each copy gets its own connection,
-round robin, as from `Client.Env`. Check `ServerInfo` for the feature `fork_environment` first.
+leaves that copy). Copies get no labels and no deadline from the source. Each copy gets the rules of
+the source's egress policy; a source with no policy gives copies with none, and Substrate denies all
+their egress. With `Connections` above one, each copy gets its own connection, round robin, as from
+`Client.Env`. Check `ServerInfo` for the feature `fork_environment` first.
 
 ```go
 copies, err := env.Fork(ctx, 4) // ids "<id>-<6 hex>-0" to "-3"
@@ -278,9 +295,13 @@ if errors.Is(err, envclient.ErrNotFound) {
 
 The `ClientOptions` struct accepts `TracerProvider`, `TraceServiceName`, and `MetricsRegisterer`.
 With them the client emits spans and records the Prometheus histograms
-`ate_env_client_exec_seconds`, `ate_env_client_suspend_seconds`, and
-`ate_env_client_ready_to_first_command_seconds`. `NewTracerProvider` is the OTLP default; the caller
-owns it and calls `Shutdown` to flush.
+`ate_env_client_exec_seconds`, `ate_env_client_suspend_seconds`,
+`ate_env_client_ready_to_first_command_seconds`, `ate_env_client_ttfi_seconds`,
+`ate_env_client_grade_seconds`, `ate_env_client_read_file_seconds`, and
+`ate_env_client_write_file_seconds`, each with `ate_env_client_<op>_{max,min}_seconds` gauges, the
+families of the Python client. `ttfi` runs from the `Create` or `Fork` call to the first command of
+the `Env` it returned. `Run` records `grade` when `ShellRequest.Phase` is `"grade"`.
+`NewTracerProvider` is the OTLP default; the caller owns it and calls `Shutdown` to flush.
 
 ```go
 tp, err := envclient.NewTracerProvider(ctx, "my-trainer")

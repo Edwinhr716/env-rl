@@ -65,7 +65,7 @@ type ClientOptions struct {
 	// get_environment, list_environments, suspend_environment,
 	// delete_environment, set_environment_time_to_live, fork_environment,
 	// set_environment_egress_policy, get_environment_egress_policy,
-	// get_server_info, get_image_status,
+	// check_environment_egress, get_server_info, get_image_status,
 	// ensure_image_template, list_placement_domains, warm_image,
 	// start_process, exec, read_file, write_file) with ate.* / ate_env.* attributes, the same as the Python
 	// client's, and send their W3C trace context to ate-env-api so its spans
@@ -80,12 +80,22 @@ type ClientOptions struct {
 	TraceServiceName string
 
 	// MetricsRegisterer, when set, registers the client's Prometheus
-	// histograms on it: ate_env_client_exec_seconds{status},
-	// ate_env_client_suspend_seconds{status}, and
-	// ate_env_client_ready_to_first_command_seconds{status,source} with
-	// source="direct". Env.Run and Env.Shell observe
-	// ate_env_client_exec_seconds (a non-zero exit code still counts as
-	// status="ok"); Env.StartProcess and Process.Wait do not. Registration
+	// histograms on it, the families the Python client records:
+	// ate_env_client_exec_seconds{status},
+	// ate_env_client_suspend_seconds{status}, and, with source="direct",
+	// ate_env_client_{ready_to_first_command,ttfi,grade,read_file,write_file}_seconds{status,source}.
+	// Each histogram has two gauges with its labels,
+	// ate_env_client_<op>_max_seconds and ate_env_client_<op>_min_seconds,
+	// holding its largest and smallest observation. Env.Run and Env.Shell
+	// observe ate_env_client_exec_seconds (a non-zero exit code still counts
+	// as status="ok"); Env.StartProcess and Process.Wait do not. The first
+	// Run or StartProcess of an Env observes ready_to_first_command, and
+	// ttfi (from the Create or Fork call) on an Env that Create or Fork
+	// returned. Run with ShellRequest.Phase "grade" also observes
+	// ate_env_client_grade_seconds, with status="error" on an error or a
+	// timeout. ReadFile observes read_file once the reader ends (EOF, an
+	// error or Close), WriteFile and WriteFileAt observe write_file. Those
+	// four families record status "ok" or "error". Registration
 	// is idempotent per registry, so two Clients sharing one registerer
 	// share the collectors; NewClient returns an error if a conflicting
 	// collector (another type, label set or order, or bucket list) is
@@ -263,6 +273,7 @@ func (c *Client) withAuth(ctx context.Context) context.Context {
 // starts it using the gRPC EnvironmentService. The returned Env keeps the
 // connection the call went on (see ClientOptions.Connections).
 func (c *Client) Create(ctx context.Context, req *ateenvv1alpha.CreateEnvironmentRequest) (_ *Env, err error) {
+	asked := time.Now()
 	ctx, span := c.tracer.startRPC(ctx, opCreateEnvironment, "CreateEnvironment",
 		AttrActorName.String(req.GetId()),
 		AttrAtespace.String(req.GetAtespace()),
@@ -281,7 +292,9 @@ func (c *Client) Create(ctx context.Context, req *ateenvv1alpha.CreateEnvironmen
 		AttrAtespace.String(created.GetAtespace()),
 		AttrTemplateName.String(created.GetTemplate().GetName()),
 		AttrTemplateAtespace.String(created.GetTemplate().GetAtespace()))
-	return c.envOn(cn, created.GetAtespace(), created.GetId()), nil
+	e := c.envOn(cn, created.GetAtespace(), created.GetId())
+	e.askedAt = asked
+	return e, nil
 }
 
 // Get returns the environment's current status and configuration using the
@@ -428,6 +441,7 @@ func (c *Client) Fork(ctx context.Context, req *ateenvv1alpha.ForkEnvironmentReq
 }
 
 func (c *Client) fork(ctx context.Context, cn *conn, req *ateenvv1alpha.ForkEnvironmentRequest) (_ []*Env, err error) {
+	asked := time.Now()
 	ctx, span := c.tracer.startRPC(ctx, opForkEnvironment, "ForkEnvironment", AttrActorName.String(req.GetId()), AttrAtespace.String(req.GetAtespace()))
 	defer func() { endSpan(span, err) }()
 	resp, err := cn.env.ForkEnvironment(c.withAuth(ctx), req)
@@ -436,35 +450,64 @@ func (c *Client) fork(ctx context.Context, cn *conn, req *ateenvv1alpha.ForkEnvi
 	}
 	envs := make([]*Env, 0, len(resp.GetEnvironments()))
 	for _, e := range resp.GetEnvironments() {
-		envs = append(envs, c.envOn(c.pickEnv(), e.GetAtespace(), e.GetId()))
+		env := c.envOn(c.pickEnv(), e.GetAtespace(), e.GetId())
+		env.askedAt = asked
+		envs = append(envs, env)
 	}
 	return envs, nil
 
 }
 
 // SetEgressPolicy replaces the egress policy of the environment with policy,
-// or gives it one when it has none, and returns the policy as stored, with
-// the port defaults applied. A policy with no rules denies all egress. It
-// does not wake a suspended environment. A rule Substrate would refuse wraps
-// ErrInvalidArgument, and an environment that does not exist ErrNotFound.
-// codes.Aborted means concurrent writers kept changing the policy; try
-// again. A running environment applies a change within seconds, and
-// connections already open stay open. Like Create with EgressPolicy, the
-// client does not check ServerInfo itself: a server that predates the RPC
-// answers codes.Unimplemented, so check the "egress_policy" feature first.
-func (c *Client) SetEgressPolicy(ctx context.Context, atespace, id string, policy *ateenvv1alpha.EgressPolicy) (*ateenvv1alpha.EgressPolicy, error) {
-	return c.setEgressPolicy(ctx, c.pick(), atespace, id, policy)
+// or gives it one when it has none, and returns the response, whose
+// EgressPolicy is the policy as stored, with the port defaults applied. A
+// policy with no rules denies all egress. It does not wake a suspended
+// environment. A rule Substrate would refuse wraps ErrInvalidArgument, and an
+// environment that does not exist ErrNotFound. codes.Aborted means concurrent
+// writers kept changing the policy; try again. A running environment applies
+// a change within seconds, and connections already open stay open. Like
+// Create with EgressPolicy, the client does not check ServerInfo itself: a
+// server that predates the RPC answers codes.Unimplemented, so check the
+// "egress_policy" feature first. WaitForEnforcement makes it wait for the
+// change to be enforced.
+func (c *Client) SetEgressPolicy(ctx context.Context, atespace, id string, policy *ateenvv1alpha.EgressPolicy, opts ...SetEgressPolicyOption) (*ateenvv1alpha.SetEnvironmentEgressPolicyResponse, error) {
+	return c.setEgressPolicy(ctx, c.pick(), atespace, id, policy, opts)
 }
 
-func (c *Client) setEgressPolicy(ctx context.Context, cn *conn, atespace, id string, policy *ateenvv1alpha.EgressPolicy) (_ *ateenvv1alpha.EgressPolicy, err error) {
+// SetEgressPolicyOption changes a SetEgressPolicy call.
+type SetEgressPolicyOption func(*ateenvv1alpha.SetEnvironmentEgressPolicyRequest)
+
+// WaitForEnforcement makes SetEgressPolicy return once the access the change
+// removes is enforced for new connections and for DNS: each removed hostname
+// answers NXDOMAIN inside the environment, and the egress gateway's policy
+// cache has expired (15 seconds with the server's default TTL). The response's
+// Enforcement lists the hostnames the server probed and the time it waited.
+// The probes do not wake a suspended environment. The client adds no
+// deadline. The server ends the wait at 60 seconds, or 1 second before the
+// caller's deadline, with codes.DeadlineExceeded, and a guest that predates
+// NetworkService wraps ErrFailedPrecondition. The policy stays written in
+// both cases, so a second call with the same policy probes nothing: check
+// with CheckEgress instead. Connections opened before the change stay open.
+// A server that predates the wait refuses it with ErrInvalidArgument, so
+// check the "egress_policy_wait" feature first.
+func WaitForEnforcement() SetEgressPolicyOption {
+	return func(req *ateenvv1alpha.SetEnvironmentEgressPolicyRequest) { req.WaitForEnforcement = true }
+}
+
+func (c *Client) setEgressPolicy(ctx context.Context, cn *conn, atespace, id string, policy *ateenvv1alpha.EgressPolicy, opts []SetEgressPolicyOption) (_ *ateenvv1alpha.SetEnvironmentEgressPolicyResponse, err error) {
 	ctx, span := c.tracer.startRPC(ctx, opSetEnvironmentEgressPolicy, "SetEnvironmentEgressPolicy", AttrActorName.String(id), AttrAtespace.String(atespace))
 	defer func() { endSpan(span, err) }()
 	req := &ateenvv1alpha.SetEnvironmentEgressPolicyRequest{Id: id, Atespace: atespace, EgressPolicy: policy}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(req)
+		}
+	}
 	resp, err := cn.env.SetEnvironmentEgressPolicy(c.withAuth(ctx), req)
 	if err != nil {
 		return nil, fromGRPCError(err)
 	}
-	return resp.GetEgressPolicy(), nil
+	return resp, nil
 }
 
 // GetEgressPolicy returns the egress policy of the environment, with the
@@ -484,6 +527,35 @@ func (c *Client) getEgressPolicy(ctx context.Context, cn *conn, atespace, id str
 		return nil, fromGRPCError(err)
 	}
 	return resp.GetEgressPolicy(), nil
+}
+
+// CheckEgress resolves hostnames from inside the environment, with its
+// nameservers and no cache, and returns one result per hostname in request
+// order. An nxdomain result means that the egress policy blocks the name, or
+// that the name does not exist. It checks DNS only. It wakes a suspended
+// environment, which can take longer than a short deadline. More than 256
+// hostnames, or one that is not a DNS name (a wildcard, an IP literal), wraps
+// ErrInvalidArgument without a wake, and an empty list returns no results
+// without a wake. An environment that does not exist wraps ErrNotFound. A
+// guest that predates name resolution, or whose /etc/resolv.conf names no
+// nameserver, wraps ErrFailedPrecondition. A server that predates the RPC
+// answers codes.Unimplemented.
+func (c *Client) CheckEgress(ctx context.Context, atespace, id string, hostnames []string) ([]*ateenvv1alpha.EgressHostCheck, error) {
+	return c.checkEgress(ctx, c.pick(), atespace, id, hostnames)
+}
+
+func (c *Client) checkEgress(ctx context.Context, cn *conn, atespace, id string, hostnames []string) (_ []*ateenvv1alpha.EgressHostCheck, err error) {
+	ctx, span := c.tracer.startRPC(ctx, opCheckEnvironmentEgress, "CheckEnvironmentEgress", AttrActorName.String(id), AttrAtespace.String(atespace))
+	defer func() { endSpan(span, err) }()
+	req := &ateenvv1alpha.CheckEnvironmentEgressRequest{Id: id, Atespace: atespace, Hostnames: hostnames}
+	// The call wakes the environment, so its trailer can carry a start
+	// failure (see StartError). cn.env reads no trailers: read it here.
+	var md metadata.MD
+	resp, err := cn.env.CheckEnvironmentEgress(c.withAuth(ctx), req, grpc.Trailer(&md))
+	if err != nil {
+		return nil, fromGRPCError(markEnv(err, md, atespace, id))
+	}
+	return resp.GetResults(), nil
 }
 
 // ServerInfo returns the server implementation, its version, the Substrate

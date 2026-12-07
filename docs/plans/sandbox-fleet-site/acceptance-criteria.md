@@ -25,6 +25,7 @@ with the commit of each component.
 | FS-17 | Fleet page at scale                      | 5     |
 | FS-18 | Cluster page at scale                    | 4     |
 | FS-19 | Run trace is readable                    | 6     |
+| FS-20 | Reporter verifies the control plane      | 3     |
 
 ## FS-1: Inventory freshness
 
@@ -211,13 +212,13 @@ Added by pull request 7.
   under the `ateattr` keys `ateapi` stamps on its actor RPCs. `ate.atespace` and `ate.actor.name`
   (the environment id) go on the environment and the eight guest calls, also failed ones. Once
   `CreateEnvironment`, `GetEnvironment`, `ForkEnvironment` (the source),
-  `SetEnvironmentEgressPolicy` or `GetEnvironmentEgressPolicy` (on an environment with no policy)
-  has the actor, `ate.actor.uid`, `ate.actor.version` (an int64), `ate.template.name` and
-  `ate.template.atespace` join them. `ListEnvironments` carries `ate.atespace`. The template calls
-  carry `ate.atespace`, `ate.template.name` and `ate.template.atespace`, with the derived template
-  once its name is known. `GetServerInfo` and a `ListPlacementDomains` that names no template carry
-  no `ate.*` attribute. A name Substrate would refuse is not stamped. No span attribute, status or
-  event carries the caller's bearer token.
+  `SetEnvironmentEgressPolicy`, `GetEnvironmentEgressPolicy` (on an environment with no policy) or
+  `CheckEnvironmentEgress` has the actor, `ate.actor.uid`, `ate.actor.version` (an int64),
+  `ate.template.name` and `ate.template.atespace` join them. `ListEnvironments` carries
+  `ate.atespace`. The template calls carry `ate.atespace`, `ate.template.name` and
+  `ate.template.atespace`, with the derived template once its name is known. `GetServerInfo` and a
+  `ListPlacementDomains` that names no template carry no `ate.*` attribute. A name Substrate would
+  refuse is not stamped. No span attribute, status or event carries the caller's bearer token.
 - Pass rule: the named tests pass in the Go CI job, and in a Cloud Trace query on `ate.actor.name`
   an environment's `ate-env-api` and `ateapi` spans come up together.
 
@@ -281,3 +282,25 @@ Added by pull request 5c.
   scrolls sideways below 640 px. The bar caps of `ParseRunTrace` do not change.
 - Pass rule: the named tests pass in the Go CI job, and in the page of the run every bar's label can
   be read without hovering.
+
+## FS-20: Reporter verifies the control plane
+
+Added for known gap 4 of the threat model (#44), as `AE-14` to `AE-17` did for `ate-env-api`. Met by
+#104.
+
+- Command:
+  `go test -race -run 'TestMainVerifiesTheControlPlane|TestClientConfigWiresControlTLS|TestControlTLSConfig|TestManifestReporterVerifiesTheControlPlane|TestManifestReporterRejects' ./cmd/ate-env-reporter ./internal/ate ./cmd/ate-env`,
+  with `TestServerTrustConfigFollowsRotation` in `internal/routertls` for the re-read.
+- Expected: with `-ateapi-ca-file`, `ate-env-reporter` completes the TLS handshake with a control
+  plane whose certificate chains to a CA of that bundle and carries `-ateapi-server-name` (default
+  `api.ate-system.svc`), and never completes it with a certificate from another CA or for another
+  name. It exits at startup, before it dials, when the bundle is missing or holds no certificate, or
+  when `-skip-verify=true` is set explicitly next to it. Without `-ateapi-ca-file`, `-skip-verify`
+  decides as before, and the reporter logs a warning when it skips verification. The bundle is read
+  again when it changes (`routertls.ServerTrustConfig`, `AE-15`). `ate-env manifest reporter` passes
+  `-ateapi-ca-file=/run/servicedns-ca/trust-bundle.pem` and projects the servicedns
+  ClusterTrustBundle there, read-only, and an `--out-dir` that overlaps `/run/servicedns-ca` is
+  refused.
+- Pass rule: the named tests pass in the Go CI job, and the reporter Deployment of FS-14 turns ready
+  in the `E2E Kind and Smoke Test` job, which it does only after a tick over the verified connection
+  wrote a snapshot.

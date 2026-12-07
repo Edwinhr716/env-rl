@@ -160,6 +160,7 @@ func main() {
 		ppAtespaces       = flag.String("port-proxy-atespaces", ate.DefaultAtespace, "comma-separated atespaces whose environments the port proxy forwards to, or * for any")
 		listAtespaces     = flag.String("list-environments-atespaces", listEnvironmentsAtespacesDefault, "comma-separated atespaces whose environments ListEnvironments returns, or * for any; a request for another atespace gets PermissionDenied")
 		defaultEgress     = flag.String("default-egress-policy-file", "", "file with the egress policy, as the protobuf JSON of an EgressPolicy, that CreateEnvironment writes for a request without egress_policy, before the environment's first wake; read once at start, and a file that is missing or not valid ends the process. Empty (the default) writes none, and Substrate denies all egress of such an environment. A request's egress_policy replaces this policy, also one with no rules. The policy applies to every such environment in every atespace, and the code in an environment can send data to each host the policy allows: name the hosts tasks install from, and avoid *. Limits: docs/security/threat-model.md")
+		egressCacheTTL    = flag.Duration("egress-policy-cache-ttl", apiservice.DefaultEgressPolicyCacheTTL, "the TTL of the egress gateway's policy cache, Substrate's --egress-policy-cache-ttl: set it to the value of your egress gateway. SetEnvironmentEgressPolicy with wait_for_enforcement waits max(TTL + 5s, 7s) after a write that removes access. 0 is valid; a negative value ends the process")
 		ppOrigins         = flag.String("port-proxy-trusted-origins", "", "comma-separated browser origins (scheme://host[:port]) whose pages may use the port proxy's path form and hostname form, next to the request's own origin")
 		ppHostSuffix      = flag.String("port-proxy-host-suffix", "", "domain name of two labels or more that turns on the port proxy's hostname form: a request whose Host is <port>-<id>.<domain>, or <port>-<id>.<atespace>.<domain>, goes to that environment port with the caller checks of the path form. The domain and every name below it serve environment ports only, never the API. Wildcard DNS and TLS for it are provided in front of ate-env-api. Empty (the default) turns the form off")
 		ppHeaderTimeout   = flag.Duration("port-proxy-response-header-timeout", 0, "how long the port proxy waits for a daemon's response headers; 0 means no limit, and the caller's deadline applies")
@@ -170,7 +171,7 @@ func main() {
 		atenetServerName  = flag.String("atenet-server-name", "atenet-router.ate-system.svc", "name the router's serving certificate must carry; used with -atenet-client-cert")
 		skipVerify        = flag.Bool("skip-verify", true, "skip TLS certificate verification on the control plane connection; ignored with -ateapi-ca-file, and an error when set explicitly next to it")
 		ateapiCAFile      = flag.String("ateapi-ca-file", "", "PEM trust bundle that signs the control plane's serving certificate (the servicedns bundle). Set, the connection verifies that certificate for -ateapi-server-name instead of skipping verification. The file is re-read when it changes, so a rotated CA needs no restart")
-		ateapiServerName  = flag.String("ateapi-server-name", defaultATEAPIServerName, "name the control plane's serving certificate must carry; used with -ateapi-ca-file")
+		ateapiServerName  = flag.String("ateapi-server-name", ate.DefaultControlServerName, "name the control plane's serving certificate must carry; used with -ateapi-ca-file")
 		tokenFile         = flag.String("ateapi-token-file", "", "file with a bearer token for the control plane, e.g. a projected ServiceAccount token with the ateapi audience")
 		authTokenFile     = flag.String("auth-token-file", "", "file with a bearer token required from gRPC, MCP and port-proxy callers; re-read when the file changes")
 		wakeBudget        = flag.Duration("wake-budget", apiservice.DefaultWakeBudget, "how long a guest gRPC call waits for a suspended environment to wake before failing; cold image pulls, cross-region snapshot reads and the template's wakeup probe exceed the router's own hold of about 10 s. A port-proxy request waits on the router instead and gets 503 with Retry-After while the wake goes on; this budget applies to it only when the router refuses the tunnel itself")
@@ -207,6 +208,9 @@ func main() {
 	// not wait for Substrate to fail.
 	if err := checkEnvironmentStoreFlags(*environmentStore, *storeQPS, *storeBurst); err != nil {
 		log.Fatal(err)
+	}
+	if *egressCacheTTL < 0 {
+		log.Fatalf("--egress-policy-cache-ttl %s: want 0 or more", *egressCacheTTL)
 	}
 	defaultEgressPolicy, err := loadDefaultEgressPolicy(*defaultEgress, os.ReadFile)
 	if err != nil {
@@ -290,7 +294,7 @@ func main() {
 		log.Printf("WARNING: no -atenet-client-cert: dialing the router's plaintext listeners (%s, CONNECT %q), which no Substrate release serves since v0.6.0; only the test fakes do", *atenet, *atenetConn)
 	}
 
-	controlTLS, err := controlTLSConfig(flag.CommandLine, *ateapiCAFile, *ateapiServerName)
+	controlTLS, err := ate.ControlTLSConfig(flag.CommandLine, "skip-verify", *ateapiCAFile, *ateapiServerName)
 	if err != nil {
 		log.Fatalf("control plane TLS: %v", err)
 	}
@@ -332,6 +336,7 @@ func main() {
 	apisvc.WarmMaxProbesPerNode = *warmMaxProbes
 	apisvc.ListEnvironmentsAtespaces = listScope
 	apisvc.DefaultEgressPolicy = defaultEgressPolicy
+	apisvc.EgressPolicyCacheTTL = *egressCacheTTL
 	apisvc.Info = apiservice.ServerInfo{
 		Version:   buildVersion(),
 		PortProxy: *atenetConn != "",
@@ -653,26 +658,6 @@ func portProxyOptions(base portproxy.Options, apisvc *apiservice.Server, callerA
 		base.AuthenticateCapability = callerAuth.CheckCapability
 	}
 	return base
-}
-
-// defaultATEAPIServerName is the name on the serving certificate of
-// Substrate's ate-api-server (docs/guides/authentication.md in Substrate).
-const defaultATEAPIServerName = "api.ate-system.svc"
-
-// controlTLSConfig returns the TLS configuration that verifies the control
-// plane's certificate against caFile for serverName, or nil without caFile
-// (the connection then follows -skip-verify). -skip-verify=true set
-// explicitly next to caFile is an error: the two contradict each other.
-func controlTLSConfig(fs *flag.FlagSet, caFile, serverName string) (*tls.Config, error) {
-	if caFile == "" {
-		return nil, nil
-	}
-	skip := false
-	fs.Visit(func(f *flag.Flag) { skip = skip || (f.Name == "skip-verify" && f.Value.String() == "true") })
-	if skip {
-		return nil, errors.New("-skip-verify=true contradicts -ateapi-ca-file; drop one")
-	}
-	return routertls.ServerTrustConfig(caFile, serverName, "the control plane")
 }
 
 // resolveGuestRPCOptions resolves -router-pool-size and -reactive-wake, giving

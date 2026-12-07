@@ -49,6 +49,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"google.golang.org/protobuf/types/known/emptypb"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
@@ -1017,8 +1018,8 @@ func TestEG15GoClientEgressPolicy(t *testing.T) {
 		t.Errorf("GetEgressPolicy after Create = %v, %v, want %v", got, err, withDefault("pypi.org"))
 	}
 	set, err := e.SetEgressPolicy(ctx, &ateenvv1alpha.EgressPolicy{Rules: []*ateenvv1alpha.EgressRule{https("github.com")}})
-	if err != nil || !proto.Equal(set, withDefault("github.com")) {
-		t.Errorf("Env.SetEgressPolicy = %v, %v, want %v", set, err, withDefault("github.com"))
+	if err != nil || !proto.Equal(set.GetEgressPolicy(), withDefault("github.com")) || set.GetEnforcement() != nil {
+		t.Errorf("Env.SetEgressPolicy = %v, %v, want policy %v and no enforcement", set, err, withDefault("github.com"))
 	}
 	if got, err := e.EgressPolicy(ctx); err != nil || !proto.Equal(got, withDefault("github.com")) {
 		t.Errorf("Env.EgressPolicy = %v, %v, want %v", got, err, withDefault("github.com"))
@@ -1033,5 +1034,130 @@ func TestEG15GoClientEgressPolicy(t *testing.T) {
 	plain := f.create(t, "sb-noeg")
 	if _, err := plain.EgressPolicy(ctx); !errors.Is(err, env.ErrNotFound) {
 		t.Errorf("EgressPolicy with no policy: got %v, want ErrNotFound", err)
+	}
+}
+
+// TestEG44GoClientEgressPolicyWait checks EG-44: SetEgressPolicy with
+// WaitForEnforcement (on the Client and on an Env) sends
+// wait_for_enforcement and returns the response with the server's
+// Enforcement, and the client calls no GetServerInfo.
+func TestEG44GoClientEgressPolicyWait(t *testing.T) {
+	f := newFixture(t)
+	f.service.EgressPolicyCacheTTL = 0 // the shortest wait, the 7 second DNS floor, which the test sleeps
+	ctx := t.Context()
+	srv := grpc.NewServer()
+	ateenvv1alpha.RegisterNetworkServiceServer(srv, staticNetwork{})
+	t.Cleanup(srv.Stop)
+	f.router.Register("sb-wait", srv)
+	passthrough := func(hosts ...string) *ateenvv1alpha.EgressPolicy {
+		return &ateenvv1alpha.EgressPolicy{Rules: []*ateenvv1alpha.EgressRule{{Protocol: &ateenvv1alpha.EgressRule_TlsPassthrough{TlsPassthrough: &ateenvv1alpha.TlsPassthroughRule{Hostnames: hosts, Ports: &ateenvv1alpha.Ports{Numbers: []int32{443}}}}}}}
+	}
+	e, err := f.client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "sb-wait", Atespace: "envs", EgressPolicy: passthrough("pypi.org")})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	from := f.calls.mark()
+
+	// A change that removes nothing from a policy written at create returns
+	// after the write, with an Enforcement that probed nothing.
+	resp, err := f.client.SetEgressPolicy(ctx, "envs", "sb-wait", passthrough("pypi.org", "blocked.example.com"), env.WaitForEnforcement())
+	if err != nil {
+		t.Fatalf("SetEgressPolicy with WaitForEnforcement adding a host: %v", err)
+	}
+	if got := resp.GetEgressPolicy().GetRules()[0].GetTlsPassthrough().GetHostnames(); !slices.Equal(got, []string{"pypi.org", "blocked.example.com"}) {
+		t.Errorf("SetEgressPolicy stored hostnames %v, want [pypi.org blocked.example.com]", got)
+	}
+	if enf := resp.GetEnforcement(); enf == nil || len(enf.GetProbedHostnames()) != 0 || enf.GetWaited() == nil || enf.GetWaited().AsDuration() >= 7*time.Second {
+		t.Errorf("SetEgressPolicy adding a host: Enforcement = %v, want one with no probed hostnames and a waited time under 7s", enf)
+	}
+
+	// Removing blocked.example.com probes it until NXDOMAIN, which the guest
+	// answers at once, and waits for the time condition.
+	start := time.Now()
+	resp, err = e.SetEgressPolicy(ctx, passthrough("pypi.org"), env.WaitForEnforcement())
+	if err != nil {
+		t.Fatalf("Env.SetEgressPolicy with WaitForEnforcement removing a host: %v", err)
+	}
+	enf := resp.GetEnforcement()
+	if !slices.Equal(enf.GetProbedHostnames(), []string{"blocked.example.com"}) {
+		t.Errorf("Env.SetEgressPolicy removing a host: ProbedHostnames = %v, want [blocked.example.com]", enf.GetProbedHostnames())
+	}
+	if waited := enf.GetWaited().AsDuration(); waited < 7*time.Second || waited > time.Since(start) {
+		t.Errorf("Env.SetEgressPolicy removing a host: Waited = %v, want at least 7s and at most the call's %v", waited, time.Since(start))
+	}
+
+	// A nil option is ignored instead of panicking.
+	if resp, err := e.SetEgressPolicy(ctx, passthrough("pypi.org"), nil); err != nil || resp.GetEnforcement() != nil {
+		t.Errorf("Env.SetEgressPolicy with nil option = %v, %v, want no error and no enforcement", resp, err)
+	}
+
+	f.calls.mu.Lock()
+	defer f.calls.mu.Unlock()
+	for _, c := range f.calls.calls[from:] {
+		if c.method != ateenvv1alpha.EnvironmentService_SetEnvironmentEgressPolicy_FullMethodName {
+			t.Errorf("the client called %s, want only SetEnvironmentEgressPolicy", c.method)
+		}
+	}
+}
+
+// staticNetwork is a guest NetworkService that answers nxdomain for
+// "blocked.example.com" and an address for any other hostname.
+type staticNetwork struct {
+	ateenvv1alpha.UnimplementedNetworkServiceServer
+}
+
+func (staticNetwork) ResolveHosts(_ context.Context, req *ateenvv1alpha.ResolveHostsRequest) (*ateenvv1alpha.ResolveHostsResponse, error) {
+	resp := &ateenvv1alpha.ResolveHostsResponse{}
+	for _, h := range req.GetHostnames() {
+		r := &ateenvv1alpha.HostResolution{Hostname: h, Result: &ateenvv1alpha.HostResolution_Addresses{Addresses: &ateenvv1alpha.Addresses{Ips: []string{"192.0.2.1"}}}}
+		if h == "blocked.example.com" {
+			r.Result = &ateenvv1alpha.HostResolution_Nxdomain{Nxdomain: &emptypb.Empty{}}
+		}
+		resp.Results = append(resp.Results, r)
+	}
+	return resp, nil
+}
+
+// TestEG45GoClientCheckEgress checks EG-45: CheckEgress (on the Client and
+// on an Env) returns the results of CheckEnvironmentEgress, with the
+// server's codes.
+func TestEG45GoClientCheckEgress(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	srv := grpc.NewServer()
+	ateenvv1alpha.RegisterNetworkServiceServer(srv, staticNetwork{})
+	t.Cleanup(srv.Stop)
+	f.router.Register("sb-check", srv)
+	e, err := f.client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "sb-check", Atespace: "envs"})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	want := []*ateenvv1alpha.EgressHostCheck{
+		{Hostname: "pypi.org", Result: &ateenvv1alpha.EgressHostCheck_Addresses{Addresses: &ateenvv1alpha.EgressHostAddresses{Ips: []string{"192.0.2.1"}}}},
+		{Hostname: "blocked.example.com", Result: &ateenvv1alpha.EgressHostCheck_Nxdomain{Nxdomain: &emptypb.Empty{}}},
+	}
+	equal := func(got []*ateenvv1alpha.EgressHostCheck) bool {
+		return slices.EqualFunc(got, want, func(a, b *ateenvv1alpha.EgressHostCheck) bool { return proto.Equal(a, b) })
+	}
+	if got, err := f.client.CheckEgress(ctx, "envs", "sb-check", []string{"pypi.org", "blocked.example.com"}); err != nil || !equal(got) {
+		t.Errorf("CheckEgress = %v, %v, want %v", got, err, want)
+	}
+	if got, err := e.CheckEgress(ctx, []string{"pypi.org", "blocked.example.com"}); err != nil || !equal(got) {
+		t.Errorf("Env.CheckEgress = %v, %v, want %v", got, err, want)
+	}
+	if got, err := e.CheckEgress(ctx, nil); err != nil || len(got) != 0 {
+		t.Errorf("Env.CheckEgress with no hostnames = %v, %v, want no results", got, err)
+	}
+
+	if _, err := e.CheckEgress(ctx, []string{"*.example.com"}); !errors.Is(err, env.ErrInvalidArgument) {
+		t.Errorf("CheckEgress with a wildcard: got %v, want ErrInvalidArgument", err)
+	}
+	if _, err := f.client.CheckEgress(ctx, "envs", "absent", []string{"pypi.org"}); !errors.Is(err, env.ErrNotFound) {
+		t.Errorf("CheckEgress on an unknown environment: got %v, want ErrNotFound", err)
+	}
+	old := f.create(t, "sb-check-old") // its guest serves no NetworkService
+	if _, err := old.CheckEgress(ctx, []string{"pypi.org"}); !errors.Is(err, env.ErrFailedPrecondition) {
+		t.Errorf("CheckEgress with a guest that predates NetworkService: got %v, want ErrFailedPrecondition", err)
 	}
 }

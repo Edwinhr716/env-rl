@@ -17,6 +17,7 @@ package fakecontrol
 import (
 	"context"
 	"strconv"
+	"time"
 
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
@@ -49,6 +50,17 @@ func (s *Server) EgressPolicyCalls() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.egressCalls
+}
+
+// SetEgressPolicyUpdateTime overrides the update_time of the egress policy of
+// the actor atespace/name, as ateapi's clock sets it, for tests of a clock
+// that differs from the caller's. A missing policy is left alone.
+func (s *Server) SetEgressPolicyUpdateTime(atespace, name string, t time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p, ok := s.egressPolicies[key(atespace, name)]; ok {
+		p.Metadata.UpdateTime = timestamppb.New(t)
+	}
 }
 
 func (s *Server) CreateActorEgressPolicy(ctx context.Context, req *ateapipb.CreateActorEgressPolicyRequest) (*ateapipb.EgressPolicy, error) {
@@ -97,8 +109,15 @@ func (s *Server) CreateActorEgressPolicy(ctx context.Context, req *ateapipb.Crea
 
 func (s *Server) GetActorEgressPolicy(ctx context.Context, req *ateapipb.GetActorEgressPolicyRequest) (*ateapipb.EgressPolicy, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.egressCalls++
+	s.mu.Unlock()
+	if s.OnGetEgressPolicy != nil {
+		if err := s.OnGetEgressPolicy(ctx); err != nil {
+			return nil, err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	ref := req.GetActor()
 	if err := checkEgressPolicyRef(ref, req.GetName()); err != nil {
 		return nil, err

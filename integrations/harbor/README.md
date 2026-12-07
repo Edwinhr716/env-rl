@@ -46,6 +46,7 @@ Each setting is a constructor kwarg and an `--ek key=value` flag (repeatable).
 | `tool_paths` | none | Directories a runtime layer mounts into the environment, `:`-separated, put first on `PATH` for every command; `start` fails when one is missing. See [Tools as a second layer](#tools-as-a-second-layer) |
 | `tool_paths_profile` | `/etc/profile.d/zz-harbor-tools.sh` | The drop-in that gives login shells the tool paths; written at `start` when `tool_paths` is set, a warning when the image user cannot write it; empty disables it |
 | `worker_selector` | none | Labels the worker pool must carry, `key=value` pairs separated by commas (`pool=a,zone=b`), the syntax of `ate-env create --worker-selector`: a key given twice or an empty item is an error. Substrate ANDs them with the template's own selector, thus they narrow the template's pools and never widen them. The pools and their labels: `ate-env placement-domains`, or `Client.list_placement_domains()` |
+| `public_policy` | none | `allow-all` gives a `public` task TLS on port 443 and HTTP on port 80 to every host. Unset, a `public` task gets the server's default policy. Another value is an error, in `preflight` on Harbor 0.26 (before a trial is queued) and when the environment is constructed. See [Network modes](#network-modes) |
 
 `preflight()` checks the API (the `api_url` kwarg Harbor 0.26 passes, else
 `SUBSTRATE_ENV_API`; reachable, token accepted) before any trial is queued; without
@@ -203,12 +204,73 @@ any command runs.
 [`examples/harbor-tools-layer`](../../examples/harbor-tools-layer/README.md)
 builds a static tmux and asciinema layer and runs Terminal-Bench with it.
 
+## Network modes
+
+The provider writes the task's `network_mode` as the environment's egress
+policy on the create, so the policy holds from the first boot:
+
+| `network_mode` | Egress policy on the create |
+|---|---|
+| `no-network` | A policy with no rules, which denies all egress |
+| `allowlist` | `tls_passthrough` on port 443 and `http` on port 80 over `allowed_hosts`, repeats dropped, at most 256 hostnames per rule; an empty list denies all egress |
+| `public` | None, and the server's default policy applies (`--default-egress-policy-file`) |
+| `public` with `public_policy=allow-all` | `tls_passthrough` on port 443 and `http` on port 80 over `*` |
+
+Harbor passes the environment's baseline after its static widening: with an
+installed agent, it adds the agent's inference host to the baseline, so a
+`no-network` task becomes an `allowlist` of that host for the agent and the
+verifier alike. An inference endpoint given as an IP address makes Harbor
+refuse the task, because the provider leaves the IP flags false.
+
+`no-network`, `allowlist` and `public_policy=allow-all` need an
+`ate-env-api` whose `server_info()` lists the feature `egress_policy`.
+`public` without `public_policy` needs one that lists
+`default_egress_policy`: an operator started it with
+`--default-egress-policy-file`. `start` reads the features once per client,
+before the image build and the create, and fails with an error that names the
+missing feature. For `default_egress_policy` the error also names
+`--default-egress-policy-file` and `public_policy="allow-all"`. The provider
+never allows all egress unless one of the two says so. Harbor starts a
+separate verifier environment after the agent ran, and a `[verifier.environment]`
+without `network_mode` is `public`. On a server without a default, that
+environment fails at its `start`, after the agent phase, unless the job passes
+`public_policy=allow-all`.
+
+The server default allows the hosts its operator named. `public_policy=allow-all`
+allows every host on ports 80 and 443, so the code in the environment can send
+data to any of them.
+
+`allowed_hosts` takes exact hostnames and `*.<name>`. Harbor refuses IP
+address and CIDR entries when it constructs the environment. A hostname that
+env-rl refuses (an all-digit last label, a name over 253 characters) fails
+`start` before the image build and the create, and the error names it.
+
+Each environment gets the baseline Harbor passes to it. A separate verifier
+environment whose own `network_mode` is `no-network` starts with the deny-all
+policy, whatever the agent's environment allows.
+
+The policy cannot change after start. Harbor refuses a task whose agent
+phase, or verifier phase in the agent's environment, needs a policy other
+than that environment's baseline when it constructs the trial ("cannot
+change network policy after start"), before any environment exists. For a
+separate verifier environment, Harbor checks its verifier phase only when it
+constructs that environment, after the agent ran, and the trial fails there.
+
+Differences from Harbor's Docker provider:
+
+- Only HTTP on port 80 and TLS on port 443 pass. Other ports and protocols
+  are blocked.
+- `*.example.com` matches exactly one label, so it matches `a.example.com`
+  and misses `a.b.example.com`.
+- `tls_passthrough` forwards on the TLS SNI and does not decrypt, so the
+  task image needs no gateway CA.
+
 ## Limits
 
 - One container per environment: Docker Compose tasks are rejected.
-- No egress control: `network_mode` other than `public` is rejected. ate-env
-  sets no actor egress policy; what the actor can reach follows the Substrate
-  defaults, and most tasks and installed agents need package indexes.
+- No network policy change after start (Harbor's `dynamic_network_policy`).
+- `public` needs a server default policy or `public_policy=allow-all`, and
+  `allow-all` covers ports 80 and 443 only.
 - No run-as-user in the guest: see `exec` above.
 - No host mounts, no SSH stream mode, no `attach` (the error names the CLI
   command instead).
@@ -229,4 +291,4 @@ started from the task's image through the same fake; it needs a docker daemon
 and is skipped without one, as is `tests/test_tools_layer_docker.py` (the
 tool paths inside a login shell, against a real image). `tests/test_e2e.py`
 runs the same trial against a live `ate-env-api` when `SUBSTRATE_E2E_API_URL`
-is set.
+is set, with `public_policy=allow-all`, so the server needs no default policy.
