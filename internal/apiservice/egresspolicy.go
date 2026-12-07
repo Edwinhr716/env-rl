@@ -437,9 +437,32 @@ func (s *Server) writeEgressPolicy(ctx context.Context, atespace, id string, rul
 	return nil, nil, false, toGRPCError(err)
 }
 
-// GetEnvironmentEgressPolicy returns the egress policy of an environment.
-// NotFound tells a missing environment from an environment with no policy in
-// its message (EG-12).
+// sameEgressAccess reports whether two policies allow the same set of
+// (protocol, hostname, port) after the port defaults (EG-26), in the form
+// SetEnvironmentEgressPolicy compares policies in (egressPairs). The split of
+// hostnames into rules, and the order of rules, hostnames and ports, do not
+// count. The comparison is literal: "*.example.com" and "a.example.com"
+// differ, and all ports differs from any list of numbers. egressPairs skips
+// a rule it cannot read (no protocol, or ports that are not valid), so both
+// policies must be checked ones: a stored policy and the parsed default have
+// no such rule.
+func sameEgressAccess(a, b *ateenvv1alpha.EgressPolicy) bool {
+	as, bs := egressPairs(a), egressPairs(b)
+	if len(as) != len(bs) {
+		return false
+	}
+	for pair := range as {
+		if !bs[pair] {
+			return false
+		}
+	}
+	return true
+}
+
+// GetEnvironmentEgressPolicy returns the egress policy of an environment, and
+// whether it matches the server's default egress policy (EG-26). NotFound
+// tells a missing environment from an environment with no policy in its
+// message (EG-12).
 func (s *Server) GetEnvironmentEgressPolicy(ctx context.Context, req *ateenvv1alpha.GetEnvironmentEgressPolicyRequest) (*ateenvv1alpha.GetEnvironmentEgressPolicyResponse, error) {
 	if req.GetId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "id is required")
@@ -451,7 +474,11 @@ func (s *Server) GetEnvironmentEgressPolicy(ctx context.Context, req *ateenvv1al
 	setSpanEnvAttributes(ctx, atespace, req.GetId())
 	p, err := s.client.GetEgressPolicy(ctx, atespace, req.GetId())
 	if err == nil {
-		return &ateenvv1alpha.GetEnvironmentEgressPolicyResponse{EgressPolicy: envEgressPolicy(p)}, nil
+		policy := envEgressPolicy(p)
+		return &ateenvv1alpha.GetEnvironmentEgressPolicyResponse{
+			EgressPolicy:         policy,
+			MatchesServerDefault: s.DefaultEgressPolicy != nil && sameEgressAccess(policy, s.DefaultEgressPolicy),
+		}, nil
 	}
 	if !errors.Is(err, ate.ErrNotFound) {
 		return nil, toGRPCError(err)
