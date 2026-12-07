@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, field
+from datetime import timedelta
 from typing import Any
 
 from .backend.base import BackendDriver
@@ -36,7 +38,14 @@ from .telemetry.tracing import (
     set_attributes,
     start_span,
 )
-from .types import DataPlaneEndpoint, EgressPolicy, ExecResult, Task
+from .types import (
+    DataPlaneEndpoint,
+    EgressHostCheck,
+    EgressPolicy,
+    EgressPolicyUpdate,
+    ExecResult,
+    Task,
+)
 
 
 @dataclass
@@ -428,20 +437,27 @@ class SandboxHandle:
         """Run post-boot initialization script inside the guest container."""
         return self.runtime.initialize(init_script=init_script, cwd=cwd, timeout_s=timeout_s)
 
-    def set_egress_policy(self, policy: EgressPolicy) -> EgressPolicy:
+    def set_egress_policy(
+        self, policy: EgressPolicy, *, wait: bool = False, timeout: float | timedelta | None = None
+    ) -> EgressPolicyUpdate:
         """Store the egress policy of this sandbox's environment.
 
-        Returns the policy as stored, with the port defaults. The call returns
-        once the server stored the policy, and a running sandbox applies it
-        within seconds. Raises the client's errors (``InvalidArgumentError``
-        for a policy the server refuses), and ``NotImplementedError`` on a
-        runtime without egress support (the mock runtime).
+        Returns an ``EgressPolicyUpdate`` whose ``policy`` is the policy as
+        stored, with the port defaults. The call returns once the server
+        stored the policy, and a running sandbox applies it within seconds.
+        ``wait`` and ``timeout`` are as in ``Client.set_egress_policy``: with
+        ``wait=True`` the call returns once the access the change removes is
+        enforced. Raises the client's errors (``InvalidArgumentError`` for a
+        policy the server refuses), and ``NotImplementedError`` on a runtime
+        without egress support (the mock runtime).
         """
-        return self.runtime.set_egress_policy(policy)
+        return self.runtime.set_egress_policy(policy, wait=wait, timeout=timeout)
 
-    async def set_egress_policy_async(self, policy: EgressPolicy) -> EgressPolicy:
+    async def set_egress_policy_async(
+        self, policy: EgressPolicy, *, wait: bool = False, timeout: float | timedelta | None = None
+    ) -> EgressPolicyUpdate:
         """Asynchronously store the egress policy; as ``set_egress_policy``."""
-        return await self.runtime.set_egress_policy_async(policy)
+        return await self.runtime.set_egress_policy_async(policy, wait=wait, timeout=timeout)
 
     def get_egress_policy(self) -> EgressPolicy:
         """Return the stored egress policy of this sandbox's environment.
@@ -455,6 +471,26 @@ class SandboxHandle:
     async def get_egress_policy_async(self) -> EgressPolicy:
         """Asynchronously return the stored egress policy; as ``get_egress_policy``."""
         return await self.runtime.get_egress_policy_async()
+
+    def check_egress(
+        self, hostnames: Sequence[str], *, timeout: float | timedelta | None = None
+    ) -> list[EgressHostCheck]:
+        """Resolve hostnames from inside this sandbox's environment.
+
+        As ``Client.check_egress``: one ``EgressHostCheck`` per hostname, in
+        request order, and the call wakes a suspended environment.
+        ``timeout`` (seconds or a ``timedelta``) is the gRPC deadline of the
+        call, unlike ``timeout_s`` of ``exec``, which limits the command.
+        Raises the client's errors, and ``NotImplementedError`` on a runtime
+        without egress support.
+        """
+        return self.runtime.check_egress(hostnames, timeout=timeout)
+
+    async def check_egress_async(
+        self, hostnames: Sequence[str], *, timeout: float | timedelta | None = None
+    ) -> list[EgressHostCheck]:
+        """Asynchronously resolve hostnames; as ``check_egress``."""
+        return await self.runtime.check_egress_async(hostnames, timeout=timeout)
 
     def _begin_release(self) -> bool:
         """Claim the release: False when it is done or another caller runs it."""

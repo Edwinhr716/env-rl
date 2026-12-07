@@ -14,14 +14,16 @@
 
 from __future__ import annotations
 
-from dataclasses import fields
-from datetime import datetime, timezone
+from dataclasses import FrozenInstanceError, fields
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from ate_env_rl import (
+    EgressEnforcement,
     EgressHostCheck,
     EgressPolicy,
+    EgressPolicyUpdate,
     EgressRule,
     EnvironmentStatus,
     HttpRule,
@@ -38,6 +40,7 @@ from ate_env_rl.types import (
     _egress_host_check_from_pb,
     _egress_policy_from_pb,
     _egress_policy_to_pb,
+    _egress_policy_update_from_pb,
     _environment_info_from_pb,
     _process_info_from_pb,
     _process_output_from_pb,
@@ -131,9 +134,11 @@ def test_process_info_timestamps_are_utc():
 
 def test_eg16_egress_types_mirror_the_proto_fields():
     """EG-16: each public egress type has exactly the fields of its proto
-    message (AllPorts becomes the bool Ports.all)."""
+    message (AllPorts becomes the bool Ports.all). EG-46: so does
+    EgressEnforcement."""
     for cls, message in [
         (EgressPolicy, env_pb2.EgressPolicy),
+        (EgressEnforcement, env_pb2.EgressEnforcement),
         (EgressRule, env_pb2.EgressRule),
         (HttpRule, env_pb2.HttpRule),
         (HttpsRule, env_pb2.HttpsRule),
@@ -228,3 +233,28 @@ def test_eg46_egress_host_check_covers_every_result():
         assert _egress_host_check_from_pb(pb) == EgressHostCheck(hostname="c.example", result=kind)
     with pytest.raises(SandboxProtocolError):
         _egress_host_check_from_pb(env_pb2.EgressHostCheck(hostname="d.example"))
+
+
+def test_eg46_egress_enforcement_from_pb():
+    """EG-46: a SetEnvironmentEgressPolicyResponse becomes an
+    EgressPolicyUpdate. enforcement is None when the response has none, and
+    else carries the probed hostnames in order and the wait, to the
+    microsecond. An empty enforcement is kept: the call waited for nothing."""
+    pb = env_pb2.SetEnvironmentEgressPolicyResponse(egress_policy=env_pb2.EgressPolicy())
+    assert _egress_policy_update_from_pb(pb) == EgressPolicyUpdate(policy=EgressPolicy())
+    pb.enforcement.SetInParent()
+    assert _egress_policy_update_from_pb(pb).enforcement == EgressEnforcement()
+    pb.enforcement.probed_hostnames.extend(["b.example", "a.example"])
+    pb.enforcement.waited.FromTimedelta(timedelta(seconds=15, microseconds=250))
+    assert _egress_policy_update_from_pb(pb) == EgressPolicyUpdate(
+        policy=EgressPolicy(),
+        enforcement=EgressEnforcement(
+            probed_hostnames=("b.example", "a.example"),
+            waited=timedelta(seconds=15, microseconds=250),
+        ),
+    )
+    update = _egress_policy_update_from_pb(pb)
+    with pytest.raises(FrozenInstanceError):
+        update.policy = EgressPolicy()  # type: ignore[misc]
+    with pytest.raises(FrozenInstanceError):
+        update.enforcement.waited = timedelta(0)  # type: ignore[misc]
