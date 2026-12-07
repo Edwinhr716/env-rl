@@ -102,6 +102,16 @@ import lib
 from targets import KindTarget
 
 TEMPLATE_MARKER = "injected"
+
+# EG-29: ate-env-api runs with a default egress policy that allows this name
+# and nothing else. It is the allowed name of the egress tests
+# (clients/go/e2e_test.go): a cluster name that CoreDNS answers itself, so the
+# job needs no DNS outside the cluster. The other e2e tests set a policy of
+# their own or do not depend on egress, so the default does not change them.
+DEFAULT_EGRESS_HOST = "kubernetes.default.svc.cluster.local"
+DEFAULT_EGRESS_POLICY = {
+    "rules": [{"tls_passthrough": {"hostnames": [DEFAULT_EGRESS_HOST], "ports": {"numbers": [443]}}}]
+}
 E2B_TEMPLATE = "e2b-base"
 
 
@@ -272,28 +282,33 @@ def deploy_manifests(
         raise RuntimeError(f"Decoded token from secret ate-env-api-token in namespace {ns} is empty")
 
     lib.step(f"Applying Kubernetes manifests (namespace/{ns}, WorkerPool, Deployment/ate-env-api)...")
-    lib.pipe(
-        [
-            env_str,
-            "manifest",
-            "--namespace",
-            ns,
-            "--template",
-            tmpl,
-            "--api-image",
-            imgs["api"],
-            "--worker-image",
-            imgs["worker"],
-            "--replicas",
-            "2",
-            "--metrics-port",
-            "9090",
-            "--port-proxy-atespaces",
-            ns,
-        ],
-        ["kubectl", f"--context={target.context}", "apply", "-f", "-"],
-        check=True,
-    )
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        policy_file = Path(tmp_dir) / "default-egress-policy.json"
+        policy_file.write_text(json.dumps(DEFAULT_EGRESS_POLICY))
+        lib.pipe(
+            [
+                env_str,
+                "manifest",
+                "--namespace",
+                ns,
+                "--template",
+                tmpl,
+                "--api-image",
+                imgs["api"],
+                "--worker-image",
+                imgs["worker"],
+                "--replicas",
+                "2",
+                "--metrics-port",
+                "9090",
+                "--port-proxy-atespaces",
+                ns,
+                "--default-egress-policy-file",
+                str(policy_file),
+            ],
+            ["kubectl", f"--context={target.context}", "apply", "-f", "-"],
+            check=True,
+        )
     for target_deploy in ["deploy/ate-env-api", f"deploy/{tmpl}-workerpool"]:
         lib.run(
             "kubectl",
@@ -763,6 +778,7 @@ def run_tests(
             ATE_ENV_EXPECT_METRICS="1",
             ATE_ENV_EXPECTED_MARKER=TEMPLATE_MARKER,
             ATE_ENV_EXPECT_PORT_PROXY_ALLOWLIST="1",
+            ATE_ENV_DEFAULT_EGRESS_HOST=DEFAULT_EGRESS_HOST,
             # Editable .pth files in nix/python.nix:65 resolve workspace packages from
             # $REPO_ROOT at run time, and only pureEnvSetup exports it.
             REPO_ROOT=str(root),
@@ -788,10 +804,11 @@ def run_tests(
             "20m",
             "./clients/go",
             "-run",
-            # EG-17, EG-18 and EG-47: DNS through the sandbox's relay under an
-            # egress policy, after a change of it, and after a change with
-            # wait_for_enforcement (docs/plans/egress-policy).
-            "^(TestE2EFullStack|TestEG17E2EEgressPolicyDNS|TestEG18E2ESetEgressPolicyLive|TestEG47E2EWaitThenCheckDNS)$",
+            # EG-17, EG-18, EG-29 and EG-47: DNS through the sandbox's relay
+            # under an egress policy, after a change of it, under the server's
+            # default, and after a change with wait_for_enforcement
+            # (docs/plans/egress-policy).
+            "^(TestE2EFullStack|TestEG17E2EEgressPolicyDNS|TestEG18E2ESetEgressPolicyLive|TestEG29E2EDefaultEgressPolicyDNS|TestEG47E2EWaitThenCheckDNS)$",
             env={**test_env, "ATE_ENV_GUEST_TARGET": ""},
             capture=False,
         )

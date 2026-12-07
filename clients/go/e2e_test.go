@@ -1763,6 +1763,59 @@ func TestEG17E2EEgressPolicyDNS(t *testing.T) {
 	}
 }
 
+// TestEG29E2EDefaultEgressPolicyDNS checks EG-29: on a server whose default
+// egress policy allows one host, that host resolves in an environment created
+// without egress_policy and a host no rule allows gets NXDOMAIN. In an
+// environment created with a policy that has no rules, the default's host
+// gets NXDOMAIN. ATE_ENV_DEFAULT_EGRESS_HOST names the host the server's
+// default allows: the test cannot read the default from the server.
+func TestEG29E2EDefaultEgressPolicyDNS(t *testing.T) {
+	defaultHost := strings.TrimSpace(os.Getenv("ATE_ENV_DEFAULT_EGRESS_HOST"))
+	if defaultHost == "" {
+		t.Skip("set ATE_ENV_DEFAULT_EGRESS_HOST to the host that the default egress policy of ate-env-api allows")
+	}
+	// A cluster name that resolves without a policy and that the default
+	// does not allow, so its NXDOMAIN comes from the default.
+	otherHost := e2eEgressOtherHost
+	if defaultHost == otherHost {
+		otherHost = e2eEgressAllowedHost
+	}
+
+	// No policy on the create: the server writes its default.
+	sb := e2eEgressEnv(t, nil)
+	c, err := env.NewClient(env.ClientOptions{Endpoint: strings.TrimSpace(os.Getenv("ATE_ENV_API_TARGET")), AuthToken: os.Getenv("SUBSTRATE_ENV_AUTH_TOKEN")})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	info, err := c.ServerInfo(t.Context())
+	if err != nil {
+		t.Fatalf("ServerInfo: %v", err)
+	}
+	if !slices.Contains(info.GetFeatures(), "default_egress_policy") {
+		t.Fatalf("ATE_ENV_DEFAULT_EGRESS_HOST is set, and the server does not list the feature default_egress_policy: %v", info.GetFeatures())
+	}
+	policy, err := sb.EgressPolicy(t.Context())
+	if err != nil {
+		t.Fatalf("EgressPolicy of an environment created without one: %v, want the server's default", err)
+	}
+	if !proto.Equal(policy, e2ePassthroughPolicy(defaultHost)) {
+		t.Errorf("policy of an environment created without one = %v, want the default that allows %s", policy, defaultHost)
+	}
+	if got := e2eLookup(t, t.Context(), sb, defaultHost); got != "resolved" {
+		t.Errorf("without a policy: lookup of %s, which the default allows = %q, want resolved", defaultHost, got)
+	}
+	if got := e2eLookup(t, t.Context(), sb, otherHost); got != "nxdomain" {
+		t.Errorf("without a policy: lookup of %s, which the default does not allow = %q, want nxdomain", otherHost, got)
+	}
+
+	// A policy with no rules replaces the default: deny all.
+	denied := e2eEgressEnv(t, &ateenvv1alpha.EgressPolicy{})
+	if got := e2eLookup(t, t.Context(), denied, defaultHost); got != "nxdomain" {
+		t.Errorf("with a policy that has no rules: lookup of %s, which the default allows = %q, want nxdomain", defaultHost, got)
+	}
+}
+
 // TestEG18E2ESetEgressPolicyLive checks EG-18: after
 // SetEnvironmentEgressPolicy allows a second host on a running environment,
 // that host resolves within 15 seconds.
