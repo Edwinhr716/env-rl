@@ -16,7 +16,11 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
@@ -2265,5 +2269,151 @@ func TestEG50ManifestEgressPolicyCacheTTL(t *testing.T) {
 	}
 	if _, err := runManifest(t, "--egress-policy-cache-ttl=-1s"); err == nil || !strings.Contains(err.Error(), "--egress-policy-cache-ttl") {
 		t.Errorf("--egress-policy-cache-ttl=-1s: err %v, want one that names the flag", err)
+	}
+}
+
+// TestEG28ManifestDefaultEgressPolicy checks EG-28: with
+// --default-egress-policy-file, the manifest carries the file in a ConfigMap,
+// mounts it read-only into ate-env-api, passes its path to the server and
+// sets a pod annotation with a hash of the content. A file the server would
+// refuse, or one too large for a ConfigMap, fails the command with no
+// output. Without the flag, the manifest has none of it.
+func TestEG28ManifestDefaultEgressPolicy(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	// The file is carried as it is, also its whitespace.
+	const policy = `{
+  "rules": [
+    {"tls_passthrough": {"hostnames": ["pypi.org", "files.pythonhosted.org"], "ports": {"numbers": [443]}}}
+  ]
+}
+`
+	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(policy)))
+
+	out, err := runManifest(t, "--default-egress-policy-file="+write("policy.json", policy))
+	if err != nil {
+		t.Fatalf("manifest: %v", err)
+	}
+	var cm *corev1.ConfigMap
+	var dep *appsv1.Deployment
+	for _, doc := range strings.Split(out, "\n---\n") {
+		var meta metav1.TypeMeta
+		if err := yaml.Unmarshal([]byte(doc), &meta); err != nil {
+			t.Fatalf("manifest document: %v\n%s", err, doc)
+		}
+		switch meta.Kind {
+		case "ConfigMap":
+			cm = &corev1.ConfigMap{}
+			if err := yaml.Unmarshal([]byte(doc), cm); err != nil {
+				t.Fatal(err)
+			}
+		case "Deployment":
+			dep = &appsv1.Deployment{}
+			if err := yaml.Unmarshal([]byte(doc), dep); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if cm == nil || dep == nil {
+		t.Fatalf("manifest has ConfigMap %v and Deployment %v, want both:\n%s", cm != nil, dep != nil, out)
+	}
+	if cm.Name != "ate-env-api-default-egress-policy" || cm.Namespace != dep.Namespace || len(cm.Data) != 1 || cm.Data["policy.json"] != policy {
+		t.Errorf("ConfigMap %s/%s data = %q, want the file under policy.json in the namespace of the Deployment", cm.Namespace, cm.Name, cm.Data)
+	}
+	pod := dep.Spec.Template
+	c := pod.Spec.Containers[0]
+	if want := "-default-egress-policy-file=/etc/ate-env/default-egress-policy/policy.json"; !slices.Contains(c.Args, want) {
+		t.Errorf("container args = %v, want %q", c.Args, want)
+	}
+	if !slices.ContainsFunc(c.VolumeMounts, func(m corev1.VolumeMount) bool {
+		return m.Name == "default-egress-policy" && m.MountPath == "/etc/ate-env/default-egress-policy" && m.ReadOnly
+	}) {
+		t.Errorf("volume mounts = %+v, want the read-only mount of the policy", c.VolumeMounts)
+	}
+	if !slices.ContainsFunc(pod.Spec.Volumes, func(v corev1.Volume) bool {
+		return v.Name == "default-egress-policy" && v.ConfigMap != nil && v.ConfigMap.Name == cm.Name
+	}) {
+		t.Errorf("volumes = %+v, want the ConfigMap %s", pod.Spec.Volumes, cm.Name)
+	}
+	if got := pod.Annotations["ate-env.dev/default-egress-policy-sha256"]; got != hash {
+		t.Errorf("pod annotation = %q, want the SHA-256 of the file %q", got, hash)
+	}
+	// The mount needs no Kubernetes API token.
+	if pod.Spec.AutomountServiceAccountToken == nil || *pod.Spec.AutomountServiceAccountToken {
+		t.Error("the pod mounts the Kubernetes API token; the default egress policy must not need it")
+	}
+
+	// Another content gives another annotation, which replaces the pods.
+	cfg := testManifestConfig()
+	cfg.defaultEgressPolicy = []byte(`{"rules": []}`)
+	other := buildAPIDeployment(cfg).Spec.Template.Annotations["ate-env.dev/default-egress-policy-sha256"]
+	if other == "" || other == hash {
+		t.Errorf("annotation for another file = %q, want a hash other than %q", other, hash)
+	}
+	// The annotation is added to the ones of --metrics-port.
+	cfg.metricsPort = 9090
+	if ann := buildAPIDeployment(cfg).Spec.Template.Annotations; ann["prometheus.io/scrape"] != "true" || ann["ate-env.dev/default-egress-policy-sha256"] != other {
+		t.Errorf("annotations with --metrics-port = %v, want the scrape annotations and the hash", ann)
+	}
+
+	// A policy with no rules is a default, and is rendered.
+	if out, err := runManifest(t, "--default-egress-policy-file="+write("deny.json", `{"rules": []}`)); err != nil || !strings.Contains(out, "ate-env-api-default-egress-policy") {
+		t.Errorf("a policy with no rules: err %v, want the ConfigMap in:\n%s", err, out)
+	}
+
+	// Exact ConfigMap boundary: 1 MiB including the key name "policy.json"
+	// passes; one byte more fails.
+	const basePolicy = `{"rules": [{"https": {"hostnames": ["pypi.org"]}}]}`
+	maxFileBytes := 1<<20 - len("policy.json")
+	atLimit := basePolicy + strings.Repeat(" ", maxFileBytes-len(basePolicy))
+	overLimit := atLimit + " "
+	if out, err := runManifest(t, "--default-egress-policy-file="+write("at-limit.json", atLimit)); err != nil || !strings.Contains(out, "ate-env-api-default-egress-policy") {
+		t.Errorf("at exact 1 MiB ConfigMap limit (%d file bytes): err = %v, want ConfigMap in output (len=%d)", maxFileBytes, err, len(out))
+	}
+
+	// A file that ate-env-api would refuse (EG-23), or that a ConfigMap
+	// cannot hold: an error that names the flag, and no manifest.
+	for name, tc := range map[string]struct {
+		path  string
+		wants []string
+	}{
+		"missing file":  {filepath.Join(dir, "nope.json"), []string{"no such file"}},
+		"not JSON":      {write("text.json", "allow pypi.org"), []string{"not the protobuf JSON"}},
+		"unknown field": {write("unknown.json", `{"rules": [], "mode": "open"}`), []string{"mode"}},
+		"invalid rule":  {write("upper.json", `{"rules": [{"https": {"hostnames": ["PyPI.org"]}}]}`), []string{"rules[0].https.hostnames"}},
+		"too large":     {write("large.json", overLimit), []string{"1 MiB", `1048577 bytes with key "policy.json"`}},
+	} {
+		out, err := runManifest(t, "--default-egress-policy-file="+tc.path)
+		if err == nil || !strings.Contains(err.Error(), "--default-egress-policy-file") {
+			t.Errorf("%s: err = %v, want one that names --default-egress-policy-file", name, err)
+		} else {
+			for _, want := range tc.wants {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("%s: err = %v, want substring %q", name, err, want)
+				}
+			}
+		}
+		// The test's writer also gets the usage text of a failed command.
+		if strings.Contains(out, "apiVersion:") || strings.Contains(out, "kind:") {
+			t.Errorf("%s: the command printed a manifest, want none:\n%s", name, out)
+		}
+	}
+
+	// Without the flag: no ConfigMap, no server flag, no mount, no annotation.
+	out, err = runManifest(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"default-egress-policy", "kind: ConfigMap"} {
+		if strings.Contains(out, s) {
+			t.Errorf("a manifest without the flag contains %q:\n%s", s, out)
+		}
 	}
 }

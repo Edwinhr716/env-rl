@@ -7,6 +7,17 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `ate-env manifest --default-egress-policy-file` deploys `ate-env-api` with
+  a default egress policy. It reads a local file, checks it as `ate-env-api`
+  does at start, and renders it into a ConfigMap that the Deployment mounts
+  read-only and passes as `--default-egress-policy-file`. A pod annotation
+  carries a hash of the file, so applying a changed file restarts the
+  Deployment. A file that the server would refuse, or one larger than a
+  ConfigMap holds (1 MiB), fails the command and prints no manifest. A file
+  larger than about 256 KiB needs `kubectl apply --server-side`, because
+  client-side apply copies the ConfigMap into an annotation limited to
+  256 KiB. Without the flag the manifest is unchanged
+  (docs/plans/egress-policy/default-policy.md).
 - `GetEnvironmentEgressPolicy` returns `matches_server_default`: true when
   the environment's policy allows what the server's default egress policy
   allows now. The two are compared as sets of protocol, hostname and port,
