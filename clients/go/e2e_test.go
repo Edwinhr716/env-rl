@@ -1640,15 +1640,16 @@ func e2eWSConnect(ctx context.Context, hostPort, path, authHeader string) (int, 
 	return resp.StatusCode, br, conn, nil
 }
 
-// The egress e2e tests (EG-17, EG-18) check DNS only: the sandbox's DNS
-// relay answers a name that no rule of the environment's egress policy
+// The egress e2e tests (EG-17, EG-18, EG-47) check DNS only: the sandbox's
+// DNS relay answers a name that no rule of the environment's egress policy
 // allows with NXDOMAIN, and forwards an allowed one to the worker's
 // resolvers. A connection check needs the egress gateway and a reachable
-// external host; EG-19 covers it on GKE. They run on ATE_ENV_ROOTFS_IMAGE,
-// which has python3, so the lookup does not depend on the DNS tools of the
-// task image. Both names are cluster names that CoreDNS answers itself, thus
-// the tests need no DNS outside the cluster, and the other name resolves
-// without a policy: its NXDOMAIN comes from the policy.
+// external host; EG-19 and EG-48 cover it on GKE. EG-17 and EG-18 look the
+// names up with python3 on ATE_ENV_ROOTFS_IMAGE, so the lookup does not
+// depend on the DNS tools of the task image. EG-47 uses CheckEgress, the
+// guest's ResolveHosts. Both names are cluster names that CoreDNS answers
+// itself, thus the tests need no DNS outside the cluster, and the other name
+// resolves without a policy: its NXDOMAIN comes from the policy.
 const (
 	e2eEgressAllowedHost = "kubernetes.default.svc.cluster.local"
 	e2eEgressOtherHost   = "kube-dns.kube-system.svc.cluster.local"
@@ -1658,8 +1659,9 @@ const (
 
 // e2eEgressEnv creates an environment from ATE_ENV_ROOTFS_IMAGE with policy,
 // waits until it serves, and deletes it when the test ends. It skips without
-// ATE_ENV_API_TARGET or ATE_ENV_ROOTFS_IMAGE.
-func e2eEgressEnv(t *testing.T, policy *ateenvv1alpha.EgressPolicy) *env.Env {
+// ATE_ENV_API_TARGET or ATE_ENV_ROOTFS_IMAGE, and fails when the server does
+// not list egress_policy or one of features.
+func e2eEgressEnv(t *testing.T, policy *ateenvv1alpha.EgressPolicy, features ...string) *env.Env {
 	t.Helper()
 	target := strings.TrimSpace(os.Getenv("ATE_ENV_API_TARGET"))
 	if target == "" {
@@ -1682,8 +1684,10 @@ func e2eEgressEnv(t *testing.T, policy *ateenvv1alpha.EgressPolicy) *env.Env {
 	if err != nil {
 		t.Fatalf("ServerInfo: %v", err)
 	}
-	if !slices.Contains(info.GetFeatures(), "egress_policy") {
-		t.Fatalf("the server does not list the feature egress_policy: %v", info.GetFeatures())
+	for _, feature := range append([]string{"egress_policy"}, features...) {
+		if !slices.Contains(info.GetFeatures(), feature) {
+			t.Fatalf("the server does not list the feature %s: %v", feature, info.GetFeatures())
+		}
 	}
 	sb, err := c.Create(t.Context(), &ateenvv1alpha.CreateEnvironmentRequest{
 		Id:           "goe2e-eg-" + e2eRandomHex(t, 4),
@@ -1793,5 +1797,46 @@ func TestEG18E2ESetEgressPolicyLive(t *testing.T) {
 		if err := e2eSleep(ctx, time.Second); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// TestEG47E2EWaitThenCheckDNS checks EG-47: on a running environment whose
+// policy allows one host, SetEnvironmentEgressPolicy with no rules and
+// wait_for_enforcement returns, and a CheckEnvironmentEgress right after it
+// reports nxdomain for that host.
+func TestEG47E2EWaitThenCheckDNS(t *testing.T) {
+	// A server without the wait refuses WaitForEnforcement with
+	// InvalidArgument, thus read its feature first.
+	sb := e2eEgressEnv(t, e2ePassthroughPolicy(e2eEgressAllowedHost), "egress_policy_wait")
+	ctx := t.Context()
+	// The host resolving first shows DNS works, thus the nxdomain below
+	// comes from the change.
+	checks, err := sb.CheckEgress(ctx, []string{e2eEgressAllowedHost})
+	if err != nil {
+		t.Fatalf("CheckEgress before the change: %v", err)
+	}
+	if len(checks) != 1 || len(checks[0].GetAddresses().GetIps()) == 0 {
+		t.Fatalf("CheckEgress of the allowed %s before the change = %v, want addresses", e2eEgressAllowedHost, checks)
+	}
+	resp, err := sb.SetEgressPolicy(ctx, &ateenvv1alpha.EgressPolicy{}, env.WaitForEnforcement())
+	if err != nil {
+		t.Fatalf("SetEgressPolicy with no rules and WaitForEnforcement: %v", err)
+	}
+	enf := resp.GetEnforcement()
+	if !slices.Contains(enf.GetProbedHostnames(), e2eEgressAllowedHost) {
+		t.Errorf("Enforcement.ProbedHostnames = %v, want %s", enf.GetProbedHostnames(), e2eEgressAllowedHost)
+	}
+	// A change that removes a host waits at least the DNS floor of the time
+	// condition, max(TTL + 5s, 7s).
+	if w := enf.GetWaited().AsDuration(); w < 7*time.Second {
+		t.Errorf("Enforcement.Waited = %v, want at least 7s", w)
+	}
+	t.Logf("the wait took %v", enf.GetWaited().AsDuration().Round(100*time.Millisecond))
+	checks, err = sb.CheckEgress(ctx, []string{e2eEgressAllowedHost})
+	if err != nil {
+		t.Fatalf("CheckEgress after the wait: %v", err)
+	}
+	if len(checks) != 1 || checks[0].GetNxdomain() == nil {
+		t.Fatalf("CheckEgress of %s right after the wait = %v, want nxdomain", e2eEgressAllowedHost, checks)
 	}
 }
