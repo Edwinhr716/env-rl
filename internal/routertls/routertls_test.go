@@ -17,9 +17,17 @@ package routertls_test
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -442,5 +450,253 @@ func TestServerTrustConfigFailsFastOnBadFiles(t *testing.T) {
 		if _, err := routertls.ServerTrustConfig(tc.file, tc.name, "the control plane"); err == nil {
 			t.Errorf("%+v: want an error", tc)
 		}
+	}
+}
+
+// TestServingConfigReloadAndLastGood checks CA-2 on ServingConfig: a change
+// of size alone is picked up, a change that does not load or a deleted file
+// keeps the last good certificate and is logged once over many handshakes,
+// and a later good change is picked up again.
+func TestServingConfigReloadAndLastGood(t *testing.T) {
+	ca := testcerts.NewAuthority(t, "test CA")
+	dir := t.TempDir()
+	path := filepath.Join(dir, "bundle.pem")
+	stamp := time.Now().Add(-time.Hour).Truncate(time.Second)
+	write := func(b []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var logs []string
+	logf := func(format string, args ...any) { logs = append(logs, format) }
+
+	first := ca.ClientBundle(t, "spiffe://test/first")
+	write(first)
+	cfg, err := routertls.ServingConfig(path, path, logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf := func() []byte {
+		t.Helper()
+		cert, err := cfg.GetCertificate(&tls.ClientHelloInfo{})
+		if err != nil {
+			t.Fatalf("GetCertificate: %v", err)
+		}
+		return cert.Certificate[0]
+	}
+	want, err := tls.X509KeyPair(first, first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(leaf(), want.Certificate[0]) {
+		t.Fatal("the first certificate is not the file's")
+	}
+
+	// Same inode and modification time, another size.
+	second := ca.ClientBundle(t, "spiffe://test/second")
+	write(append(append([]byte(nil), second...), bytes.Repeat([]byte("\n"), max(1, len(first)+1-len(second)))...))
+	want, _ = tls.X509KeyPair(second, second)
+	if !bytes.Equal(leaf(), want.Certificate[0]) {
+		t.Fatal("a change of size alone was not picked up")
+	}
+
+	for name, change := range map[string]func(){
+		"not PEM": func() { write([]byte("not PEM")) },
+		"deleted": func() {
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		logs = nil
+		change()
+		for range 3 {
+			if !bytes.Equal(leaf(), want.Certificate[0]) {
+				t.Errorf("%s: the last good certificate was not kept", name)
+			}
+		}
+		if len(logs) != 1 {
+			t.Errorf("%s: %d log lines over 3 handshakes, want 1: %q", name, len(logs), logs)
+		}
+	}
+
+	third := ca.ClientBundle(t, "spiffe://test/third")
+	write(third)
+	want, _ = tls.X509KeyPair(third, third)
+	if !bytes.Equal(leaf(), want.Certificate[0]) {
+		t.Fatal("after failed reloads, a good change was not picked up")
+	}
+}
+
+// TestServingConfigParsesOnlyAfterChange checks CA-2 on ServingConfig: the
+// files are parsed again only after a change. New content with the same
+// file, size and modification time is not picked up until the modification
+// time changes.
+func TestServingConfigParsesOnlyAfterChange(t *testing.T) {
+	ca := testcerts.NewAuthority(t, "test CA")
+	path := filepath.Join(t.TempDir(), "bundle.pem")
+	first := ca.ClientBundle(t, "spiffe://test/first")
+	second := ca.ClientBundle(t, "spiffe://test/second")
+	size := max(len(first), len(second)) + 1
+	stamp := time.Now().Add(-time.Hour).Truncate(time.Second)
+	write := func(b []byte, at time.Time) {
+		t.Helper()
+		padded := append(append([]byte(nil), b...), bytes.Repeat([]byte("\n"), size-len(b))...)
+		if err := os.WriteFile(path, padded, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(first, stamp)
+	cfg, err := routertls.ServingConfig(path, path, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf := func() []byte {
+		t.Helper()
+		cert, err := cfg.GetCertificate(&tls.ClientHelloInfo{})
+		if err != nil {
+			t.Fatalf("GetCertificate: %v", err)
+		}
+		return cert.Certificate[0]
+	}
+	wantFirst, _ := tls.X509KeyPair(first, first)
+	wantSecond, _ := tls.X509KeyPair(second, second)
+
+	write(second, stamp)
+	if !bytes.Equal(leaf(), wantFirst.Certificate[0]) {
+		t.Fatal("the files were parsed again with no change of file, size or modification time")
+	}
+	write(second, stamp.Add(time.Second))
+	if !bytes.Equal(leaf(), wantSecond.Certificate[0]) {
+		t.Fatal("a change of modification time was not picked up")
+	}
+}
+
+// selfSigned returns a PEM bundle (key, then certificate) of a self-signed
+// certificate valid from notBefore to notAfter.
+func selfSigned(t *testing.T, notBefore, notAfter time.Time) []byte {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "ate-env-api.test"},
+		DNSNames:     []string{"ate-env-api.test"},
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}),
+		pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})...)
+}
+
+// TestServingConfigWarnsOnInvalidCertificate checks CA-2 on ServingConfig:
+// an expired or not yet valid certificate loads, at start and on reload,
+// with one log line per load that names the file and its validity. A valid
+// certificate gives no log line.
+func TestServingConfigWarnsOnInvalidCertificate(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	expired := selfSigned(t, now.Add(-48*time.Hour), now.Add(-24*time.Hour))
+	notYet := selfSigned(t, now.Add(24*time.Hour), now.Add(48*time.Hour))
+	valid := selfSigned(t, now.Add(-time.Hour), now.Add(24*time.Hour))
+	path := filepath.Join(t.TempDir(), "bundle.pem")
+	stamp := now.Add(-time.Hour)
+	write := func(b []byte) {
+		t.Helper()
+		stamp = stamp.Add(time.Second)
+		if err := os.WriteFile(path, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var logs []string
+	logf := func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+
+	write(expired)
+	cfg, err := routertls.ServingConfig(path, path, logf)
+	if err != nil {
+		t.Fatalf("an expired certificate does not load: %v", err)
+	}
+	handshakes := func() {
+		t.Helper()
+		for range 3 {
+			if _, err := cfg.GetCertificate(&tls.ClientHelloInfo{}); err != nil {
+				t.Fatalf("GetCertificate: %v", err)
+			}
+		}
+	}
+	check := func(what string, notAfter time.Time) {
+		t.Helper()
+		handshakes()
+		want := notAfter.UTC().Format(time.RFC3339)
+		if len(logs) != 1 || !strings.Contains(logs[0], path) || !strings.Contains(logs[0], want) {
+			t.Errorf("%s: logs = %q, want one line naming %s and %s", what, logs, path, want)
+		}
+		logs = nil
+	}
+	check("expired at start", now.Add(-24*time.Hour))
+
+	write(valid)
+	handshakes()
+	if len(logs) != 0 {
+		t.Errorf("a valid certificate logged %q", logs)
+	}
+	write(notYet)
+	check("not yet valid on reload", now.Add(48*time.Hour))
+	write(expired)
+	check("expired on reload", now.Add(-24*time.Hour))
+}
+
+// TestServingConfigWarnsWhenServedCertificateExpires checks CA-2: a served
+// certificate that expires while the server runs, with no change of the
+// files, logs the validity warning once, at the next handshake.
+func TestServingConfigWarnsWhenServedCertificateExpires(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	notAfter := now.Add(2 * time.Second)
+	path := filepath.Join(t.TempDir(), "bundle.pem")
+	if err := os.WriteFile(path, selfSigned(t, now.Add(-time.Hour), notAfter), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var logs []string
+	logf := func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+	cfg, err := routertls.ServingConfig(path, path, logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cfg.GetCertificate(&tls.ClientHelloInfo{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(logs) != 0 {
+		t.Fatalf("a valid certificate logged %q", logs)
+	}
+	time.Sleep(time.Until(notAfter.Add(1100 * time.Millisecond)))
+	for range 3 {
+		if _, err := cfg.GetCertificate(&tls.ClientHelloInfo{}); err != nil {
+			t.Fatalf("GetCertificate: %v", err)
+		}
+	}
+	want := notAfter.UTC().Format(time.RFC3339)
+	if len(logs) != 1 || !strings.Contains(logs[0], path) || !strings.Contains(logs[0], want) {
+		t.Errorf("logs = %q, want one line naming %s and %s", logs, path, want)
 	}
 }

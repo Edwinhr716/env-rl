@@ -18,6 +18,21 @@ user needs to know across them.
   client-side apply copies the ConfigMap into an annotation limited to
   256 KiB. Without the flag the manifest is unchanged
   (docs/plans/egress-policy/default-policy.md).
+- `ate-env-api -tls-cert-file` and `-tls-key-file` serve gRPC, MCP, the port
+  proxy and `/healthz` over TLS 1.2 or later on the one listener. Each
+  handshake checks the files, so a rotation needs no restart, and a change
+  that does not load keeps the last good certificate. The key file can be the
+  cert file. Plaintext stays the default. On a non-loopback address the server
+  now also warns when it serves plaintext. `-insecure-plaintext` and
+  `-insecure-no-auth` silence the two warnings. `-insecure-plaintext` is an
+  error with `-tls-cert-file`, and `-insecure-no-auth` with
+  `-auth-token-file`. `ate-env manifest` and the CLI do not use TLS yet.
+  The Go client uses it with transport credentials in
+  `ClientOptions.DialOptions`, and the Python client with `credentials`
+  (docs/plans/caller-auth, CA-1, CA-2).
+- `ate-env-api` closes a connection that does not finish the TLS handshake,
+  or send the headers of an HTTP/1.1 request, within 10 s, in TLS and in
+  plaintext. Streams have no time limit after their headers (CA-1).
 - `GetEnvironmentEgressPolicy` returns `matches_server_default`: true when
   the environment's policy allows what the server's default egress policy
   allows now. The two are compared as sets of protocol, hostname and port,
