@@ -722,7 +722,7 @@ ate-env manifest workerpool`,
 				}
 			}
 			if defaultEgressPolicyFile != "" {
-				policy, err := readDefaultEgressPolicy(defaultEgressPolicyFile, os.ReadFile)
+				policy, err := readDefaultEgressPolicy(defaultEgressPolicyFile)
 				if err != nil {
 					return err
 				}
@@ -750,7 +750,7 @@ ate-env manifest workerpool`,
 	cmd.Flags().BoolVar(&mCfg.insecureNoAuth, "insecure-no-auth", false, "deploy ate-env-api without a caller token: anyone who can reach its Service can create environments, run commands in them and reach their ports")
 	cmd.Flags().StringVar(&mCfg.listAtespaces, "list-environments-atespaces", "", "comma-separated atespaces whose environments ate-env-api's ListEnvironments returns, or * for any (defaults to ate-env)")
 	cmd.Flags().DurationVar(&mCfg.egressPolicyCacheTTL, "egress-policy-cache-ttl", 0, "render ate-env-api's --egress-policy-cache-ttl: the TTL of the egress gateway's policy cache (Substrate's --egress-policy-cache-ttl), which the wait of SetEnvironmentEgressPolicy uses. Unset leaves the server's default, 10s, Substrate's default")
-	cmd.Flags().StringVar(&defaultEgressPolicyFile, "default-egress-policy-file", "", "local file with the default egress policy of ate-env-api, as the protobuf JSON of an EgressPolicy: the policy of each environment created without egress_policy. The manifest carries the file in a ConfigMap, mounts it into ate-env-api and passes it as --default-egress-policy-file; a changed file restarts the Deployment when the manifest is applied. A file that ate-env-api would refuse, or one larger than a ConfigMap holds (1 MiB), is an error. The policy applies to every such environment in every atespace, and the code in an environment can send data to each host the policy allows: name the hosts tasks install from, and avoid *. Limits: docs/security/threat-model.md")
+	cmd.Flags().StringVar(&defaultEgressPolicyFile, "default-egress-policy-file", "", "local file with the default egress policy of ate-env-api, as the protobuf JSON of an EgressPolicy: the policy of each environment created without egress_policy. The manifest carries the file in a ConfigMap, mounts it into ate-env-api and passes it as --default-egress-policy-file; a changed file restarts the Deployment when the manifest is applied. A file that ate-env-api would refuse, or one larger than a ConfigMap holds (1 MiB), is an error. A file larger than about 256 KiB needs 'kubectl apply --server-side', because client-side apply copies the ConfigMap into an annotation limited to 256 KiB. The policy applies to every such environment in every atespace, and the code in an environment can send data to each host the policy allows: name the hosts tasks install from, and avoid *. Limits: docs/security/threat-model.md")
 	cmd.Flags().BoolVar(&mCfg.environmentMetadata, "environment-metadata", false, "let ate-env-api keep the labels and the deadline of an environment, which Substrate has no field for, in one ConfigMap for each such environment in its namespace (--environment-store=configmaps). This gives ate-env-api what it does not have by default: the Kubernetes API token in its pod, and a Role to list, watch, create, update and delete the ConfigMaps of the namespace. Limits: docs/security/threat-model.md")
 	cmd.Flags().StringVar(&mCfg.portProxyAtespaces, "port-proxy-atespaces", "", "comma-separated atespaces whose environments ate-env-api's port proxy forwards to, or * for any (defaults to ate-env)")
 	cmd.Flags().StringVar(&mCfg.portProxyHostSuffix, "port-proxy-host-suffix", "", "domain of two labels or more that turns on the hostname form of ate-env-api's port proxy: <port>-<id>.<domain> and <port>-<id>.<atespace>.<domain> reach an environment port; the manifest renders no Ingress, DNS record or certificate for it (off when empty)")
@@ -1063,8 +1063,8 @@ const (
 // readDefaultEgressPolicy reads the file of --default-egress-policy-file and
 // returns its content when ate-env-api would accept it and a ConfigMap can
 // hold it (EG-28).
-func readDefaultEgressPolicy(path string, readFile func(string) ([]byte, error)) ([]byte, error) {
-	data, err := readFile(path)
+func readDefaultEgressPolicy(path string) ([]byte, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("--default-egress-policy-file: %w", err)
 	}
@@ -1072,7 +1072,7 @@ func readDefaultEgressPolicy(path string, readFile func(string) ([]byte, error))
 		return nil, fmt.Errorf("--default-egress-policy-file %s: %w", path, err)
 	}
 	if size := len(defaultEgressPolicyKey) + len(data); size > maxConfigMapBytes {
-		return nil, fmt.Errorf("--default-egress-policy-file %s: %d bytes, and a ConfigMap holds at most %d (1 MiB) with its key; mount a larger file into ate-env-api another way and set its --default-egress-policy-file", path, len(data), maxConfigMapBytes)
+		return nil, fmt.Errorf("--default-egress-policy-file %s: %d bytes with key %q, and a ConfigMap holds at most %d (1 MiB); mount a larger file into ate-env-api another way and set its --default-egress-policy-file", path, size, defaultEgressPolicyKey, maxConfigMapBytes)
 	}
 	return data, nil
 }

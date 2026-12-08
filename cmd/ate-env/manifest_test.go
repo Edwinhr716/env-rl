@@ -2368,22 +2368,37 @@ func TestEG28ManifestDefaultEgressPolicy(t *testing.T) {
 		t.Errorf("a policy with no rules: err %v, want the ConfigMap in:\n%s", err, out)
 	}
 
+	// Exact ConfigMap boundary: 1 MiB including the key name "policy.json"
+	// passes; one byte more fails.
+	const basePolicy = `{"rules": [{"https": {"hostnames": ["pypi.org"]}}]}`
+	maxFileBytes := 1<<20 - len("policy.json")
+	atLimit := basePolicy + strings.Repeat(" ", maxFileBytes-len(basePolicy))
+	overLimit := atLimit + " "
+	if out, err := runManifest(t, "--default-egress-policy-file="+write("at-limit.json", atLimit)); err != nil || !strings.Contains(out, "ate-env-api-default-egress-policy") {
+		t.Errorf("at exact 1 MiB ConfigMap limit (%d file bytes): err = %v, want ConfigMap in output (len=%d)", maxFileBytes, err, len(out))
+	}
+
 	// A file that ate-env-api would refuse (EG-23), or that a ConfigMap
 	// cannot hold: an error that names the flag, and no manifest.
-	large := `{"rules": [{"https": {"hostnames": ["pypi.org"]}}]}` + strings.Repeat(" ", 1<<20)
 	for name, tc := range map[string]struct {
-		path string
-		want string
+		path  string
+		wants []string
 	}{
-		"missing file":  {filepath.Join(dir, "nope.json"), "no such file"},
-		"not JSON":      {write("text.json", "allow pypi.org"), "not the protobuf JSON"},
-		"unknown field": {write("unknown.json", `{"rules": [], "mode": "open"}`), "mode"},
-		"invalid rule":  {write("upper.json", `{"rules": [{"https": {"hostnames": ["PyPI.org"]}}]}`), "rules[0].https.hostnames"},
-		"too large":     {write("large.json", large), "1 MiB"},
+		"missing file":  {filepath.Join(dir, "nope.json"), []string{"no such file"}},
+		"not JSON":      {write("text.json", "allow pypi.org"), []string{"not the protobuf JSON"}},
+		"unknown field": {write("unknown.json", `{"rules": [], "mode": "open"}`), []string{"mode"}},
+		"invalid rule":  {write("upper.json", `{"rules": [{"https": {"hostnames": ["PyPI.org"]}}]}`), []string{"rules[0].https.hostnames"}},
+		"too large":     {write("large.json", overLimit), []string{"1 MiB", `1048577 bytes with key "policy.json"`}},
 	} {
 		out, err := runManifest(t, "--default-egress-policy-file="+tc.path)
-		if err == nil || !strings.Contains(err.Error(), "--default-egress-policy-file") || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("%s: err = %v, want one that names --default-egress-policy-file and %q", name, err, tc.want)
+		if err == nil || !strings.Contains(err.Error(), "--default-egress-policy-file") {
+			t.Errorf("%s: err = %v, want one that names --default-egress-policy-file", name, err)
+		} else {
+			for _, want := range tc.wants {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("%s: err = %v, want substring %q", name, err, want)
+				}
+			}
 		}
 		// The test's writer also gets the usage text of a failed command.
 		if strings.Contains(out, "apiVersion:") || strings.Contains(out, "kind:") {
