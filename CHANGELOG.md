@@ -60,6 +60,18 @@ user needs to know across them.
   for an environment created under a default that the operator changed since.
   False on a server with no default. The Go and Python clients do not return
   it yet (docs/plans/egress-policy/default-policy.md).
+- Python fleet: `FleetConfig.egress_policy` is the egress policy of every
+  task without its own `Task.egress_policy`, on `SandboxFleet` and
+  `AsyncSandboxFleet`. Such a task is created with it and claims from and
+  recycles to its pools, `plan()` and the strategies count it there, and the
+  pool calls without `egress_policy=` act on those pools. It overrides the
+  server's default policy, and a task's own policy overrides it. The config
+  keeps the policy's canonical form. It also takes a dict in the protobuf
+  JSON of an `EgressPolicy` (the format of `--default-egress-policy-file`),
+  and `to_dict()` writes the policy in that format, so the config round-trips
+  through JSON. Any other value, or a rule with two protocols, raises
+  `ValidationError`. Unset, nothing changes
+  (docs/plans/fleet-sdk/egress-policy.md, FL-27, FL-31, FL-35).
 - Python fleet: warm pools per egress policy. The Substrate driver keys its
   pools by template, image and policy key, and a warm create sends the
   policy. `plan()` has one `PlanEntry` per image and policy key, with a new
