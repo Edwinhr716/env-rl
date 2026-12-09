@@ -237,9 +237,24 @@ if "egress_policy" in (await client.server_info()).features:
 ```
 
 In a fleet, `Task.egress_policy` gives a task its policy, which the fleet sends
-on the task's create. A task with a policy is always cold-created, since the
-warm pools hold sandboxes created without one, and a recycle deletes its
-sandbox. A task without a policy creates as before.
+on the task's create. Warm pools are kept per image and policy: `plan()` has
+one entry per image and policy among the tasks, and `setup()` warms each with
+its policy. A task claims a warm sandbox only from the pool of its policy, and
+a recycle returns the sandbox to that pool. `warm_images`, `warm_image`,
+`set_pool_replicas`, `unwarm_image`, `pool_size` and `acquired_count` take
+`egress_policy=` to pick the pool. Without it they act on the pool of tasks
+without a policy, so a fleet that sets no policy works as before. A server
+that refuses a policy fails the acquire or the warm call with
+`SandboxStartError`. Each different policy is a pool of its own, and each pool
+gets at least one replica, which `max_concurrent` does not limit: 50 tasks of
+one image with 50 different policies plan 50 replicas, where one policy plans
+`max_concurrent` of them. The fleet reads each task's `image` and
+`egress_policy` in `load_tasks()` and `add_tasks()`, and sizes the pools from
+that. After a change to a loaded task, such as `task.egress_policy = other` or
+a change of a `hostnames` list in its policy, call `load_tasks()` again: the
+sizing keeps the old pools, while an acquire uses the changed task. A
+strategy window with several policies warms their pools in parallel, up to
+`warm_parallelism` pools at once.
 
 `set_egress_policy` returns an `EgressPolicyUpdate` with the stored `policy`. It
 returns once the server stored the policy, and a running environment applies it
@@ -283,6 +298,11 @@ if "egress_policy_wait" in features:
 A fleet's `SandboxHandle` has `set_egress_policy`, `get_egress_policy` and
 `check_egress`, with `_async` forms, which call these on the handle's
 environment. They raise `NotImplementedError` on the mock backend.
+After a set on the handle, also one that raised, a recycle deletes the sandbox
+instead of pooling it. A change made outside these methods is not seen by the
+handle, and a recycle pools that sandbox in the pool of its first policy:
+`Client.set_egress_policy` on the environment, and
+`handle.runtime.set_egress_policy`, which skips the handle.
 
 `check_egress` resolves hostnames from inside the environment and returns one
 `EgressHostCheck` per hostname. `result == "nxdomain"` means that the policy

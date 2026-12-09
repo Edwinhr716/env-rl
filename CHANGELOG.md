@@ -42,12 +42,29 @@ user needs to know across them.
   for an environment created under a default that the operator changed since.
   False on a server with no default. The Go and Python clients do not return
   it yet (docs/plans/egress-policy/default-policy.md).
+- Python fleet: warm pools per egress policy. The Substrate driver keys its
+  pools by template, image and policy key, and a warm create sends the
+  policy. `plan()` has one `PlanEntry` per image and policy key, with a new
+  `egress_policy` field, and `setup()` warms each with its policy.
+  `warm_images`, `warm_image`, `set_pool_replicas`, `unwarm_image`,
+  `pool_size` and `acquired_count` take `egress_policy=`, and
+  `FleetPlan.for_image` takes it too. Without it they act on the pool of tasks
+  without a policy. A claim takes only from the pool of its task's policy, a
+  recycle returns the sandbox to that pool, and `wait_pools_ready` waits for
+  each pool of an image. `plan().entries` can hold an image once per policy.
+  After `SandboxHandle.set_egress_policy`, a recycle deletes the sandbox. The
+  `sliding` and `pipelined` strategies warm each window's pools per policy,
+  sized together and in parallel (up to `warm_parallelism` pools at once),
+  through `warm_images`. Each different policy is a pool with at least one
+  replica, which `max_concurrent` does not limit. Four changes of current
+  behavior are under Changed. `BackendDriver.warm_pool`, `resize_pool`,
+  `unwarm_pool` and `pool_size` take an `egress_policy` keyword, which the
+  fleet passes only for a pool with a policy
+  (docs/plans/fleet-sdk/egress-policy.md, FL-22 to FL-29, FL-34, FL-35).
 - Python fleet: `Task.egress_policy` is sent as the `egress_policy` of the
-  task's create, on `SandboxFleet` and `AsyncSandboxFleet`. A task with a
-  policy is always cold-created, since the warm pools hold sandboxes created
-  without one, and a recycle deletes its sandbox. A rule with more than one
-  protocol raises `ValueError` at acquire, before the task's create. Tasks
-  without a policy create as before
+  task's create, on `SandboxFleet` and `AsyncSandboxFleet`. A rule with more
+  than one protocol raises `ValueError` at acquire, before the task's create.
+  Tasks without a policy create as before
   (docs/plans/fleet-sdk/egress-policy.md, FL-20, FL-21).
 - Go client: `ClientOptions.MetricsRegisterer` also registers the Python
   client's `ate_env_client_ttfi_seconds`, `ate_env_client_grade_seconds`,
@@ -206,6 +223,19 @@ user needs to know across them.
   name fails at container create. The README's "Upgrading a live deployment"
   keeps your own Deployment changes with a kustomize patch or a
   `kubectl patch` of the context alone (MH-1 to MH-5).
+- Python fleet, with the warm pools per egress policy above
+  (docs/plans/fleet-sdk/egress-policy.md, FL-24 to FL-26, FL-29):
+  `PoolReadiness.ready` from `wait_pools_ready` caps each pool's count at that
+  pool's target, also for an image with one pool, where it reported the whole
+  pool before. `acquired_count(image)`, `pool_size(image)` and
+  `FleetPlan.for_image(image)` without `egress_policy=` count only the tasks
+  without a policy. A create that sends a policy and that the server refuses
+  with `InvalidArgumentError` raises `SandboxStartError` at once: the acquire
+  after one create, and the warm fill without starting more creates. A create
+  without a policy keeps its retries. `plan()`, `setup()` and the strategy
+  windows count each task by its `image` and `egress_policy` as `load_tasks`
+  or `add_tasks` read them. They used to read `image` at each call:
+  after a change to a loaded task, call `load_tasks` again.
 - Harbor provider (breaking): a `public` task gets the server's default
   egress policy. On an `ate-env-api` that does not list the feature
   `default_egress_policy`, `start` now fails before the image build and the
