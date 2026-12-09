@@ -855,13 +855,13 @@ place:
 kubectl -n ate-env delete networkpolicy ate-env-api
 ```
 
-### 7. Optional: a default egress policy
+### 8. Optional: a default egress policy
 
 Substrate denies all egress from an environment that has no egress policy. A caller can pass
-`egress_policy` on create. However, some callers send none: a fleet task without
-`Task.egress_policy`, the fleet's warm pools, and an integration that sets none. A default egress
-policy on `ate-env-api` gives every environment created without `egress_policy` the same rules, with
-no client change.
+`egress_policy` on create. However, some callers send none: a fleet task with neither
+`Task.egress_policy` nor `FleetConfig.egress_policy`, the warm pools for those tasks, and an
+integration that sets none. A default egress policy on `ate-env-api` gives every environment created
+without `egress_policy` the same rules, with no client change.
 
 1. Write the policy as the protobuf JSON of one `EgressPolicy`. This example lets `pip` reach PyPI:
 
@@ -894,7 +894,8 @@ no client change.
    default, and environments created after it is applied get none.
 
 3. Check that the server has the default. `ate-env server-info` then lists the feature
-   `default_egress_policy`.
+   `default_egress_policy`. With `--api-tls` set to `podcert` or `secret`, check it with the Go
+   client (`ServerInfo`) or the Python client (`server_info`), because the CLI dials plaintext only.
 
 To change the default, edit the file and run the command of step 2 of this section again. The pod
 template carries a hash of the file, so the Deployment restarts and reads the new default.
@@ -903,8 +904,8 @@ A changed default applies to new environments only:
 
 - An environment keeps the policy written at its create. In order to move one to the new rules, send
   them with `SetEnvironmentEgressPolicy`.
-- Warm-pool environments are created before a task acquires them, so they keep the old default.
-  Drain or recreate the warm pools after a change.
+- Warm-pool environments for tasks with neither `Task.egress_policy` nor `FleetConfig.egress_policy`
+  keep the old default. Drain or recreate those warm pools after a change.
 - During the rollout, replicas with the old and the new default serve together, and a create gets
   the default of the replica that serves it.
 
