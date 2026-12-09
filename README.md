@@ -858,9 +858,10 @@ kubectl -n ate-env delete networkpolicy ate-env-api
 ### 7. Optional: a default egress policy
 
 Substrate denies all egress from an environment that has no egress policy. A caller can pass
-`egress_policy` on create. However, a harness that creates environments through the fleet, a warm
-pool or an integration often cannot. A default egress policy on `ate-env-api` gives every
-environment created without `egress_policy` the same rules, with no client change.
+`egress_policy` on create. However, some callers send none: a fleet task without
+`Task.egress_policy`, the fleet's warm pools, and an integration that sets none. A default egress
+policy on `ate-env-api` gives every environment created without `egress_policy` the same rules, with
+no client change.
 
 1. Write the policy as the protobuf JSON of one `EgressPolicy`. This example lets `pip` reach PyPI:
 
@@ -885,18 +886,23 @@ environment created without `egress_policy` the same rules, with no client chang
 
    The manifest carries the file in the ConfigMap `ate-env-api-default-egress-policy` and mounts it
    into `ate-env-api`. The command fails, and prints no manifest, for a file that `ate-env-api`
-   would refuse and for one larger than a ConfigMap holds (1 MiB).
+   would refuse and for one larger than a ConfigMap holds (1 MiB). A file larger than about 256 KiB
+   needs `kubectl apply --server-side`, because client-side apply copies the ConfigMap into an
+   annotation limited to 256 KiB.
+
+   Each later run of `ate-env manifest` must include the flag. Without it, the manifest sets no
+   default, and environments created after it is applied get none.
 
 3. Check that the server has the default. `ate-env server-info` then lists the feature
    `default_egress_policy`.
 
-To change the default, edit the file and run the command of step 2 again. The pod template carries
-a hash of the file, so the Deployment restarts and reads the new default.
+To change the default, edit the file and run the command of step 2 of this section again. The pod
+template carries a hash of the file, so the Deployment restarts and reads the new default.
 
 A changed default applies to new environments only:
 
-- An environment keeps the policy written at its create. In order to move one to the new rules,
-  send them with `SetEnvironmentEgressPolicy`.
+- An environment keeps the policy written at its create. In order to move one to the new rules, send
+  them with `SetEnvironmentEgressPolicy`.
 - Warm-pool environments are created before a task acquires them, so they keep the old default.
   Drain or recreate the warm pools after a change.
 - During the rollout, replicas with the old and the new default serve together, and a create gets
@@ -905,7 +911,8 @@ A changed default applies to new environments only:
 Limits:
 
 - One default applies to every atespace. A request's `egress_policy` replaces it for one
-  environment, also a policy with no rules, which denies all egress.
+  environment. The default is not a maximum: a caller can set a policy that allows more hosts, or
+  one with no rules, which denies all egress.
 - `WarmImage` probes do not get the default. A `ForkEnvironment` copy gets the rules of its source.
 - The code in an environment can send data to each host the default allows. Name the hosts tasks
   install from, and avoid `*`. See [docs/security/threat-model.md](docs/security/threat-model.md).
