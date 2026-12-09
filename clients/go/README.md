@@ -239,6 +239,38 @@ if err != nil {
 fmt.Println(info.GetExpireTime().AsTime())
 ```
 
+## Label and filter environments
+
+Set `Labels` in `CreateEnvironmentRequest` to attach up to 32 immutable key/value labels (keys 1–63
+bytes of printable ASCII `0x20..0x7e`, values at most 256 bytes of valid UTF-8), and pass
+`LabelSelector` to `List` to filter by exact equality in ascending environment ID order.
+`Environment.GetLabels()` returns the labels from `Create`, `Get`, `List`, and `SetTimeToLive`. The
+server must run with the environment store (`--environment-store=configmaps`, feature `labels` in
+`ServerInfo`); without it, setting `Labels` or `LabelSelector` fails with `ErrFailedPrecondition`.
+
+```go
+env, err := client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
+	Id:     "dev-labeled",
+	Labels: map[string]string{"run": "r1", "stage": "train"},
+})
+if err != nil {
+	panic(err)
+}
+got, err := env.Info(ctx)
+if err != nil {
+	panic(err)
+}
+fmt.Println(got.GetLabels())
+
+page, err := client.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{
+	LabelSelector: map[string]string{"run": "r1"},
+})
+if err != nil {
+	panic(err)
+}
+fmt.Println(len(page.GetEnvironments()), page.GetNextPageToken())
+```
+
 ## Fork an environment
 
 `Fork` copies one environment 1 to 64 times. The server suspends the source locally, tags its

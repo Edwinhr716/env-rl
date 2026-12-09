@@ -182,14 +182,18 @@ API serves callers other than trusted RL jobs.
 ## Listing environments
 
 `ListEnvironments` returns the environments of one atespace: id, template, status, node, worker
-selector and create time, the fields `GetEnvironment` reports plus `Environment.create_time`.
-`ate-env-api` reads them with Substrate's `ListActors` on that atespace under its own identity.
-The `editor` role of the access policy already allows that call, thus the RPC adds no privilege.
+selector, create time, and (when the environment store is on) labels and expire time — the fields
+`GetEnvironment` reports. Without `label_selector`, `ate-env-api` reads them with Substrate's
+`ListActors` on that atespace under its own identity. With `label_selector` (requires
+`--environment-store=configmaps`), `ate-env-api` reads matching IDs from its replica's ConfigMap
+informer in ascending ID order and fetches at most `page_size` (max 1000, up to 16 concurrent)
+actors via `GetActor`. The `editor` role of the access policy already allows both Substrate calls,
+thus the RPC adds no privilege.
 
 | Threat | Current mitigation | Gap |
 |---|---|---|
-| A caller enumerates the environments of other callers | The token (Boundary 1). The list reads one atespace for each call, and only an atespace that `--list-environments-atespaces` names (default `ate-env`). A request for another atespace gets `PermissionDenied` before any read of the control plane (#32). | Inside the atespaces that the flag names, each token holder reads the id, template, status, node and create time of every environment, also of actors that ate-env did not create. Before, a caller had to know an id to read these with `GetEnvironment`. With an id, a token holder can already run commands in that environment (Boundary 1, one shared token). With `--list-environments-atespaces='*'` and the global viewer binding (`ate-env manifest access-policy --global`, which `ListPlacementDomains` needs), the list reaches each atespace of the control plane. |
-| Large responses | One call asks Substrate for at most 1000 actors (`MaxListPageSize`), 100 by default, and holds one page in memory. Substrate can return a few more than the page size. | No rate limit, as for the other RPCs. |
+| A caller enumerates the environments of other callers | The token (Boundary 1). The list reads one atespace for each call, and only an atespace that `--list-environments-atespaces` names (default `ate-env`). A request for another atespace gets `PermissionDenied` before any read of the control plane or informer (#32). | Inside the atespaces that the flag names, each token holder reads the id, template, status, node, create time, labels, and expire time of every environment, also of actors that ate-env did not create. Before, a caller had to know an id to read these with `GetEnvironment`. With an id, a token holder can already run commands in that environment (Boundary 1, one shared token). With `--list-environments-atespaces='*'` and the global viewer binding (`ate-env manifest access-policy --global`, which `ListPlacementDomains` needs), the list reaches each atespace of the control plane. |
+| Large responses | Without `label_selector`, one call asks Substrate for at most 1000 actors (`MaxListPageSize`), 100 by default, and holds one page in memory (Substrate can return a few more than the page size). With `label_selector`, one call reads at most `page_size` (capped at 1000) actors concurrently (`16` workers) via `GetActor`. | No rate limit, as for the other RPCs. |
 
 ## Forking an environment
 
@@ -223,6 +227,24 @@ and one verb, `update`, to the Role of the store. Without the store, both are re
 | A clock error | The deadline of a create counts from the create time that Substrate gave the actor; the deadline of `SetEnvironmentTimeToLive` counts from the clock of the replica that serves the call. The sweep compares a deadline with the clock of the replica that sweeps. | No guard against a wrong clock: a replica whose clock is ahead deletes environments early by that error, and one that is behind deletes them late. A difference between the clocks of Substrate and of `ate-env-api` shifts each deadline of a create by that difference. The read from the API server does not help: it reads the same deadline. |
 | A deadline is not enforced | Each replica sweeps, with no leader. A delete that fails for a reason other than a refusal (a control plane that is down, busy or fails itself, a credential it does not take, a sweep that ran out of time) is tried again on the next sweep without limit, with a log line for each sweep. A delete that Substrate refuses with `FailedPrecondition` 5 times, at least 15 s apart, stops: the object gets the label `ate-env.dev/deadline=failed`, and one log line and `ate_env_api_deadline_delete_failed_total` report the environment. | An environment whose delete is refused for good is not deleted (Substrate can leave it in `DELETING`) and keeps its resources until an operator acts on the report. A replica that stops between the write of the mark and the report reports nothing: the label is then the only record. A backlog of more deletes than one sweep reaches (16 at a time for 30 s) is deleted late. A crash of `ate-env-api` between the create of the actor and the write of its object leaves an environment with no deadline, and its caller gets an error for a create that left an environment. With the store turned off, no deadline is enforced. With `ate-env-api` down, no sweep runs. An environment that was created before the store was on has no deadline. |
 | Load from deadlines | One sweep deletes at most 16 environments at a time and ends after 30 s; the rest waits for the next sweep. The store's Kubernetes client has its own rate limit (`--environment-store-qps`, `--environment-store-burst`). A create or a `SetEnvironmentTimeToLive` writes one ConfigMap of a few hundred bytes. | No quota on environments with a deadline, as on environments. Each such environment is one ConfigMap in the namespace of `ate-env-api` and one object in the informer of each replica. |
+
+## Labels on an environment
+
+With the environment store on (`--environment-store=configmaps`, off by default; `GetServerInfo`
+lists `"labels"`), `CreateEnvironmentRequest.labels` attaches caller-supplied labels, `Environment.labels`
+reports them on `CreateEnvironment`, `GetEnvironment`, `ListEnvironments`, and
+`SetEnvironmentTimeToLive`, and `ListEnvironmentsRequest.label_selector` filters environments by
+exact equality on every key and value. Labels are stored as JSON in the environment's ConfigMap in
+`ate-env-api`'s namespace and read from the replica's informer. The feature adds no Substrate
+privilege and no Kubernetes RBAC rule beyond the store's Role (`list`, `watch`, `create`, `update`,
+`delete` on ConfigMaps in `ate-env-api`'s namespace, with no `get`). Without the store, setting `labels`
+or `label_selector` is refused with `FailedPrecondition`.
+
+| Threat | Current mitigation | Gap |
+|---|---|---|
+| Secrets or sensitive data in labels | Label reads go through `GetEnvironment` and `ListEnvironments` (requiring the Boundary 1 API token and, for `ListEnvironments`, `--list-environments-atespaces`) or ConfigMaps in `ate-env-api`'s namespace. `ate-env-api` does not emit label values in server logs or OpenTelemetry spans. | Labels are stored in plain JSON in Kubernetes ConfigMaps in `ate-env-api`'s namespace (not `Secret`s), so anyone with ConfigMap read access in that namespace can read the labels of every atespace, and any API token holder can read them on `GetEnvironment` and `ListEnvironments` (within `--list-environments-atespaces`). Invalid label keys are echoed in `InvalidArgument` error messages (which callers or interceptors may log). Callers must not put secrets or credentials in environment labels. |
+| Storage and load amplification | `validateLabels` bounds each environment (and selector) to at most 32 labels, 1–63 byte printable ASCII keys (`0x20..0x7e`), and <= 256 byte valid UTF-8 values (~10 KiB max per ConfigMap). Store writes share `--environment-store-qps` and `--environment-store-burst`. `label_selector` lists look up the requested atespace via an informer index (avoiding cross-atespace decoding) and issue at most `page_size` (max 1000, 16 concurrent) `GetActor` calls. | No per-caller quota or rate limit on labeled environments or `label_selector` queries: a caller can create many labeled environments (each stored as a ConfigMap and cached in every replica's informer, making each `label_selector` call scan the matching atespace's informer index) or trigger bursts of up to 1000 `GetActor` reads per `ListEnvironments` call. |
+| Stale reads or crash window | `GetEnvironment` and `ListEnvironments` read the replica's informer (`EM-D`), compare `Record.UID` against the actor's UID (`EM-8`), and skip missing or UID-mismatched orphans. On create, the actor is written first (`EM-E`) and rolled back with `DeleteOptions.uid` if the ConfigMap write fails. | A read on any replica right after `CreateEnvironment` can miss labels until the Kubernetes watch event reaches its informer (a `label_selector` query then omits the new environment). A crash of `ate-env-api` between `CreateActor` and the ConfigMap write leaves an unlabeled actor in Substrate and returns an error to the caller. |
 
 ## Client tracing
 

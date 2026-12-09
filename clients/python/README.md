@@ -214,6 +214,20 @@ if "time_to_live" in (await client.server_info()).features:
     info = await env.set_time_to_live(None)        # no deadline
 ```
 
+To attach immutable labels at creation and filter by exact key/value match, pass `labels` to
+`create` and `label_selector` to `list_environments` (when `server_info().features` lists
+`"labels"`, i.e. `--environment-store=configmaps`; without it, both raise
+`FailedPreconditionError`). `EnvironmentInfo.labels` returns the labels on `get`, `info`,
+`list_environments`, and `set_time_to_live`:
+
+```python
+if "labels" in (await client.server_info()).features:
+    env = await client.create("dev-labeled", labels={"run": "r1", "stage": "train"})
+    print((await env.info()).labels)
+    page = await client.list_environments(label_selector={"run": "r1"})
+    print([e.id for e in page.environments])
+```
+
 To limit what an environment can reach, pass `egress_policy` (an
 `EgressPolicy`) to `create`. Each `EgressRule` allows `http`, `https`
 (intercepted, the image must trust the egress gateway CA) or `tls_passthrough`
@@ -572,8 +586,10 @@ is the run id of warm environments created by calling a driver's
 The run id stays in the client. It is not sent to ate-env-api, and environment
 names (`sb-…`, `warm-…`) don't contain it. So `teardown()` still releases only
 the environments that this process created and tracks. An orchestrator can't
-reap a crashed worker's environments by run id. Reaping across processes needs
-server-side labels in ate-env-api, which don't exist yet.
+reap a crashed worker's environments by run id: while server-side labels now
+exist on `ate-env-api` (when `--environment-store=configmaps` is enabled),
+fleet-level run labeling and cross-process reaping are not wired in the fleet
+SDK yet (#137).
 
 `teardown(verify=True)` returns a `TeardownReport`: of the environments that the
 reap targeted, the ones that still exist (`surviving`), counted per status

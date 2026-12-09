@@ -778,3 +778,69 @@ func TestRunSweepSweepsOnEachInterval(t *testing.T) {
 		}
 	})
 }
+
+func TestMatchFiltersByAtespaceAndSelectorSortedByID(t *testing.T) {
+	broken := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: ObjectName("team", "broken"), Namespace: testNamespace,
+			Labels: map[string]string{LabelAtespace: "team"},
+		},
+		Data: map[string]string{dataUID: "uid-broken", dataLabels: "{"},
+	}
+	s, _ := newStore(t, broken)
+	put(t, s, Record{Atespace: "team", ID: "env-z", UID: "uid-z", Labels: map[string]string{"run": "a", "stage": "train", "flag": ""}})
+	put(t, s, Record{Atespace: "team", ID: "env-a", UID: "uid-a", Labels: map[string]string{"run": "a", "stage": "train"}})
+	put(t, s, Record{Atespace: "team", ID: "env-m", UID: "uid-m", Labels: map[string]string{"run": "a", "stage": "eval"}})
+	put(t, s, Record{Atespace: "team", ID: "env-b", UID: "uid-b"})
+	put(t, s, Record{Atespace: "other", ID: "env-o", UID: "uid-o", Labels: map[string]string{"run": "a", "stage": "train"}})
+
+	ids := func(recs []Record) []string {
+		out := make([]string, len(recs))
+		for i, r := range recs {
+			out[i] = r.ID
+		}
+		return out
+	}
+
+	if got, want := ids(s.Match("team", nil)), []string{"env-a", "env-b", "env-m", "env-z"}; !slices.Equal(got, want) {
+		t.Errorf("Match(nil) = %v, want %v", got, want)
+	}
+	if got, want := ids(s.Match("team", map[string]string{"run": "a"})), []string{"env-a", "env-m", "env-z"}; !slices.Equal(got, want) {
+		t.Errorf("Match(run=a) = %v, want %v", got, want)
+	}
+	if got, want := ids(s.Match("team", map[string]string{"run": "a", "stage": "train"})), []string{"env-a", "env-z"}; !slices.Equal(got, want) {
+		t.Errorf("Match(run=a,stage=train) = %v, want %v", got, want)
+	}
+	// Empty string value matches only records that explicitly carry the key with "".
+	if got, want := ids(s.Match("team", map[string]string{"flag": ""})), []string{"env-z"}; !slices.Equal(got, want) {
+		t.Errorf("Match(flag='') = %v, want %v", got, want)
+	}
+	if got := s.Match("team", map[string]string{"run": "missing"}); len(got) != 0 {
+		t.Errorf("Match(run=missing) = %v, want empty", got)
+	}
+}
+
+func TestMatchUsesAtespaceIndex(t *testing.T) {
+	otherBroken := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: ObjectName("other", "broken"), Namespace: testNamespace,
+			Labels: map[string]string{LabelAtespace: "other"},
+		},
+		Data: map[string]string{dataUID: "uid-broken", dataLabels: "{"},
+	}
+	s, _ := newStore(t, otherBroken)
+	put(t, s, Record{Atespace: "team", ID: "env-1", UID: "uid-1", Labels: map[string]string{"run": "a"}})
+	put(t, s, Record{Atespace: "other", ID: "env-2", UID: "uid-2", Labels: map[string]string{"run": "a"}})
+
+	indexed, err := s.informer.GetIndexer().ByIndex(indexAtespace, "team")
+	if err != nil {
+		t.Fatalf("ByIndex(team): %v", err)
+	}
+	if len(indexed) != 1 || indexed[0].(*corev1.ConfigMap).Name != ObjectName("team", "env-1") {
+		t.Errorf("ByIndex(team) = %v, want only ate-env.team.env-1", indexed)
+	}
+	got := s.Match("team", map[string]string{"run": "a"})
+	if len(got) != 1 || got[0].ID != "env-1" {
+		t.Errorf("Match(team, run=a) = %+v, want only env-1", got)
+	}
+}

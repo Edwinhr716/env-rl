@@ -348,6 +348,7 @@ class Client:
         worker_selector: Mapping[str, str] | None = None,
         time_to_live: float | timedelta | None = None,
         egress_policy: EgressPolicy | None = None,
+        labels: Mapping[str, str] | None = None,
     ) -> Env:
         """Register and start a new environment; returns a handle to it.
 
@@ -389,6 +390,15 @@ class Client:
         nothing. A server that predates the field refuses it with
         ``InvalidArgumentError``: check ``server_info()`` for the feature
         ``egress_policy`` first.
+
+        labels attaches caller-supplied metadata stored with the environment
+        and echoed on ``get()``, ``info()``, ``list_environments()``, and
+        ``set_time_to_live()``. At most 32 labels; keys must be 1 to 63 bytes
+        of printable ASCII (``0x20..0x7e``); values must be at most 256 bytes
+        of valid UTF-8 (``InvalidArgumentError``). Labels are immutable after
+        create and require the server's environment store
+        (``FailedPreconditionError`` when off; check ``server_info()`` for
+        feature ``labels`` first).
         """
         req = env_pb2.CreateEnvironmentRequest(
             id=id, atespace=atespace, rootfs_image=rootfs_image or ""
@@ -399,6 +409,8 @@ class Client:
             req.egress_policy.CopyFrom(_egress_policy_to_pb(egress_policy))
         if worker_selector:
             req.worker_selector.update(worker_selector)
+        if labels:
+            req.labels.update(labels)
         if template_name or template_atespace:
             req.template.name = template_name or ""
             req.template.atespace = template_atespace or ""
@@ -471,6 +483,7 @@ class Client:
         page_size: int = 0,
         page_token: str = "",
         statuses: Iterable[EnvironmentStatus] = (),
+        label_selector: Mapping[str, str] | None = None,
     ) -> EnvironmentPage:
         """One page of the environments of one atespace.
 
@@ -480,9 +493,21 @@ class Client:
         The field is an int32: the client sends a value outside that range as
         the nearest int32, thus a larger value is lowered and a negative one
         is refused all the same. ``page_token`` is the ``next_page_token`` of the
-        previous page, "" for the first. With ``statuses``, the server keeps
-        the environments of the page it read whose status is in the set. A
-        page can thus hold fewer environments than ``page_size``, or none,
+        previous page, "" for the first.
+
+        ``label_selector`` filters environments by exact equality on every
+        key and value (empty matches all, including environments with no store
+        object). Non-empty requires the server's environment store
+        (``FailedPreconditionError`` when off; check ``server_info()`` for
+        feature ``labels``), enforces the same label key/value limits as
+        ``create()`` (``InvalidArgumentError``), reads the server's informer
+        copy in ascending environment ID order, skips missing or mismatched
+        orphans, and sets ``next_page_token`` to the last taken ID ("" on the
+        last page).
+
+        With ``statuses``, the server keeps the environments of the page it
+        read (or after matching ``label_selector``) whose status is in the set.
+        A page can thus hold fewer environments than ``page_size``, or none,
         while ``next_page_token`` is set: follow the token until it is "".
         ``EnvironmentStatus.UNSPECIFIED`` is a status like the others, not
         "all": it keeps only the environments whose state the server cannot
@@ -496,6 +521,8 @@ class Client:
             page_token=page_token,
             statuses=[int(s) for s in statuses],
         )
+        if label_selector:
+            req.label_selector.update(label_selector)
         with self._rpc_span(
             "list_environments",
             "ListEnvironments",

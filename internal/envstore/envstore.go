@@ -38,7 +38,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -62,6 +64,9 @@ const (
 	LabelDeadline  = "ate-env.dev/deadline"
 	DeadlineSet    = "true"
 	DeadlineFailed = "failed"
+	// indexAtespace indexes informer ConfigMaps by LabelAtespace so Match
+	// reads only the requested atespace instead of scanning every object.
+	indexAtespace = "atespace"
 
 	dataLabels         = "labels"
 	dataExpireTime     = "expire_time"
@@ -138,7 +143,18 @@ func New(maps corev1client.ConfigMapInterface, namespace string) *Store {
 	return &Store{
 		maps:      maps,
 		namespace: namespace,
-		informer:  cache.NewSharedIndexInformer(plainListWatch{lw}, &corev1.ConfigMap{}, 0, cache.Indexers{}),
+		informer: cache.NewSharedIndexInformer(plainListWatch{lw}, &corev1.ConfigMap{}, 0, cache.Indexers{
+			indexAtespace: func(obj any) ([]string, error) {
+				cm, ok := obj.(*corev1.ConfigMap)
+				if !ok {
+					return nil, nil
+				}
+				if space := cm.Labels[LabelAtespace]; space != "" {
+					return []string{space}, nil
+				}
+				return nil, nil
+			},
+		}),
 	}
 }
 
@@ -338,6 +354,42 @@ func (s *Store) Expired(now time.Time) []Record {
 		}
 		out = append(out, r)
 	}
+	return out
+}
+
+// Match returns, from the informer's atespace index, the records of atespace
+// whose Labels carry every key and value of selector, sorted by ID. An object
+// that holds no readable record is skipped (SweepOrphans deletes and reports it).
+func (s *Store) Match(atespace string, selector map[string]string) []Record {
+	objs, err := s.informer.GetIndexer().ByIndex(indexAtespace, atespace)
+	if err != nil {
+		return nil
+	}
+	var out []Record
+	for _, obj := range objs {
+		cm, ok := obj.(*corev1.ConfigMap)
+		if !ok {
+			continue
+		}
+		r, err := decode(cm, atespace, "")
+		if err != nil {
+			continue
+		}
+		matched := true
+		for k, want := range selector {
+			got, ok := r.Labels[k]
+			if !ok || got != want {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			out = append(out, r)
+		}
+	}
+	slices.SortFunc(out, func(a, b Record) int {
+		return strings.Compare(a.ID, b.ID)
+	})
 	return out
 }
 

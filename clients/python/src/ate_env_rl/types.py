@@ -165,6 +165,10 @@ class EnvironmentInfo:
     # when the environment has no deadline, or the server runs without the
     # environment store.
     expire_time: datetime | None = None
+    # Caller-supplied labels for the environment; {} when none were set or the
+    # server runs without the environment store. Left out of the hash so
+    # EnvironmentInfo stays hashable.
+    labels: Mapping[str, str] = field(default_factory=dict, hash=False)
 
 
 @dataclass(frozen=True)
@@ -548,6 +552,7 @@ def _environment_info_from_pb(pb: env_pb2.Environment) -> EnvironmentInfo:
         expire_time=(
             pb.expire_time.ToDatetime(tzinfo=timezone.utc) if pb.HasField("expire_time") else None
         ),
+        labels=dict(pb.labels),
     )
 
 

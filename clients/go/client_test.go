@@ -414,6 +414,134 @@ func TestTimeToLive(t *testing.T) {
 	}
 }
 
+func TestLabels(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+
+	// Store off: ServerInfo omits "labels", Create/List refuse labels with ErrFailedPrecondition,
+	// and invalid labels still return ErrInvalidArgument.
+	info, err := f.client.ServerInfo(ctx)
+	if err != nil || slices.Contains(info.GetFeatures(), apiservice.FeatureLabels) {
+		t.Fatalf("ServerInfo features = %v, %v, want no %q", info.GetFeatures(), err, apiservice.FeatureLabels)
+	}
+	if _, err := f.client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
+		Id:       "sb-off",
+		Atespace: "envs",
+		Labels:   map[string]string{"run": "r1"},
+	}); !errors.Is(err, env.ErrFailedPrecondition) {
+		t.Errorf("Create with Labels, store off: got %v, want ErrFailedPrecondition", err)
+	}
+	if _, err := f.client.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{
+		Atespace:      "envs",
+		LabelSelector: map[string]string{"run": "r1"},
+	}); !errors.Is(err, env.ErrFailedPrecondition) {
+		t.Errorf("List with LabelSelector, store off: got %v, want ErrFailedPrecondition", err)
+	}
+	if _, err := f.client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
+		Id:     "sb-bad",
+		Labels: map[string]string{"": "v"},
+	}); !errors.Is(err, env.ErrInvalidArgument) {
+		t.Errorf("Create with empty label key: got %v, want ErrInvalidArgument", err)
+	}
+	if _, err := f.client.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{
+		LabelSelector: map[string]string{strings.Repeat("k", 64): "v"},
+	}); !errors.Is(err, env.ErrInvalidArgument) {
+		t.Errorf("List with oversized label key: got %v, want ErrInvalidArgument", err)
+	}
+
+	store := storeOn(t, f.service)
+	waitInformed := func(id string, want map[string]string) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			r, ok, getErr := store.Get("envs", id)
+			if getErr == nil && ok && maps.Equal(r.Labels, want) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("informer did not reach labels %v for %s (last %+v, %v, %v)", want, id, r, ok, getErr)
+			}
+		}
+	}
+
+	info, err = f.client.ServerInfo(ctx)
+	if err != nil || !slices.Contains(info.GetFeatures(), apiservice.FeatureLabels) {
+		t.Fatalf("ServerInfo features = %v, %v, want %q", info.GetFeatures(), err, apiservice.FeatureLabels)
+	}
+
+	labelsA := map[string]string{"run": "r1", "stage": "train", "flag": ""}
+	labelsB := map[string]string{"run": "r1", "stage": "eval"}
+	labelsC := map[string]string{"run": "r1", "stage": "train"}
+	labelsOther := map[string]string{"run": "r2", "stage": "train"}
+
+	eC, err := f.client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "sb-c", Atespace: "envs", Labels: labelsC, TimeToLive: durationpb.New(time.Minute)})
+	if err != nil {
+		t.Fatalf("Create(sb-c): %v", err)
+	}
+	waitInformed("sb-c", labelsC)
+	eA, err := f.client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "sb-a", Atespace: "envs", Labels: labelsA})
+	if err != nil {
+		t.Fatalf("Create(sb-a): %v", err)
+	}
+	waitInformed("sb-a", labelsA)
+	if _, err := f.client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "sb-b", Atespace: "envs", Labels: labelsB}); err != nil {
+		t.Fatalf("Create(sb-b): %v", err)
+	}
+	waitInformed("sb-b", labelsB)
+	if _, err := f.client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "sb-d", Atespace: "envs", Labels: labelsOther}); err != nil {
+		t.Fatalf("Create(sb-d): %v", err)
+	}
+	waitInformed("sb-d", labelsOther)
+
+	// Get and Env.Info report labels.
+	gotA, err := eA.Info(ctx)
+	if err != nil || !maps.Equal(gotA.GetLabels(), labelsA) {
+		t.Fatalf("Info(sb-a) = %v, %v, want labels %v", gotA.GetLabels(), err, labelsA)
+	}
+	gotGetA, err := f.client.Get(ctx, "envs", "sb-a")
+	if err != nil || !maps.Equal(gotGetA.GetLabels(), labelsA) {
+		t.Fatalf("Get(sb-a) = %v, %v, want labels %v", gotGetA.GetLabels(), err, labelsA)
+	}
+
+	// SetTimeToLive preserves labels.
+	movedC, err := eC.SetTimeToLive(ctx, time.Hour)
+	if err != nil || !maps.Equal(movedC.GetLabels(), labelsC) || movedC.GetExpireTime() == nil {
+		t.Fatalf("SetTimeToLive(sb-c) = %+v, %v, want labels %v and expire_time", movedC, err, labelsC)
+	}
+
+	// List with LabelSelector filters and pages in sorted ID order.
+	envIDs := func(envs []*ateenvv1alpha.Environment) []string {
+		ids := make([]string, 0, len(envs))
+		for _, e := range envs {
+			ids = append(ids, e.GetId())
+		}
+		return ids
+	}
+	p1, err := f.client.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{
+		Atespace:      "envs",
+		LabelSelector: map[string]string{"run": "r1"},
+		PageSize:      2,
+	})
+	if err != nil || !slices.Equal(envIDs(p1.GetEnvironments()), []string{"sb-a", "sb-b"}) || p1.GetNextPageToken() != "sb-b" {
+		t.Fatalf("List page 1 = %v, token=%q, err=%v", envIDs(p1.GetEnvironments()), p1.GetNextPageToken(), err)
+	}
+	p2, err := f.client.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{
+		Atespace:      "envs",
+		LabelSelector: map[string]string{"run": "r1"},
+		PageSize:      2,
+		PageToken:     p1.GetNextPageToken(),
+	})
+	if err != nil || !slices.Equal(envIDs(p2.GetEnvironments()), []string{"sb-c"}) || p2.GetNextPageToken() != "" {
+		t.Fatalf("List page 2 = %v, token=%q, err=%v", envIDs(p2.GetEnvironments()), p2.GetNextPageToken(), err)
+	}
+	multi, err := f.client.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{
+		Atespace:      "envs",
+		LabelSelector: map[string]string{"run": "r1", "stage": "train"},
+	})
+	if err != nil || !slices.Equal(envIDs(multi.GetEnvironments()), []string{"sb-a", "sb-c"}) {
+		t.Fatalf("List(multi) = %v, err=%v, want [sb-a sb-c]", envIDs(multi.GetEnvironments()), err)
+	}
+}
+
 // The client's DefaultAtespace is a copy of the server's (the client imports
 // no internal package outside tests); the two must stay equal.
 func TestDefaultAtespaceMatchesTheServer(t *testing.T) {

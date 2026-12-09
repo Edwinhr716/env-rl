@@ -272,6 +272,11 @@ func (c *Client) withAuth(ctx context.Context) context.Context {
 // Create registers a new env with the parameters given in req and
 // starts it using the gRPC EnvironmentService. The returned Env keeps the
 // connection the call went on (see ClientOptions.Connections).
+//
+// req.Labels attaches caller-supplied labels (at most 32; keys 1–63 bytes of
+// printable ASCII 0x20..0x7e; values at most 256 bytes of valid UTF-8). Labels
+// are immutable after Create and require the server's environment store
+// (GetServerInfo lists "labels"; otherwise ErrFailedPrecondition).
 func (c *Client) Create(ctx context.Context, req *ateenvv1alpha.CreateEnvironmentRequest) (_ *Env, err error) {
 	asked := time.Now()
 	ctx, span := c.tracer.startRPC(ctx, opCreateEnvironment, "CreateEnvironment",
@@ -297,8 +302,8 @@ func (c *Client) Create(ctx context.Context, req *ateenvv1alpha.CreateEnvironmen
 	return e, nil
 }
 
-// Get returns the environment's current status and configuration using the
-// gRPC EnvironmentService.
+// Get returns the environment's current status and configuration (including
+// labels and expire_time when present) using the gRPC EnvironmentService.
 func (c *Client) Get(ctx context.Context, atespace, id string) (*ateenvv1alpha.Environment, error) {
 	return c.get(ctx, c.pick(), atespace, id)
 }
@@ -316,14 +321,17 @@ func (c *Client) get(ctx context.Context, cn *conn, atespace, id string) (_ *ate
 // List returns one page of the environments of one atespace: the
 // environments and the token of the next page, empty on the last one. A nil
 // or empty request reads the first page of the default atespace with the
-// server's page size. With req.Statuses, the server filters each page after
-// it reads it, thus a page can hold fewer environments than the page size,
-// or none, while the token is set: follow the token until it is empty.
-// ENVIRONMENT_STATUS_UNSPECIFIED in req.Statuses is a status like the others,
-// not "all": it keeps only the environments whose state the server cannot
-// name. The server lists only the atespaces its -list-environments-atespaces
-// flag names (the default atespace alone, by default) and answers
-// ErrPermissionDenied for another.
+// server's page size. With req.LabelSelector, the server reads matching
+// environments from its environment store informer in ascending ID order and
+// returns ErrFailedPrecondition when the store is off (GetServerInfo lists
+// "labels" when on); req.PageToken resumes strictly after that ID. With
+// req.Statuses, the server filters each page after it reads it, thus a page
+// can hold fewer environments than the page size, or none, while the token is
+// set: follow the token until it is empty. ENVIRONMENT_STATUS_UNSPECIFIED in
+// req.Statuses is a status like the others, not "all": it keeps only the
+// environments whose state the server cannot name. The server lists only the
+// atespaces its -list-environments-atespaces flag names (the default atespace
+// alone, by default) and answers ErrPermissionDenied for another.
 func (c *Client) List(ctx context.Context, req *ateenvv1alpha.ListEnvironmentsRequest) (_ *ateenvv1alpha.ListEnvironmentsResponse, err error) {
 	if req == nil {
 		req = &ateenvv1alpha.ListEnvironmentsRequest{}
@@ -559,9 +567,10 @@ func (c *Client) checkEgress(ctx context.Context, cn *conn, atespace, id string,
 }
 
 // ServerInfo returns the server implementation, its version, the Substrate
-// version it was built against and its optional features. Check a feature
-// with slices.Contains(info.GetFeatures(), name) before depending on it. A
-// server that predates GetServerInfo returns an error with codes.Unimplemented.
+// version it was built against and its optional features (e.g. "time_to_live",
+// "labels", "default_egress_policy"). Check a feature with
+// slices.Contains(info.GetFeatures(), name) before depending on it. A server
+// that predates GetServerInfo returns an error with codes.Unimplemented.
 func (c *Client) ServerInfo(ctx context.Context) (_ *ateenvv1alpha.GetServerInfoResponse, err error) {
 	ctx, span := c.tracer.startRPC(ctx, opGetServerInfo, "GetServerInfo")
 	defer func() { endSpan(span, err) }()

@@ -7,6 +7,21 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- Environment labels and `label_selector` behind `--environment-store=configmaps`:
+  `CreateEnvironmentRequest.labels` attaches up to 32 immutable labels (1–63
+  byte printable ASCII keys, <= 256 byte valid UTF-8 values), returned on
+  `Environment.labels` by `CreateEnvironment`, `GetEnvironment`,
+  `ListEnvironments`, and `SetEnvironmentTimeToLive` (and preserved across
+  deadline updates). `ListEnvironmentsRequest.label_selector` filters by exact
+  key/value match in ascending environment ID order with ID-based `page_token` /
+  `next_page_token`, skips missing or UID-mismatched orphans, and applies
+  `statuses` afterwards. `GetServerInfo` lists `labels` alongside
+  `time_to_live` when the store is on; without it, setting `labels` or
+  `label_selector` fails with `FailedPrecondition`. Includes Go client (`Labels`,
+  `LabelSelector`) and Python client (`labels`, `label_selector`,
+  `EnvironmentInfo.labels`) support
+  (docs/plans/ate-env-api/environment-metadata.md, EM-1, EM-3, EM-4, EM-5, EM-8,
+  #29).
 - `ate-env manifest --network-policy` adds a NetworkPolicy, `ate-env-api`,
   that admits only the flows its flags turn on: the API port from any source,
   or with `--network-policy-ingress-namespaces` from the non-worker pods of
