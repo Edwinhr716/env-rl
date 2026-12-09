@@ -17,30 +17,35 @@ Conventions:
   validate a criterion over generated inputs. Those tests are not in the repository. "Properties"
   names the ones whose tests are.
 
-| ID    | Title                                                                               | PR                                 | Status at `ae29368` with #242                                                                                                                         |
-| ----- | ----------------------------------------------------------------------------------- | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| AC-1  | Base install carries no telemetry dependency and imports clean                      | 1, 2                               | pass: `pyproject.toml`, `test_registry_import_does_not_load_prometheus`                                                                               |
-| AC-2  | Telemetry enabled without the extras is a logged no-op                              | 1, 2                               | pass: `test_missing_extra_logs_one_error`, `test_observer_without_layers_is_report_only`                                                              |
-| AC-3  | One in-process trace from `ate_env_fleet.run` to `ate_env_client.*`, sync and async | 1, 2                               | partial: `test_nests_*` in `test_telemetry_tracing.py`; 3.4 open (P-14)                                                                               |
-| AC-4  | The W3C context is on the wire for all four gRPC call kinds                         | 1                                  | pass: `test_metadata_carries_traceparent_on_all_call_kinds`, `test_metadata_has_no_traceparent_when_disabled`                                         |
-| AC-5  | `ate-env-api` continues the client trace and exports it                             | 3                                  | pass: `internal/apiservice/telemetry_test.go`; #114 and #186 cluster runs                                                                             |
-| AC-6  | `ate-env-api` serves the documented `ate_env_api_*` families                        | 3                                  | pass: `internal/telemetry/metrics_test.go`, `cmd/ate-env-api/metrics_test.go`, `docs/metrics.md`                                                      |
-| AC-7  | `RunReport` has the agent-sandbox-rl shape                                          | 2                                  | met by #279: `test_report_shape_and_summary_order`, `test_report_summary_order_has_reap`, `test_report_phase_bounds_hold_in_to_dict_for_short_phases` |
-| AC-8  | Prometheus series register lazily with exactly the documented labels                | 2                                  | pass: `test_registry_*` in `test_observability.py`, `test_telemetry_metrics.py`                                                                       |
-| AC-9  | Labels stay bounded under many images and environments                              | 2                                  | pass: `test_cardinality_*`                                                                                                                            |
-| AC-10 | swebench loader JSONL is unchanged and every event has a span                       | 5                                  | pass: `events_test.go` with `testdata/events.golden.txt`                                                                                              |
-| AC-11 | Go client: provider injection, span names, no exporter by default                   | 4                                  | pass: `clients/go/tracing_test.go`                                                                                                                    |
-| AC-12 | Docs: `docs/observability.md`, generated `docs/metrics.md`, CI freshness check      | 5                                  | pass: CI step `docs/metrics.md is generated from internal/telemetry`                                                                                  |
-| AC-13 | CI runs the suites with and without the extras; lint and boilerplate pass           | 1, 2, 5                            | pass: `.github/workflows/ci.yaml`                                                                                                                     |
-| AC-14 | Blast radius: existing tests pass unchanged; telemetry-off overhead under 2%        | all                                | partial: suites green; overhead not measured                                                                                                          |
-| AC-15 | Warm-pool accounting under concurrent acquire, recycle, `warm_pool` and teardown    | #221, #238, #239, #240, #242, #276 | pass: 15.1 to 15.10 (`test_warm_pool_accounting.py`, `verify/*.dfy`)                                                                                  |
-| AC-16 | The span and attribute inventory in `interfaces.md` matches the code, checked in CI | follow-up                          | not met: the table is hand-written; last checked against `c0c41ac`                                                                                    |
-| AC-17 | The Go and Python clients emit the same span names and keys for shared operations   | 7                                  | pass: 17.1 to 17.4 on shared vectors (#329, #362) with documented differences                                                                         |
-| AC-18 | No command line, secret or file content in any span attribute value                 | follow-up                          | pass: example tests and property tests in both clients (#368)                                                                                         |
-| AC-19 | Several fleets in one process share the warm-replica gauge                          | 2                                  | pass: `test_warm_gauge_adds_up_across_observers_and_resets_only_own_share`                                                                            |
-| AC-20 | CI verifies the Dafny models with the documented counts                             | follow-up                          | pass: `Dafny models` job, `hack/verify/dafny.py`                                                                                                      |
-| AC-21 | `ate_env_client_grade_seconds` records only `exec(..., phase="grade")`              | #90                                | met by #90: 21.1 to 21.4, `*grade*` tests in four files (see below)                                                                                   |
-| AC-22 | One post-run `bench measure` reads the histograms over the run window               | #108                               | met by #108: `TestMeasureWindow*`, `TestPrometheusScraperRange*`, `TestDefaultPromQueriesRange*`, `TestWithWindow*`                                   |
+| ID    | Title                                                                                         | PR                                 | Status at `ae29368` with #242                                                                                                                         |
+| ----- | --------------------------------------------------------------------------------------------- | ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| AC-1  | Base install carries no telemetry dependency and imports clean                                | 1, 2                               | pass: `pyproject.toml`, `test_registry_import_does_not_load_prometheus`                                                                               |
+| AC-2  | Telemetry enabled without the extras is a logged no-op                                        | 1, 2                               | pass: `test_missing_extra_logs_one_error`, `test_observer_without_layers_is_report_only`                                                              |
+| AC-3  | One in-process trace from `ate_env_fleet.run` to `ate_env_client.*`, sync and async           | 1, 2                               | partial: `test_nests_*` in `test_telemetry_tracing.py`; 3.4 open (P-14)                                                                               |
+| AC-4  | The W3C context is on the wire for all four gRPC call kinds                                   | 1                                  | pass: `test_metadata_carries_traceparent_on_all_call_kinds`, `test_metadata_has_no_traceparent_when_disabled`                                         |
+| AC-5  | `ate-env-api` continues the client trace and exports it                                       | 3                                  | pass: `internal/apiservice/telemetry_test.go`; #114 and #186 cluster runs                                                                             |
+| AC-6  | `ate-env-api` serves the documented `ate_env_api_*` families                                  | 3                                  | pass: `internal/telemetry/metrics_test.go`, `cmd/ate-env-api/metrics_test.go`, `docs/metrics.md`                                                      |
+| AC-7  | `RunReport` has the agent-sandbox-rl shape                                                    | 2                                  | met by #279: `test_report_shape_and_summary_order`, `test_report_summary_order_has_reap`, `test_report_phase_bounds_hold_in_to_dict_for_short_phases` |
+| AC-8  | Prometheus series register lazily with exactly the documented labels                          | 2                                  | pass: `test_registry_*` in `test_observability.py`, `test_telemetry_metrics.py`                                                                       |
+| AC-9  | Labels stay bounded under many images and environments                                        | 2                                  | pass: `test_cardinality_*`                                                                                                                            |
+| AC-10 | swebench loader JSONL is unchanged and every event has a span                                 | 5                                  | pass: `events_test.go` with `testdata/events.golden.txt`                                                                                              |
+| AC-11 | Go client: provider injection, span names, no exporter by default                             | 4                                  | pass: `clients/go/tracing_test.go`                                                                                                                    |
+| AC-12 | Docs: `docs/observability.md`, generated `docs/metrics.md`, CI freshness check                | 5                                  | pass: CI step `docs/metrics.md is generated from internal/telemetry`                                                                                  |
+| AC-13 | CI runs the suites with and without the extras; lint and boilerplate pass                     | 1, 2, 5                            | pass: `.github/workflows/ci.yaml`                                                                                                                     |
+| AC-14 | Blast radius: existing tests pass unchanged; telemetry-off overhead under 2%                  | all                                | partial: suites green; overhead not measured                                                                                                          |
+| AC-15 | Warm-pool accounting under concurrent acquire, recycle, `warm_pool` and teardown              | #221, #238, #239, #240, #242, #276 | pass: 15.1 to 15.10 (`test_warm_pool_accounting.py`, `verify/*.dfy`)                                                                                  |
+| AC-16 | The span and attribute inventory in `interfaces.md` matches the code, checked in CI           | follow-up                          | not met: the table is hand-written; last checked against `c0c41ac`                                                                                    |
+| AC-17 | The Go and Python clients emit the same span names and keys for shared operations             | 7                                  | pass: 17.1 to 17.4 on shared vectors (#329, #362) with documented differences                                                                         |
+| AC-18 | No command line, secret or file content in any span attribute value                           | follow-up                          | pass: example tests and property tests in both clients (#368)                                                                                         |
+| AC-19 | Several fleets in one process share the warm-replica gauge                                    | 2                                  | pass: `test_warm_gauge_adds_up_across_observers_and_resets_only_own_share`                                                                            |
+| AC-20 | CI verifies the Dafny models with the documented counts                                       | follow-up                          | pass: `Dafny models` job, `hack/verify/dafny.py`                                                                                                      |
+| AC-21 | `ate_env_client_grade_seconds` records only `exec(..., phase="grade")`                        | #90                                | met by #90: 21.1 to 21.4, `*grade*` tests in four files (see below)                                                                                   |
+| AC-22 | One post-run `bench measure` reads the histograms over the run window                         | #108                               | met by #108: `TestMeasureWindow*`, `TestPrometheusScraperRange*`, `TestDefaultPromQueriesRange*`, `TestWithWindow*`                                   |
+| AC-23 | `RunReport` counts failed tasks by fault tier additively, with Go tier and category names     | Ref #141                           | open                                                                                                                                                  |
+| AC-24 | `RunReport` gives `infra_fault_rate`, `target_rate` and `meets_target`. Empty runs omit rate  | Ref #141                           | open                                                                                                                                                  |
+| AC-25 | Fault tier and closed category appear on traces and metrics for fleet runs and direct callers | Ref #141                           | open                                                                                                                                                  |
+| AC-26 | Fault classification uses phase and typed error only. User errors and cancels are tier 2      | Ref #141                           | open                                                                                                                                                  |
+| AC-27 | Hypothesis property test checks fault-tier accounting and closed metric labels (`P-25`)       | Ref #141                           | open                                                                                                                                                  |
 
 ## AC-1: Base install carries no telemetry dependency
 
@@ -543,3 +548,149 @@ Conventions:
   `TestMeasureWindowDefaultsFromRunWindowAndFeedsTheReport`,
   `TestMeasureWindowFlagsOverrideRunWindow`, `TestMeasureWindowRejectsAnIncompleteWindow`,
   `TestMeasureWindowSkippedWithoutPromURL`.
+
+## AC-23: Run report counts failed tasks by fault tier (extending AC-7)
+
+- 23.1: `RunReport.to_dict()` keeps all ten `AC-7` keys unchanged (`tasks_ok` and `tasks_err` stay
+  intact for `internal/fleetsite/runpages.go`) and adds one top-level `fault_classification` object
+  matching `internal/benchmarking/schema/report.go` (`all_rollouts`, `infra_dropped`,
+  `tier1_dropped`, `tier2_policy`, `tier3_dropped`, `infra_fault_rate`, `target_rate`,
+  `meets_target`, `categories`).
+- 23.2: `fault_classification` reuses the exact Go tier strings (`tier1_before_episode`,
+  `tier2_policy`, `tier3_during_episode`) and closed category set (`create_timeout`, `no_capacity`,
+  `image_pull_unpack`, `transport_error`, `nonzero_exit`, `command_timeout`, `guest_oom`,
+  `wake_resume_failure`, `sandbox_crash`, `snapshot_restore_failure`, `eviction_preemption`,
+  `other`). Each `categories` entry carries `tier`, `category`, `dropped`, and optional single-line
+  `example_err` (at most 200 characters, scrubbed per `AC-18`), sorted by `(tier, category)` with
+  `sum(dropped) == tasks_err`.
+- 23.3: Both `fleet.run()` (sync and async) and direct callers recording task outcomes through
+  `Observer` (`with obs.run(strategy):` and `obs.task_done(...)`) or `RunReport.add_task(...)`
+  populate `fault_classification` identically. Every report satisfies
+  `infra_dropped == tier1_dropped + tier3_dropped`,
+  `tier1_dropped + tier2_policy + tier3_dropped == tasks_err`, and
+  `all_rollouts == tasks_ok + tasks_err`.
+- 23.4: Teardown failures (`release`, `recycle`, `reap`) stay in `release_errors` and never
+  increment `tier1_dropped`, `tier2_policy`, `tier3_dropped`, or `infra_dropped`.
+  `RunReport.summary()` includes a fault-tier line alongside the existing phase and `release_errors`
+  lines. `docs/glossary.md` names both the benchmark `report.json` and the SDK `RunReport` under the
+  Trellis fault tiers entry.
+- Command:
+  `pytest clients/python/tests/test_observability.py -k "fault_tier or fault_classification"` in
+  `$VENV_BASE`.
+- Status: open (Ref #141). Planned tests: `test_run_report_fault_classification_additive_ac23`,
+  `test_run_report_direct_caller_fault_tiers_ac23`,
+  `test_release_errors_excluded_from_fault_tiers_ac23`.
+- Properties (proposed): P-25.
+
+## AC-24: Run report computes infra fault rate and target status, with no rate on empty runs
+
+- 24.1: When `all_rollouts > 0`, `fault_classification.infra_fault_rate` equals
+  `infra_dropped / all_rollouts` (rounded to 6 decimal places in `to_dict()`, matching
+  `internal/benchmarking/swebench/faults.go`). `tier2_policy` counts never enter `infra_dropped`.
+- 24.2: `fault_classification.target_rate` defaults to `0.02` (matching
+  `DefaultInfraFaultRateTarget`) and is configurable on `RunReport` and `ObservabilityConfig`. When
+  `all_rollouts > 0`, `fault_classification.meets_target` is `True` iff the unrounded
+  `infra_dropped / all_rollouts < target_rate` (strict `<`, so `2 / 100` at `target_rate=0.02`
+  yields `False`).
+- 24.3: When `all_rollouts == 0`, `fault_classification.infra_fault_rate` is `None` (`null` in JSON)
+  and `fault_classification.meets_target` is `None` (`null` in JSON). Empty runs never report `0`,
+  `0.0`, `NaN`, or `True`. `RunReport.summary()` prints `n/a` for the rate when `all_rollouts == 0`.
+- Command: `pytest clients/python/tests/test_observability.py -k "fault_rate or meets_target"` in
+  `$VENV_BASE`.
+- Status: open (Ref #141). Planned tests: `test_infra_fault_rate_and_target_boundary_ac24`,
+  `test_empty_run_report_omits_infra_fault_rate_ac24`.
+- Properties (proposed): P-25.
+
+## AC-25: Fault tier and closed category appear on traces and metrics for fleet runs and direct callers (extending AC-8, AC-9, AC-18)
+
+- 25.1: Lazy `Observer` metrics registration adds `ate_env_fleet_faults_total` (Counter, labels
+  `strategy, backend, tier, category`), incremented once per failed task in `fleet.run()` or direct
+  `Observer.task_done(...)`. Existing `ate_env_fleet_*` collector label sets (`AC-8`) remain
+  unchanged.
+- 25.2: Lazy client metrics registration in `ate_env_rl.telemetry.metrics` adds
+  `ate_env_client_faults_total` (Counter, labels `operation, tier, category`), incremented on every
+  failing client or handle call across fleet runs and direct callers (such as Tunix calling
+  `fleet.acquire`, `SandboxHandle.exec`, `exec_async`, `read_file`, `write_file`, and standalone
+  `Client.create_environment`, `Env.shell`, `start_process`, `read_file`, `write_file`). `operation`
+  stays inside the closed set of instrumented operations. Calling `exec` with `check=False` that
+  returns an `ExecResult` (non-zero exit or `timed_out=True`) without raising records no fault.
+- 25.3: On both `ate_env_fleet_faults_total` and `ate_env_client_faults_total`, `tier` stays inside
+  the three closed Go tier strings and `category` stays inside the twelve closed Go category
+  strings. Free-form error text never becomes a Prometheus label (`AC-9`). Base installs without
+  `metrics` or `tracing` extras stay a logged no-op (`AC-1`, `AC-2`).
+- 25.4: Failing spans carry `ate_env.fault.tier`, `ate_env.fault.category`, and optional sanitized
+  single-line `ate_env.fault.detail` (at most 200 characters, scrubbed per `AC-18` so no auth
+  tokens, secrets, or file contents leak). This applies to `ate_env_fleet.acquire` and
+  `ate_env_fleet.process` spans during `fleet.run()`, and to `ate_env_fleet.acquire`,
+  `ate_env_client.acquire`, `ate_env_client.create_environment`, `ate_env_client.exec`,
+  `ate_env_client.read_file`, `ate_env_client.write_file`, `ate_env_client.shell`, and
+  `ate_env_client.start_process` spans for direct callers.
+- Command:
+  `pytest clients/python/tests/test_observability.py clients/python/tests/test_telemetry_metrics.py clients/python/tests/test_telemetry_tracing.py -k fault`
+  in `$VENV_FULL`.
+- Status: open (Ref #141). Planned tests: `test_fleet_and_client_fault_metrics_closed_labels_ac25`,
+  `test_direct_caller_acquire_and_handle_fault_spans_and_metrics_ac25`,
+  `test_nonstrict_exec_result_records_no_fault_ac25`, `test_fault_detail_respects_ac18_ac25`.
+- Properties (proposed): P-25.
+
+## AC-26: Fault classification comes from execution phase and typed error only
+
+- 26.1: Classification takes both the execution phase (`before_episode` for acquire, create,
+  template, warm pool, and preflight, and `during_episode` for `process_fn` and mid-episode handle
+  or `Env` guest calls) and the raised exception instance. The same typed error produces different
+  tiers by phase: `SandboxUnavailableError` classifies as `tier1_before_episode` during acquire and
+  `tier3_during_episode` during the episode.
+- 26.2: In `before_episode`, every `InfrastructureError` (and direct client RPC or lifecycle
+  `EnvError` or `TimeoutError` during `acquire` or `create_environment`) classifies as
+  `tier1_before_episode`. Structured fields select the category: `SandboxStartError` with
+  `reason=START_FAILURE_NO_CAPACITY` maps to `no_capacity`, `SandboxStartError` with
+  `reason=START_FAILURE_CRASHED` maps to `sandbox_crash`, `DEADLINE_EXCEEDED` status or
+  `TimeoutError` maps to `create_timeout`, `SandboxUnavailableError` or `RpcError` maps to
+  `transport_error`, and other before-episode infrastructure errors map to `other`.
+- 26.3: In `during_episode`, every `InfrastructureError` (and direct `Env` RPC or transport
+  `EnvError`) classifies as `tier3_during_episode`. Structured fields select the category:
+  `SandboxStartError` with `reason=START_FAILURE_CRASHED` (or a future `SandboxLostError` carrying a
+  crash reason from `#140`) maps to `sandbox_crash`, `SandboxStartError` with
+  `reason=START_FAILURE_NO_CAPACITY` maps to `no_capacity`, `SandboxStartError` without a specific
+  reason maps to `wake_resume_failure`, `SandboxUnavailableError` or `RpcError` maps to
+  `transport_error`, and other during-episode infrastructure errors (`SandboxProtocolError`,
+  `CommandStartError`) map to `other`.
+- 26.4: `CommandTimeoutError` classifies as `(tier2_policy, command_timeout)` and other
+  `CommandExecutionError` instances classify as `(tier2_policy, nonzero_exit)`. Any non-SDK
+  exception (such as `ValueError` or `RuntimeError`) or cancellation (`asyncio.CancelledError`)
+  raised inside the task function classifies as `(tier2_policy, other)` and never counts as an
+  infrastructure fault. Mutating only an exception's free-form message text never changes its
+  classified `(tier, category)`.
+- Command: `pytest clients/python/tests/test_observability.py -k classify_fault` in `$VENV_BASE`.
+- Status: open (Ref #141). Planned tests:
+  `test_classify_fault_depends_on_phase_and_error_type_ac26`,
+  `test_classify_fault_ignores_error_message_text_ac26`,
+  `test_user_exceptions_and_cancellations_are_tier2_policy_ac26`.
+- Properties (proposed): P-25.
+
+## AC-27: Hypothesis property-based test verifies fault-tier accounting and closed labels
+
+- 27.1: A Hypothesis property-based test in `clients/python/tests/test_observability.py` generates
+  task-outcome sequences of length `0..N` mixing successes, tier 1 before-episode typed errors, tier
+  2 policy errors (`CommandExecutionError`, `CommandTimeoutError`, non-SDK exceptions such as
+  `ValueError`, and `asyncio.CancelledError`), and tier 3 during-episode typed errors, each carrying
+  arbitrary error strings (including misleading keywords such as `"no capacity"`, `"crashed"`,
+  `"OOM"`, and random text).
+- 27.2: For every generated sequence, the test asserts:
+  - `infra_dropped == tier1_dropped + tier3_dropped`,
+  - `tier1_dropped + tier2_policy + tier3_dropped == tasks_err` and
+    `all_rollouts == tasks_ok + tasks_err`,
+  - `infra_fault_rate is None` and `meets_target is None` iff `all_rollouts == 0`,
+  - replacing any `ok` task with a `tier2_policy` outcome (including non-SDK exceptions or
+    cancellations) leaves `infra_dropped`, `infra_fault_rate`, and `meets_target` unchanged, and a
+    non-empty sequence with only `ok` and `tier2_policy` outcomes yields `infra_fault_rate == 0.0`
+    and `meets_target is True`,
+  - mutating only exception message strings produces identical `(tier, category)` classifications
+    and counts,
+  - every emitted `tier` and `category` label on `ate_env_fleet_faults_total` and
+    `ate_env_client_faults_total` stays strictly inside the closed Go tier and category sets.
+- Command:
+  `pytest clients/python/tests/test_observability.py -k test_fault_tier_accounting_properties_ac27`
+  in `$VENV_FULL`.
+- Status: open (Ref #141). Planned test: `test_fault_tier_accounting_properties_ac27`.
+- Properties (proposed): P-25.
