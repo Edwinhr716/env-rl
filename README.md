@@ -855,6 +855,72 @@ place:
 kubectl -n ate-env delete networkpolicy ate-env-api
 ```
 
+### 8. Optional: a default egress policy
+
+Substrate denies all egress from an environment that has no egress policy. A caller can pass
+`egress_policy` on create. However, some callers send none: a fleet task with neither
+`Task.egress_policy` nor `FleetConfig.egress_policy`, the warm pools for those tasks, and an
+integration that sets none. A default egress policy on `ate-env-api` gives every environment created
+without `egress_policy` the same rules, with no client change.
+
+1. Write the policy as the protobuf JSON of one `EgressPolicy`. This example lets `pip` reach PyPI:
+
+   ```json
+   {
+     "rules": [
+       {
+         "tls_passthrough": {
+           "hostnames": ["pypi.org", "files.pythonhosted.org"],
+           "ports": { "numbers": [443] }
+         }
+       }
+     ]
+   }
+   ```
+
+2. Deploy `ate-env-api` with the file. Pass the flag next to the other flags of your deployment:
+
+   ```bash
+   ate-env manifest --default-egress-policy-file policy.json ... | kubectl apply -f -
+   ```
+
+   The manifest carries the file in the ConfigMap `ate-env-api-default-egress-policy` and mounts it
+   into `ate-env-api`. The command fails, and prints no manifest, for a file that `ate-env-api`
+   would refuse and for one larger than a ConfigMap holds (1 MiB). A file larger than about 256 KiB
+   needs `kubectl apply --server-side`, because client-side apply copies the ConfigMap into an
+   annotation limited to 256 KiB.
+
+   Each later run of `ate-env manifest` must include the flag. Without it, the manifest sets no
+   default, and environments created after it is applied get none.
+
+3. Check that the server has the default. `ate-env server-info` then lists the feature
+   `default_egress_policy`. With `--api-tls` set to `podcert` or `secret`, check it with the Go
+   client (`ServerInfo`) or the Python client (`server_info`), because the CLI dials plaintext only.
+
+To change the default, edit the file and run the command of step 2 of this section again. The pod
+template carries a hash of the file, so the Deployment restarts and reads the new default.
+
+A changed default applies to new environments only:
+
+- An environment keeps the policy written at its create. In order to move one to the new rules, send
+  them with `SetEnvironmentEgressPolicy`.
+- Warm-pool environments for tasks with neither `Task.egress_policy` nor `FleetConfig.egress_policy`
+  keep the old default. Drain or recreate those warm pools after a change.
+- During the rollout, replicas with the old and the new default serve together, and a create gets
+  the default of the replica that serves it.
+
+Limits:
+
+- One default applies to every atespace. A request's `egress_policy` replaces it for one
+  environment. The default is not a maximum: a caller can set a policy that allows more hosts, or
+  one with no rules, which denies all egress.
+- `WarmImage` probes do not get the default. A `ForkEnvironment` copy gets the rules of its source.
+- The code in an environment can send data to each host the default allows. Name the hosts tasks
+  install from, and avoid `*`. See [docs/security/threat-model.md](docs/security/threat-model.md).
+
+A deployment made without `ate-env manifest` mounts the file itself and sets
+`ate-env-api --default-egress-policy-file`.
+
 ### Upgrading a live deployment
 
 `ate-env manifest` sets this `securityContext` on the `ate-env-api` pod, and
