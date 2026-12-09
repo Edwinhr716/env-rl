@@ -46,6 +46,19 @@ _DNS_LABEL = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 _DNS_1123_LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 
 
+def _truncate_for_error(value: str, max_bytes: int = 63) -> str:
+    raw = value.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return value
+    cut = 0
+    for ch in value:
+        size = len(ch.encode("utf-8"))
+        if cut + size > max_bytes:
+            break
+        cut += size
+    return raw[:cut].decode("utf-8") + "..."
+
+
 def _resolvable(host: str) -> bool:
     name = host.removesuffix(".")
     if not name or "*" in name or len(name) > 253:
@@ -381,7 +394,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             if len(kb) > 63:
                 await context.abort(
                     grpc.StatusCode.INVALID_ARGUMENT,
-                    f"{field} label {k!r} key is {len(kb)} bytes; at most 63 bytes are allowed",
+                    f"{field} label {_truncate_for_error(k, 63)!r} key is {len(kb)} bytes; at most 63 bytes are allowed",
                 )
             if any(b < 0x20 or b > 0x7E for b in kb):
                 await context.abort(
@@ -413,6 +426,12 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
                     "label_selector needs the environment store",
                 )
             if request.page_token and not _DNS_1123_LABEL.fullmatch(request.page_token):
+                token_bytes = len(request.page_token.encode("utf-8"))
+                if token_bytes > 63:
+                    await context.abort(
+                        grpc.StatusCode.INVALID_ARGUMENT,
+                        f"page_token {_truncate_for_error(request.page_token, 63)!r} ({token_bytes} bytes) is not a valid environment id",
+                    )
                 await context.abort(
                     grpc.StatusCode.INVALID_ARGUMENT,
                     f"page_token {request.page_token!r} is not a valid environment id",

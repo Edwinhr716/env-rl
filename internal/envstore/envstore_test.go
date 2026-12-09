@@ -821,26 +821,24 @@ func TestMatchFiltersByAtespaceAndSelectorSortedByID(t *testing.T) {
 }
 
 func TestMatchUsesAtespaceIndex(t *testing.T) {
-	otherBroken := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: ObjectName("other", "broken"), Namespace: testNamespace,
-			Labels: map[string]string{LabelAtespace: "other"},
-		},
-		Data: map[string]string{dataUID: "uid-broken", dataLabels: "{"},
-	}
-	s, _ := newStore(t, otherBroken)
-	put(t, s, Record{Atespace: "team", ID: "env-1", UID: "uid-1", Labels: map[string]string{"run": "a"}})
-	put(t, s, Record{Atespace: "other", ID: "env-2", UID: "uid-2", Labels: map[string]string{"run": "a"}})
+	s, _ := newStore(t)
+	put(t, s, Record{Atespace: "alpha", ID: "a-1", UID: "u-a1", Labels: map[string]string{"run": "r1"}})
+	put(t, s, Record{Atespace: "alpha", ID: "a-2", UID: "u-a2", Labels: map[string]string{"run": "r2"}})
+	put(t, s, Record{Atespace: "beta", ID: "b-1", UID: "u-b1", Labels: map[string]string{"run": "r1"}})
+	put(t, s, Record{Atespace: "beta", ID: "b-2", UID: "u-b2", Labels: map[string]string{"run": "r1"}})
+	put(t, s, Record{Atespace: "beta", ID: "b-3", UID: "u-b3", Labels: map[string]string{"run": "r1"}})
 
-	indexed, err := s.informer.GetIndexer().ByIndex(indexAtespace, "team")
-	if err != nil {
-		t.Fatalf("ByIndex(team): %v", err)
+	var decoded []string
+	s.onMatchDecode = func(cm *corev1.ConfigMap) {
+		decoded = append(decoded, cm.Name)
 	}
-	if len(indexed) != 1 || indexed[0].(*corev1.ConfigMap).Name != ObjectName("team", "env-1") {
-		t.Errorf("ByIndex(team) = %v, want only ate-env.team.env-1", indexed)
+	got := s.Match("alpha", map[string]string{"run": "r1"})
+	if len(got) != 1 || got[0].ID != "a-1" {
+		t.Errorf("Match(alpha, run=r1) = %+v, want only a-1", got)
 	}
-	got := s.Match("team", map[string]string{"run": "a"})
-	if len(got) != 1 || got[0].ID != "env-1" {
-		t.Errorf("Match(team, run=a) = %+v, want only env-1", got)
+	slices.Sort(decoded)
+	wantDecoded := []string{ObjectName("alpha", "a-1"), ObjectName("alpha", "a-2")}
+	if !slices.Equal(decoded, wantDecoded) {
+		t.Errorf("Match(alpha) decoded %v, want only alpha objects %v", decoded, wantDecoded)
 	}
 }

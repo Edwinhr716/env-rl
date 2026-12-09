@@ -25,6 +25,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/agent-substrate/env/internal/apiservice"
 	"github.com/agent-substrate/env/internal/ate"
@@ -98,7 +99,7 @@ func TestLabelValidation(t *testing.T) {
 	}{
 		{"too many", many, "33 labels", false},
 		{"empty key", map[string]string{"": "v"}, "empty label key", false},
-		{"key too long", map[string]string{strings.Repeat("a", apiservice.MaxLabelKeyBytes+1): "v"}, strings.Repeat("a", apiservice.MaxLabelKeyBytes+1), false},
+		{"key too long", map[string]string{strings.Repeat("a", apiservice.MaxLabelKeyBytes+1): "v"}, strings.Repeat("a", apiservice.MaxLabelKeyBytes) + "...", false},
 		{"key control byte", map[string]string{"bad\nkey": "v"}, `"bad\nkey"`, false},
 		{"key del byte", map[string]string{"bad\x7fkey": "v"}, "printable ASCII", false},
 		{"key non-ascii", map[string]string{"café": "v"}, "printable ASCII", false},
@@ -134,6 +135,40 @@ func TestLabelValidation(t *testing.T) {
 	}
 	if plain.control.Creates() != 0 {
 		t.Errorf("invalid CreateEnvironment calls created %d actors, want 0", plain.control.Creates())
+	}
+
+	// Oversized keys (20k ASCII and multi-byte UTF-8) are truncated on a rune boundary
+	// while still reporting the full byte count and staying well under header limits.
+	for _, tc := range []struct {
+		name      string
+		key       string
+		wantBytes string
+		wantRune  bool
+	}{
+		{"20000 byte ASCII key", strings.Repeat("a", 20000), "20000 bytes", false},
+		{"64 byte multibyte key", strings.Repeat("é", 32), "64 bytes", true},
+	} {
+		for _, op := range []string{"CreateEnvironment", "ListEnvironments"} {
+			var err error
+			if op == "CreateEnvironment" {
+				_, err = plain.envClient.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
+					Id:     "e-long",
+					Labels: map[string]string{tc.key: "v"},
+				})
+			} else {
+				_, err = plain.envClient.ListEnvironments(ctx, &ateenvv1alpha.ListEnvironmentsRequest{
+					LabelSelector: map[string]string{tc.key: "v"},
+				})
+			}
+			msg := err.Error()
+			if status.Code(err) != codes.InvalidArgument || !strings.Contains(msg, tc.wantBytes) || !strings.Contains(msg, "...") || len(msg) >= 512 || !utf8.ValidString(msg) {
+				t.Errorf("%s(%s): err = %q (code=%v, len=%d, validUTF8=%v), want InvalidArgument containing %q and '...' with len < 512",
+					op, tc.name, msg, status.Code(err), len(msg), utf8.ValidString(msg), tc.wantBytes)
+			}
+			if tc.wantRune && !strings.Contains(msg, strings.Repeat("é", 31)+"...") {
+				t.Errorf("%s(%s): err = %q, want rune-aligned truncation at 62 bytes (31x 'é' + '...')", op, tc.name, msg)
+			}
+		}
 	}
 
 	// Boundary valid inputs succeed when store is on.
@@ -309,7 +344,7 @@ func TestCreateWithLabelsRollsBackWhenStoreFails(t *testing.T) {
 }
 
 func TestListEnvironmentsLabelSelectorPagingStatusesAndOrphans(t *testing.T) {
-	te, store, kube := ttlEnv(t)
+	te, _, kube := ttlEnv(t)
 	ctx := t.Context()
 
 	// Seed out of alphabetical order, across two atespaces, plus an empty-value label.
@@ -461,7 +496,32 @@ func TestListEnvironmentsLabelSelectorPagingStatusesAndOrphans(t *testing.T) {
 			t.Errorf("page_token %s: got %v (token=%q), want %v (empty token)", tc.name, got, r.GetNextPageToken(), tc.wantIDs)
 		}
 	}
-	_ = store
+	for _, tc := range []struct {
+		name      string
+		token     string
+		wantBytes string
+		wantRune  bool
+	}{
+		{"20000 byte token", strings.Repeat("a", 20000), "20000 bytes", false},
+		{"64 byte multibyte token", strings.Repeat("é", 32), "64 bytes", true},
+	} {
+		getsBefore, listsBefore := te.control.Gets(), te.control.ListCalls()
+		_, err := te.envClient.ListEnvironments(ctx, &ateenvv1alpha.ListEnvironmentsRequest{
+			LabelSelector: map[string]string{"run": "r1"},
+			PageToken:     tc.token,
+		})
+		msg := err.Error()
+		if status.Code(err) != codes.InvalidArgument || !strings.Contains(msg, tc.wantBytes) || !strings.Contains(msg, "...") || len(msg) >= 512 || !utf8.ValidString(msg) {
+			t.Errorf("page_token %s: err = %q (code=%v, len=%d, validUTF8=%v), want InvalidArgument containing %q and '...' with len < 512",
+				tc.name, msg, status.Code(err), len(msg), utf8.ValidString(msg), tc.wantBytes)
+		}
+		if tc.wantRune && !strings.Contains(msg, strings.Repeat("é", 31)+"...") {
+			t.Errorf("page_token %s: err = %q, want rune-aligned truncation at 62 bytes (31x 'é' + '...')", tc.name, msg)
+		}
+		if te.control.Gets() != getsBefore || te.control.ListCalls() != listsBefore {
+			t.Errorf("page_token %s made Substrate calls (gets %d->%d, lists %d->%d), want 0", tc.name, getsBefore, te.control.Gets(), listsBefore, te.control.ListCalls())
+		}
+	}
 }
 
 type hookControlClient struct {

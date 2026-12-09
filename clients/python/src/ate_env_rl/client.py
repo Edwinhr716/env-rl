@@ -395,8 +395,11 @@ class Client:
         and echoed on ``get()``, ``info()``, ``list_environments()``, and
         ``set_time_to_live()``. At most 32 labels; keys must be 1 to 63 bytes
         of printable ASCII (``0x20..0x7e``); values must be at most 256 bytes
-        of valid UTF-8 (``InvalidArgumentError``). Labels are immutable after
-        create and require the server's environment store
+        of valid UTF-8 (``InvalidArgumentError``). Non-UTF-8 label keys or
+        values (for example, lone surrogates) fail client-side with
+        ``UnicodeEncodeError`` before the RPC is sent; an older server
+        predating ``labels`` rejects them with ``InvalidArgumentError``. Labels
+        are immutable after create and require the server's environment store
         (``FailedPreconditionError`` when off; check ``server_info()`` for
         feature ``labels`` first).
         """
@@ -503,7 +506,10 @@ class Client:
         ``create()`` (``InvalidArgumentError``), reads the server's informer
         copy in ascending environment ID order, skips missing or mismatched
         orphans, and sets ``next_page_token`` to the last taken ID ("" on the
-        last page).
+        last page). Non-UTF-8 selector keys or values (for example, lone
+        surrogates) fail client-side with ``UnicodeEncodeError`` before the
+        RPC is sent; an older server predating ``label_selector`` rejects them
+        with ``InvalidArgumentError``.
 
         With ``statuses``, the server keeps the environments of the page it
         read (or after matching ``label_selector``) whose status is in the set.

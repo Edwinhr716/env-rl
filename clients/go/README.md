@@ -249,6 +249,14 @@ server must run with the environment store (`--environment-store=configmaps`, fe
 `ServerInfo`); without it, setting `Labels` or `LabelSelector` fails with `ErrFailedPrecondition`.
 
 ```go
+serverInfo, err := client.ServerInfo(ctx)
+if err != nil {
+	panic(err)
+}
+if !slices.Contains(serverInfo.GetFeatures(), "labels") {
+	panic("server does not support labels")
+}
+
 env, err := client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{
 	Id:     "dev-labeled",
 	Labels: map[string]string{"run": "r1", "stage": "train"},

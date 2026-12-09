@@ -276,7 +276,11 @@ func (c *Client) withAuth(ctx context.Context) context.Context {
 // req.Labels attaches caller-supplied labels (at most 32; keys 1–63 bytes of
 // printable ASCII 0x20..0x7e; values at most 256 bytes of valid UTF-8). Labels
 // are immutable after Create and require the server's environment store
-// (GetServerInfo lists "labels"; otherwise ErrFailedPrecondition).
+// (GetServerInfo lists "labels"; otherwise ErrFailedPrecondition). Non-UTF-8
+// label keys or values fail client-side during protobuf marshaling
+// (codes.Internal, not ErrInvalidArgument) before the RPC is sent; an older
+// server predating labels refuses a request that sets them with
+// ErrInvalidArgument.
 func (c *Client) Create(ctx context.Context, req *ateenvv1alpha.CreateEnvironmentRequest) (_ *Env, err error) {
 	asked := time.Now()
 	ctx, span := c.tracer.startRPC(ctx, opCreateEnvironment, "CreateEnvironment",
@@ -324,7 +328,11 @@ func (c *Client) get(ctx context.Context, cn *conn, atespace, id string) (_ *ate
 // server's page size. With req.LabelSelector, the server reads matching
 // environments from its environment store informer in ascending ID order and
 // returns ErrFailedPrecondition when the store is off (GetServerInfo lists
-// "labels" when on); req.PageToken resumes strictly after that ID. With
+// "labels" when on); req.PageToken resumes strictly after that ID. Non-UTF-8
+// selector keys or values fail client-side during protobuf marshaling
+// (codes.Internal, not ErrInvalidArgument) before the RPC is sent; an older
+// server predating label_selector refuses a request that sets it with
+// ErrInvalidArgument. With
 // req.Statuses, the server filters each page after it reads it, thus a page
 // can hold fewer environments than the page size, or none, while the token is
 // set: follow the token until it is empty. ENVIRONMENT_STATUS_UNSPECIFIED in

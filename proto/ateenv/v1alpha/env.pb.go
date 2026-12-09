@@ -498,10 +498,12 @@ type CreateEnvironmentRequest struct {
 	// At most 32 labels. Each key must be 1 to 63 bytes of printable ASCII
 	// (0x20..0x7e). Each value must be at most 256 bytes of valid UTF-8.
 	// Violating any limit is INVALID_ARGUMENT naming the label. Labels are
-	// immutable after CreateEnvironment. Refused with FAILED_PRECONDITION when
-	// the server runs without the environment store (GetServerInfo lists
-	// "labels" when it is on). An ate-env-api that predates this field refuses
-	// a request that sets it (INVALID_ARGUMENT).
+	// immutable after CreateEnvironment, and ForkEnvironment copies do not
+	// inherit labels from their source (copies start with empty labels).
+	// Refused with FAILED_PRECONDITION when the server runs without the
+	// environment store (GetServerInfo lists "labels" when it is on). An
+	// ate-env-api that predates this field refuses a request that sets it
+	// (INVALID_ARGUMENT).
 	Labels        map[string]string `protobuf:"bytes,8,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

@@ -116,9 +116,10 @@ type Record struct {
 
 // Store reads and writes the objects of one namespace.
 type Store struct {
-	maps      corev1client.ConfigMapInterface
-	namespace string
-	informer  cache.SharedIndexInformer
+	maps          corev1client.ConfigMapInterface
+	namespace     string
+	informer      cache.SharedIndexInformer
+	onMatchDecode func(*corev1.ConfigMap)
 }
 
 // New returns a store on maps, the ConfigMaps of namespace. Call Run before
@@ -370,6 +371,9 @@ func (s *Store) Match(atespace string, selector map[string]string) []Record {
 		cm, ok := obj.(*corev1.ConfigMap)
 		if !ok {
 			continue
+		}
+		if s.onMatchDecode != nil {
+			s.onMatchDecode(cm)
 		}
 		r, err := decode(cm, atespace, "")
 		if err != nil {

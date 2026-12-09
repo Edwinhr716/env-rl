@@ -44,6 +44,23 @@ const (
 	listByLabelWorkers = 16
 )
 
+// truncateForError returns s unchanged when len(s) <= maxBytes, or the
+// longest UTF-8 rune-aligned prefix of at most maxBytes bytes followed by "...".
+func truncateForError(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := 0
+	for cut < len(s) {
+		_, size := utf8.DecodeRuneInString(s[cut:])
+		if cut+size > maxBytes {
+			break
+		}
+		cut += size
+	}
+	return s[:cut] + "..."
+}
+
 // validateLabels enforces EM-4's label limits (at most 32 entries, 1–63 byte
 // printable ASCII 0x20..0x7e keys, <= 256 byte valid UTF-8 values). It checks
 // keys in sorted order so errors are deterministic and name the offending
@@ -60,7 +77,7 @@ func validateLabels(field string, labels map[string]string) error {
 			return status.Errorf(codes.InvalidArgument, "%s has an empty label key", field)
 		}
 		if len(k) > MaxLabelKeyBytes {
-			return status.Errorf(codes.InvalidArgument, "%s label %q key is %d bytes; at most %d bytes are allowed", field, k, len(k), MaxLabelKeyBytes)
+			return status.Errorf(codes.InvalidArgument, "%s label %q key is %d bytes; at most %d bytes are allowed", field, truncateForError(k, MaxLabelKeyBytes), len(k), MaxLabelKeyBytes)
 		}
 		for i := 0; i < len(k); i++ {
 			b := k[i]
@@ -106,6 +123,9 @@ func (s *Server) listEnvironmentsByLabels(
 	keep map[ateenvv1alpha.EnvironmentStatus]bool,
 ) (*ateenvv1alpha.ListEnvironmentsResponse, error) {
 	if pageToken != "" && (len(pageToken) > maxShortNameLen || !shortName.MatchString(pageToken)) {
+		if len(pageToken) > maxShortNameLen {
+			return nil, status.Errorf(codes.InvalidArgument, "page_token %q (%d bytes) is not a valid environment id", truncateForError(pageToken, maxShortNameLen), len(pageToken))
+		}
 		return nil, status.Errorf(codes.InvalidArgument, "page_token %q is not a valid environment id", pageToken)
 	}
 	matches := s.Store.Match(atespace, selector)

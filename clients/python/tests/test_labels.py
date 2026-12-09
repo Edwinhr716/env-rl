@@ -136,3 +136,33 @@ async def test_labels_invalid_arguments(fake_stack, bad):
         await client.create("bad-env", labels=bad)
     with pytest.raises(InvalidArgumentError):
         await client.list_environments(label_selector=bad)
+
+
+async def test_oversized_key_and_page_token_are_truncated_over_grpc(fake_stack):
+    client, fakes = fake_stack
+    fakes.environments.environment_store = True
+
+    for bad_key, want_bytes, want_prefix in [
+        ("a" * 20_000, "20000 bytes", "a" * 63 + "..."),
+        ("é" * 32, "64 bytes", "é" * 31 + "..."),
+    ]:
+        with pytest.raises(InvalidArgumentError) as create_exc:
+            await client.create("e-long", labels={bad_key: "v"})
+        create_msg = str(create_exc.value)
+        assert want_bytes in create_msg
+        assert want_prefix in create_msg
+        assert len(create_msg) < 512
+
+        with pytest.raises(InvalidArgumentError) as list_key_exc:
+            await client.list_environments(label_selector={bad_key: "v"})
+        list_key_msg = str(list_key_exc.value)
+        assert want_bytes in list_key_msg
+        assert want_prefix in list_key_msg
+        assert len(list_key_msg) < 512
+
+        with pytest.raises(InvalidArgumentError) as token_exc:
+            await client.list_environments(label_selector={"run": "r1"}, page_token=bad_key)
+        token_msg = str(token_exc.value)
+        assert want_bytes in token_msg
+        assert want_prefix in token_msg
+        assert len(token_msg) < 512
