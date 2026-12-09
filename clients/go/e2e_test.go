@@ -1640,12 +1640,12 @@ func e2eWSConnect(ctx context.Context, hostPort, path, authHeader string) (int, 
 	return resp.StatusCode, br, conn, nil
 }
 
-// The egress e2e tests (EG-17, EG-18, EG-47) check DNS only: the sandbox's
+// The egress e2e tests (EG-17, EG-18, EG-29, EG-47) check DNS only: the sandbox's
 // DNS relay answers a name that no rule of the environment's egress policy
 // allows with NXDOMAIN, and forwards an allowed one to the worker's
 // resolvers. A connection check needs the egress gateway and a reachable
-// external host; EG-19 and EG-48 cover it on GKE. EG-17 and EG-18 look the
-// names up with python3 on ATE_ENV_ROOTFS_IMAGE, so the lookup does not
+// external host; EG-19 and EG-48 cover it on GKE. EG-17, EG-18 and EG-29 look
+// the names up with python3 on ATE_ENV_ROOTFS_IMAGE, so the lookup does not
 // depend on the DNS tools of the task image. EG-47 uses CheckEgress, the
 // guest's ResolveHosts. Both names are cluster names that CoreDNS answers
 // itself, thus the tests need no DNS outside the cluster, and the other name
@@ -1781,20 +1781,9 @@ func TestEG29E2EDefaultEgressPolicyDNS(t *testing.T) {
 		otherHost = e2eEgressAllowedHost
 	}
 
-	// No policy on the create: the server writes its default.
-	sb := e2eEgressEnv(t, nil)
-	c, err := env.NewClient(env.ClientOptions{Endpoint: strings.TrimSpace(os.Getenv("ATE_ENV_API_TARGET")), AuthToken: os.Getenv("SUBSTRATE_ENV_AUTH_TOKEN")})
-	if err != nil {
-		t.Fatalf("NewClient: %v", err)
-	}
-	t.Cleanup(func() { _ = c.Close() })
-	info, err := c.ServerInfo(t.Context())
-	if err != nil {
-		t.Fatalf("ServerInfo: %v", err)
-	}
-	if !slices.Contains(info.GetFeatures(), "default_egress_policy") {
-		t.Fatalf("ATE_ENV_DEFAULT_EGRESS_HOST is set, and the server does not list the feature default_egress_policy: %v", info.GetFeatures())
-	}
+	// No policy on the create: the server writes its default. The helper
+	// fails before the create when the server does not list the feature.
+	sb := e2eEgressEnv(t, nil, "default_egress_policy")
 	policy, err := sb.EgressPolicy(t.Context())
 	if err != nil {
 		t.Fatalf("EgressPolicy of an environment created without one: %v, want the server's default", err)
