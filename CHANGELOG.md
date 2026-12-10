@@ -22,6 +22,20 @@ user needs to know across them.
   `EnvironmentInfo.labels`) support
   (docs/plans/ate-env-api/environment-metadata.md, EM-1, EM-3, EM-4, EM-5, EM-8,
   #29).
+- E2B classes (`integrations/e2b`): `create(metadata=...)`, `get_info`
+  `metadata`, and `Sandbox.list` / `AsyncSandbox.list` (re-exporting
+  `SandboxQuery`, `SandboxPaginator` and `AsyncSandboxPaginator` from
+  `ate_env_e2b`). `metadata` stores up to 31 caller
+  labels (1 to 63 byte printable ASCII keys, <= 256 byte valid UTF-8 values,
+  never truncated), reserves the `ate-env.dev/e2b-` prefix (stripped on
+  reads) and requires a server advertising the `labels` feature. `list`
+  returns paginators built on public SDK names, filters by
+  `SandboxQuery(metadata=..., state=...)`, excludes `CRASHED` and `DELETING`,
+  supports `limit` and `next_token`, works without `labels` when unfiltered by
+  metadata, and refuses `order`, `SandboxQuery.started_after` and
+  `SandboxQuery.template`. Also enables `--environment-metadata` on the Kind
+  E2E deployment
+  (docs/plans/e2b-runtime-support, E2B-32, E2B-66 to E2B-82, #29).
 - `ate-env manifest --network-policy` adds a NetworkPolicy, `ate-env-api`,
   that admits only the flows its flags turn on: the API port from any source,
   or with `--network-policy-ingress-namespaces` from the non-worker pods of
