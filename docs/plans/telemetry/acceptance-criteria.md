@@ -44,7 +44,7 @@ Conventions:
 | AC-23 | `RunReport` counts failed tasks by fault tier additively, with Go tier and category names             | follow-up                          | open                                                                                                                                                  |
 | AC-24 | `RunReport` gives `infra_fault_rate`, `target_rate` and `meets_target`. Empty runs set rate to `null` | follow-up                          | open                                                                                                                                                  |
 | AC-25 | Fault tier and closed category appear on traces and metrics for fleet runs and direct callers         | follow-up                          | open                                                                                                                                                  |
-| AC-26 | Ordered table classifies by phase and typed error only. User errors and cancels are tier 2            | follow-up                          | open                                                                                                                                                  |
+| AC-26 | Ordered table classifies by phase and typed error only. Task user errors and cancels are tier 2       | follow-up                          | open                                                                                                                                                  |
 | AC-27 | Hypothesis property test checks fault-tier accounting and closed metric labels (`P-25`)               | follow-up                          | open                                                                                                                                                  |
 
 ## AC-1: Base install carries no telemetry dependency
@@ -574,18 +574,23 @@ Conventions:
   never enter reports.
 - 23.3: `Observer.task_done(backend, family, status, seconds, *, exc=None, phase=None)` and
   `RunReport.add_task(status, *, exc=None, phase=None)` accept optional `exc` and `phase`
-  parameters. Both `fleet.run()` (sync and async) and direct callers passing `exc` populate
-  `fault_classification` identically. Every report satisfies
-  `infra_dropped == tier1_dropped + tier3_dropped`, `all_rollouts == tasks_ok + tasks_err`, and
+  parameters. Whenever `status != "ok"` and `exc is not None`, `phase` must be `"before_episode"` or
+  `"during_episode"`. Passing `exc` with `phase=None` or an unknown phase string raises `ValueError`
+  (matching Go's required `inEpisode` flag). Both `fleet.run()` (sync and async) and direct callers
+  passing `exc` with a valid `phase` populate `fault_classification` identically. Every report
+  satisfies `infra_dropped == tier1_dropped + tier3_dropped`,
+  `all_rollouts == tasks_ok + tasks_err`, and
   `tier1_dropped + tier2_policy + tier3_dropped <= tasks_err`, with equality whenever every failed
   task passes `exc`. A legacy direct caller (such as
   `integrations/nemo-gym/benchmarks/rollout_bench.py`) passing `status != "ok"` with `exc=None`
   increments `tasks_err` while leaving the failure unclassified outside the three tiers and outside
   `ate_env_fleet_faults_total`.
-- 23.4: In `strategies.py` and `async_fleet.py`, `release(handle)` runs isolated from task fault
-  accounting so teardown failures (`release`, `recycle`, `reap`) stay in `release_errors` only and
-  never enter `task_done` fault tiers or increment `tier1_dropped`, `tier2_policy`, `tier3_dropped`,
-  or `infra_dropped`.
+- 23.4: In `strategies.py` and `async_fleet.py`, `release(handle)` runs outside the task-status
+  error handler so when a task succeeds and only `release(handle)` raises, the task counts in
+  `tasks_ok`, `release_errors` increments by 1, and `AC-23.3`'s equality holds when every failed
+  task passes `exc`. Teardown failures (`release`, `recycle`, `reap`) stay in `release_errors` only
+  and never enter `task_done` fault tiers or increment `tier1_dropped`, `tier2_policy`,
+  `tier3_dropped`, or `infra_dropped`.
 - 23.5: `RunReport.summary()` includes a fault-tier line alongside the existing phase and
   `release_errors` lines.
 - 23.6: `docs/glossary.md` updates the **Trellis** entry under `## Benchmark reporting` to name both
@@ -595,7 +600,7 @@ Conventions:
   `pytest clients/python/tests/test_observability.py -k "fault_tier or fault_classification"` in
   `$VENV_BASE`.
 - Status: open (follow-up). Planned tests: `test_run_report_fault_classification_additive_ac23`,
-  `test_run_report_direct_caller_fault_tiers_ac23`,
+  `test_run_report_direct_caller_fault_tiers_ac23`, `test_task_done_with_exc_requires_phase_ac23`,
   `test_legacy_task_done_without_exc_stays_unclassified_ac23`,
   `test_tier2_omits_example_err_and_tier13_uses_structured_fields_ac23`,
   `test_release_errors_excluded_from_fault_tiers_ac23`.
@@ -634,18 +639,33 @@ Conventions:
   and `<=` when legacy callers omit `exc`.
 - 25.2: Lazy client metrics registration in `ate_env_rl.telemetry.metrics` adds
   `ate_env_client_faults_total` (Counter, labels `operation, tier, category`), incremented on every
-  failing client or handle call across fleet runs and direct callers: `SandboxFleet` and
-  `AsyncSandboxFleet` (`acquire`), `SandboxHandle` (`exec`, `exec_async`, `read_file_bytes`,
-  `read_file_bytes_async`, `write_file`, `write_file_async`), `Client` (`create_environment`,
-  `get_environment`, `suspend_environment`), and `Env` (`shell`, `start_process`, `read_file`,
-  `read_file_bytes`, `write_file`, `info`, `suspend`, `set_time_to_live`, `fork`,
-  `set_egress_policy`, `egress_policy`, `check_egress`). The closed set of `operation` label values
-  is `acquire`, `create_environment`, `get_environment`, `suspend_environment`, `exec`, `read_file`,
-  `write_file`, `shell`, `start_process`, `info`, `suspend`, `set_time_to_live`, `fork`,
-  `set_egress_policy`, `egress_policy`, `check_egress`. Nested calls (for example `fleet.acquire`
-  invoking `Client.create_environment`) can each increment their own `operation`. Calling `exec`
-  with `check=False` that returns an `ExecResult` (non-zero exit or `timed_out=True`) without
-  raising records no fault.
+  failing client or handle call across fleet runs and direct callers: `SandboxFleet.acquire`,
+  `AsyncSandboxFleet.acquire`, `SandboxHandle` (`exec`, `exec_async`, `read_file_bytes`,
+  `read_file_bytes_async`, `write_file`, `write_file_async`), `Client` (`create`, `get`, `suspend`,
+  `set_time_to_live`, `fork`, `set_egress_policy`, `get_egress_policy`, `check_egress`), and `Env`
+  (`shell`, `start_process`, `read_file`, `read_file_bytes`, `write_file`, `info`, `suspend`,
+  `set_time_to_live`, `fork`, `set_egress_policy`, `egress_policy`, `check_egress`). Method calls
+  map to the closed `operation` label set:
+  - `SandboxFleet.acquire`, `AsyncSandboxFleet.acquire` -> `acquire`
+  - `Client.create` -> `create_environment`
+  - `Client.get` -> `get_environment`
+  - `Client.suspend` -> `suspend_environment`
+  - `Client.set_time_to_live`, `Env.set_time_to_live` -> `set_time_to_live`
+  - `Client.fork`, `Env.fork` -> `fork`
+  - `Client.set_egress_policy`, `Env.set_egress_policy` -> `set_egress_policy`
+  - `Client.get_egress_policy`, `Env.egress_policy` -> `egress_policy`
+  - `Client.check_egress`, `Env.check_egress` -> `check_egress`
+  - `SandboxHandle.exec`, `SandboxHandle.exec_async` -> `exec`
+  - `SandboxHandle.read_file_bytes`, `SandboxHandle.read_file_bytes_async`, `Env.read_file`,
+    `Env.read_file_bytes` -> `read_file`
+  - `SandboxHandle.write_file`, `SandboxHandle.write_file_async`, `Env.write_file` -> `write_file`
+  - `Env.shell` -> `shell`, `Env.start_process` -> `start_process`, `Env.info` -> `info`,
+    `Env.suspend` -> `suspend`.
+
+  Nested calls (for example `SandboxFleet.acquire` invoking `Client.create`) can each increment
+  their own `operation`. Calling `exec` with `check=False` that returns an `ExecResult` (non-zero
+  exit or `timed_out=True`) without raising records no fault.
+
 - 25.3: On both `ate_env_fleet_faults_total` and `ate_env_client_faults_total`, `(tier, category)`
   stays strictly inside the thirteen permitted Go pairs (`AC-23.2`). Free-form error text never
   becomes a Prometheus label (`AC-9`). Base installs without `metrics` or `tracing` extras stay a
@@ -657,10 +677,12 @@ Conventions:
   `ate_env_fleet.acquire` and `ate_env_fleet.process` spans during `fleet.run()`, client spans
   nested inside `fleet.run()`, and direct-caller spans (`ate_env_fleet.acquire`,
   `ate_env_client.acquire`, `ate_env_client.create_environment`, `ate_env_client.get_environment`,
-  `ate_env_client.suspend_environment`, `ate_env_client.exec`, `ate_env_client.read_file`,
+  `ate_env_client.suspend_environment`, `ate_env_client.set_time_to_live`, `ate_env_client.fork`,
+  `ate_env_client.set_egress_policy`, `ate_env_client.get_egress_policy`,
+  `ate_env_client.check_egress`, `ate_env_client.exec`, `ate_env_client.read_file`,
   `ate_env_client.write_file`, `ate_env_client.shell`, `ate_env_client.start_process`, and
-  mid-episode `Env` lifecycle spans). `ate_env.fault.*` is a Python-only span attribute difference
-  under `AC-17.2`, recorded in [decisions.md](./decisions.md).
+  mid-episode `Env` spans). `ate_env.fault.*` is a Python-only span attribute difference under
+  `AC-17.2`, recorded in [decisions.md](./decisions.md).
 - Command:
   `pytest clients/python/tests/test_observability.py clients/python/tests/test_telemetry_metrics.py clients/python/tests/test_telemetry_tracing.py -k fault`
   in `$VENV_FULL`.
@@ -673,48 +695,57 @@ Conventions:
 
 ## AC-26: Ordered table classifies faults from execution phase and typed error only
 
-- 26.1: Classification takes both the execution phase and the raised exception instance. Phase
-  `before_episode` covers `fleet.acquire`, `fleet.acquire_async`, `Client.create_environment`,
-  `ensure_template`, `warm_pool`, and `preflight`. Phase `during_episode` covers `process_fn`,
-  `SandboxHandle` guest calls, direct `Env` guest calls, and mid-episode `Client` or `Env` lifecycle
-  calls (`get_environment`, `suspend_environment`, `info`, `suspend`, `set_time_to_live`, `fork`,
-  `set_egress_policy`, `egress_policy`, `check_egress`). Teardown (`release`, `recycle`, `reap`,
-  `delete`, `delete_environment`) stays in `release_errors` outside classification.
+- 26.1: The classifier receives only `(exc, phase)`, requires `phase` in
+  `{"before_episode", "during_episode"}` (else raises `ValueError`), and matches rows in priority
+  order with `isinstance`. Phase `before_episode` covers `SandboxFleet.acquire`,
+  `AsyncSandboxFleet.acquire`, `Client.create`, `ensure_template`, `warm_pool`, and `preflight`.
+  Phase `during_episode` covers `process_fn`, `SandboxHandle` calls, `Env` calls, and mid-episode
+  `Client` calls (`get`, `suspend`, `set_time_to_live`, `fork`, `set_egress_policy`,
+  `get_egress_policy`, `check_egress`). Teardown (`release`, `recycle`, `reap`, `Env.delete`,
+  `Client.delete`) stays in `release_errors` outside classification.
 - 26.2: The first matching row in the ordered table below decides `(tier, category)`:
 
-  | Priority | Phase            | Error type                                                                                                                                                                                           | Structured field or `__cause__`                                                                                                              | Tier                   | Category              |
-  | -------- | ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | --------------------- |
-  | 1        | any              | `asyncio.CancelledError`, `KeyboardInterrupt`                                                                                                                                                        | any                                                                                                                                          | `tier2_policy`         | `nonzero_exit`        |
-  | 2        | any              | `CommandTimeoutError`                                                                                                                                                                                | any                                                                                                                                          | `tier2_policy`         | `command_timeout`     |
-  | 3        | any              | `CommandExecutionError`                                                                                                                                                                              | `result` present, `not result.timed_out`, `result.exit_code == 137`                                                                          | `tier2_policy`         | `guest_oom`           |
-  | 4        | any              | `CommandExecutionError`                                                                                                                                                                              | any other                                                                                                                                    | `tier2_policy`         | `nonzero_exit`        |
-  | 5        | any              | `CommandStartError`                                                                                                                                                                                  | any                                                                                                                                          | `tier2_policy`         | `nonzero_exit`        |
-  | 6        | any              | `SandboxStartError`                                                                                                                                                                                  | `reason == START_FAILURE_NO_CAPACITY`                                                                                                        | `tier1_before_episode` | `no_capacity`         |
-  | 7        | `before_episode` | `SandboxStartError`                                                                                                                                                                                  | `reason is None` and (`__cause__` is `TimeoutError` or `RpcError` with `code == DEADLINE_EXCEEDED`, or `status == "grpc DEADLINE_EXCEEDED"`) | `tier1_before_episode` | `create_timeout`      |
-  | 8        | `before_episode` | `TimeoutError`, `RpcError`, `SandboxUnavailableError`                                                                                                                                                | `TimeoutError`, `RpcError.code == DEADLINE_EXCEEDED`, or `status == "grpc DEADLINE_EXCEEDED"`                                                | `tier1_before_episode` | `create_timeout`      |
-  | 9        | `before_episode` | `SandboxStartError`                                                                                                                                                                                  | `reason is None` and `__cause__` is `RpcError` (non-deadline)                                                                                | `tier1_before_episode` | `transport_error`     |
-  | 10       | `before_episode` | `SandboxUnavailableError`, `RpcError`                                                                                                                                                                | any other (non-deadline)                                                                                                                     | `tier1_before_episode` | `transport_error`     |
-  | 11       | `before_episode` | `SandboxStartError`, `PreflightError`, `SandboxProtocolError`, other `InfrastructureError`, or direct client lifecycle `EnvError`                                                                    | any other (including `reason == START_FAILURE_CRASHED`)                                                                                      | `tier1_before_episode` | `other`               |
-  | 12       | `before_episode` | any other `BaseException`                                                                                                                                                                            | any                                                                                                                                          | `tier2_policy`         | `nonzero_exit`        |
-  | 13       | `during_episode` | `SandboxStartError`                                                                                                                                                                                  | `reason == START_FAILURE_CRASHED`                                                                                                            | `tier3_during_episode` | `sandbox_crash`       |
-  | 14       | `during_episode` | `SandboxStartError`                                                                                                                                                                                  | any other (including `reason is None`)                                                                                                       | `tier3_during_episode` | `wake_resume_failure` |
-  | 15       | `during_episode` | `SandboxUnavailableError`, `SandboxProtocolError`, other `InfrastructureError`, or direct `Env` or `Client` `RpcError`                                                                               | any                                                                                                                                          | `tier3_during_episode` | `other`               |
-  | 16       | `during_episode` | `FileNotFoundError`, direct `Env` guest `EnvError` (`NotFoundError`, `InvalidArgumentError`, `PermissionDeniedError`, `FailedPreconditionError`, `ProcessExitedError`), or any other `BaseException` | any                                                                                                                                          | `tier2_policy`         | `nonzero_exit`        |
+  | Priority | Phase            | Error type                                                                    | Structured field or `__cause__`                                                                                                                                                                                     | Tier                   | Category              |
+  | -------- | ---------------- | ----------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------- | --------------------- |
+  | 1        | any              | `asyncio.CancelledError`, `KeyboardInterrupt`                                 | any                                                                                                                                                                                                                 | `tier2_policy`         | `nonzero_exit`        |
+  | 2        | any              | `CommandTimeoutError`                                                         | any                                                                                                                                                                                                                 | `tier2_policy`         | `command_timeout`     |
+  | 3        | any              | `CommandExecutionError`                                                       | `result` present, `not result.timed_out`, `result.exit_code == 137`                                                                                                                                                 | `tier2_policy`         | `guest_oom`           |
+  | 4        | any              | `CommandExecutionError`                                                       | any other                                                                                                                                                                                                           | `tier2_policy`         | `nonzero_exit`        |
+  | 5        | any              | `CommandStartError`                                                           | any                                                                                                                                                                                                                 | `tier2_policy`         | `nonzero_exit`        |
+  | 6        | any              | `SandboxStartError`                                                           | `reason == START_FAILURE_NO_CAPACITY`                                                                                                                                                                               | `tier1_before_episode` | `no_capacity`         |
+  | 7        | `before_episode` | `SandboxStartError`                                                           | `reason is None` and (`__cause__` is `TimeoutError`, `asyncio.TimeoutError`, or `RpcError` with `code == DEADLINE_EXCEEDED`, or `status == "grpc DEADLINE_EXCEEDED"`)                                               | `tier1_before_episode` | `create_timeout`      |
+  | 8        | `before_episode` | `TimeoutError`, `asyncio.TimeoutError`, `RpcError`, `SandboxUnavailableError` | `TimeoutError`, `asyncio.TimeoutError`, `RpcError.code == DEADLINE_EXCEEDED`, or `status == "grpc DEADLINE_EXCEEDED"`                                                                                               | `tier1_before_episode` | `create_timeout`      |
+  | 9        | `before_episode` | `SandboxStartError`                                                           | `reason is None` and (`__cause__` is `RpcError` with `code == UNAVAILABLE`, or `status == "grpc UNAVAILABLE"`)                                                                                                      | `tier1_before_episode` | `transport_error`     |
+  | 10       | `before_episode` | `SandboxUnavailableError`, `RpcError`                                         | `SandboxUnavailableError` (non-deadline) or `RpcError.code == UNAVAILABLE`                                                                                                                                          | `tier1_before_episode` | `transport_error`     |
+  | 11       | `before_episode` | `BaseException`                                                               | any other (including `reason == START_FAILURE_CRASHED`, non-`UNAVAILABLE` `RpcError` such as `RESOURCE_EXHAUSTED` or `UNIMPLEMENTED`, `PreflightError`, `SandboxProtocolError`, `EnvError`, and non-SDK exceptions) | `tier1_before_episode` | `other`               |
+  | 12       | `during_episode` | `SandboxStartError`                                                           | `reason == START_FAILURE_CRASHED`                                                                                                                                                                                   | `tier3_during_episode` | `sandbox_crash`       |
+  | 13       | `during_episode` | `SandboxStartError`                                                           | any other (including `reason is None`)                                                                                                                                                                              | `tier3_during_episode` | `wake_resume_failure` |
+  | 14       | `during_episode` | `InfrastructureError`                                                         | not `SandboxStartError`, `SandboxUnavailableError`, or `PreflightError`, and `__cause__` is `PermissionDeniedError`, `InvalidArgumentError`, or `FailedPreconditionError`                                           | `tier2_policy`         | `nonzero_exit`        |
+  | 15       | `during_episode` | `InfrastructureError`, `RpcError`                                             | any other                                                                                                                                                                                                           | `tier3_during_episode` | `other`               |
+  | 16       | `during_episode` | `BaseException`                                                               | any other (including `FileNotFoundError`, `NotFoundError`, `InvalidArgumentError`, `PermissionDeniedError`, `FailedPreconditionError`, `ProcessExitedError`, and non-SDK exceptions)                                | `tier2_policy`         | `nonzero_exit`        |
 
 - 26.3: Mutating only an exception's free-form message text (`str(exc)`) never changes its
   classified `(tier, category)` or emitted structured detail. For `SandboxStartError`, unwrapping
-  `__cause__` checks `TimeoutError` and `RpcError.code` (never `RpcError.status`, which does not
-  exist).
+  `__cause__` checks `TimeoutError`, `asyncio.TimeoutError`, and `RpcError.code` (never
+  `RpcError.status`, which does not exist). Handle call sites in `runtime/substrate_env_client.py`
+  keep `raise ... from e` so row 14 sees the typed `__cause__`.
 - 26.4: The Python SDK currently has no distinct typed error or structured signal for
   `image_pull_unpack`, `snapshot_restore_failure`, or `eviction_preemption`, so those three Go
   categories are unemitted today. Mid-episode `sandbox_crash` relies on `#138` and `#149`
-  (`START_FAILURE_CRASHED` fast-fail). A dedicated lost-sandbox error mapping will be added when
-  criteria for `#140` land.
+  (`START_FAILURE_CRASHED` fast-fail). Two known limits stay open for deleted or `DELETING`
+  environments (`WF-15`): `Env` calls raise `NotFoundError` (row 16, `(tier2_policy, nonzero_exit)`)
+  and `SandboxHandle.read_file_bytes` converts every `NotFoundError` into `FileNotFoundError` (row
+  16, `(tier2_policy, nonzero_exit)`), because `NotFoundError` carries no typed field separating a
+  missing guest file from a missing environment. Closing both limits depends on `#140` (a typed
+  lost-sandbox error or distinct server signal).
 - Command: `pytest clients/python/tests/test_observability.py -k classify_fault` in `$VENV_BASE`.
 - Status: open (follow-up). Planned tests:
   `test_classify_fault_depends_on_phase_and_error_type_ac26` (covering `SandboxStartError` wrapping
-  `RpcError(DEADLINE_EXCEEDED)` and `RpcError(UNAVAILABLE)`, and `SandboxHandle.read_file_bytes`
-  raising `FileNotFoundError`), `test_classify_fault_ignores_error_message_text_ac26`,
+  `TimeoutError`, `asyncio.TimeoutError`, `RpcError(DEADLINE_EXCEEDED)`, and
+  `RpcError(UNAVAILABLE)`, `RpcError(RESOURCE_EXHAUSTED)` and `RpcError(UNIMPLEMENTED)` plus non-SDK
+  exceptions in `before_episode`, `SandboxHandle.read_file_bytes` raising `FileNotFoundError`, and
+  handle-wrapped `InfrastructureError` or `SandboxProtocolError` with
+  `__cause__=PermissionDeniedError`), `test_classify_fault_ignores_error_message_text_ac26`,
   `test_user_exceptions_and_cancellations_are_tier2_policy_ac26`.
 - Properties (proposed): P-25.
 
@@ -722,12 +753,15 @@ Conventions:
 
 - 27.1: A Hypothesis property-based test in `clients/python/tests/test_observability.py` generates
   task-outcome sequences of length `0..N` mixing successes, legacy unclassified calls (`exc=None`),
-  tier 1 before-episode typed errors (including wrapped `SandboxStartError.__cause__`), tier 2
-  policy outcomes (`CommandExecutionError` including `exit_code=137`, `CommandTimeoutError`,
-  `CommandStartError`, `FileNotFoundError`, non-SDK exceptions such as `ValueError`,
-  `asyncio.CancelledError`, and `KeyboardInterrupt`), and tier 3 during-episode typed errors, each
-  carrying arbitrary misleading error strings (including `"no capacity"`, `"crashed"`, `"OOM"`,
-  `STDOUT`/`STDERR` fragments, and secret-like strings).
+  tier 1 before-episode failures (including `TimeoutError`, `asyncio.TimeoutError`, wrapped
+  `SandboxStartError.__cause__`, `RpcError(RESOURCE_EXHAUSTED)`, `RpcError(UNIMPLEMENTED)`, and
+  non-SDK exceptions in `before_episode`), tier 2 policy outcomes (`CommandExecutionError` including
+  `exit_code=137`, `CommandTimeoutError`, `CommandStartError`, `FileNotFoundError`, handle-wrapped
+  `InfrastructureError` with `__cause__=PermissionDeniedError`, non-SDK task exceptions such as
+  `ValueError` in `during_episode`, `asyncio.CancelledError`, and `KeyboardInterrupt`), and tier 3
+  during-episode typed errors, each carrying arbitrary misleading error strings (including
+  `"no capacity"`, `"crashed"`, `"OOM"`, `STDOUT`/`STDERR` fragments, and secret-like strings), plus
+  checks that `phase=None` with `exc` raises `ValueError`.
 - 27.2: For every generated sequence, the test asserts:
   - `infra_dropped == tier1_dropped + tier3_dropped`,
   - `tier1_dropped + tier2_policy + tier3_dropped <= tasks_err` (and `== tasks_err` when every
