@@ -6,6 +6,8 @@ by #397, rows 32 and 31 (FL-5 to FL-9) by #395, rows 17 and 15 (FL-14 to FL-17) 
 [acceptance-criteria.md](./acceptance-criteria.md), group `FL`. Per-task egress policies (FL-20 to
 FL-35, #44, #48) have their own plan in [egress-policy.md](./egress-policy.md). Environment time to
 live and renewal (FL-36 to FL-52, #132) have their own plan in [time-to-live.md](./time-to-live.md).
+Cross-process reap and verify by label (FL-59 to FL-79, #137) have their own plan in
+[reap-by-label.md](./reap-by-label.md).
 
 ## 1. Scope
 
@@ -24,6 +26,7 @@ Go client parity plan defers it), so no row here has a Go counterpart.
 | 35       | `teardown(verify=True)`                          | FL-18, FL-19   |
 | #44, #48 | Per-task egress policies                         | FL-20 to FL-35 |
 | #132     | Environment time to live and renewal             | FL-36 to FL-52 |
+| #137     | Reap and verify by label                         | FL-59 to FL-79 |
 
 This plan takes the client-only rows that #123 lists before GA (#10, #15, #17), the rows its
 suggested order names next (#32, #31, #29), and #35, which `ListEnvironments` (#392) unblocks. The
@@ -33,9 +36,9 @@ have no criterion here: for #10, snapshot storage needs snapshot RPCs that `ate-
 have yet, and the name-length check stays open in #123; for #17, `warm_image(wait=False)` already
 exists on `SandboxFleet` and `AsyncSandboxFleet`, so only `wait_pools_ready` is left.
 
-Out of scope: the server rows of #123 (#22, #23, #26), and fleet-side labeling and reap by label
-(#137, planned in #148 on top of server labels from issue #29 / #144). Fleet time to live builds on
-the server time to live (#36) in [time-to-live.md](./time-to-live.md).
+Out of scope: the server rows of #123 (#22, #23, #26). Fleet time to live builds on the server time
+to live (#36) in [time-to-live.md](./time-to-live.md), and fleet reap and verify by label build on
+server-side labels (#29, merged in #144) in [reap-by-label.md](./reap-by-label.md).
 
 ## 2. What the code does today
 
@@ -91,8 +94,9 @@ the server time to live (#36) in [time-to-live.md](./time-to-live.md).
   until a verify reads it as gone. A reap cannot tell whether a verify follows, so the backend keeps
   the targets of the 64 most recently reaped runs.
 - **`verify_teardown` checks only the ids this fleet created.** Without labels, an atespace that
-  other callers share holds environments the fleet cannot attribute. With labels (#391), a later
-  pull request can widen it to the run's label.
+  other callers share holds environments the fleet cannot attribute. With labels (#29, merged in
+  #144), [reap-by-label.md](./reap-by-label.md) (#137) widens cross-process reap and verify to the
+  run's label.
 
 ## 4. Pull requests
 
