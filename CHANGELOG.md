@@ -7,6 +7,22 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `ate-env-api -tls-client-ca-file` turns on the mTLS authenticator: the TLS
+  listener requests a client certificate, a client may send none, and one that
+  does not chain to the bundle fails the handshake. A certificate with exactly
+  one valid `spiffe://` URI SAN (standard SPIFFE trust domain and non-empty
+  path, at most 2,048 bytes, no port, user info, query or fragment)
+  authenticates gRPC, MCP and the port proxy as `mtls:<that URI>`. A request
+  with a certificate and an API credential is refused, and on the port proxy its
+  `Authorization` reaches the daemon. The bundle reloads on change for new and
+  resumed handshakes, keeping the last good bundle if a file does not parse
+  completely; open connections keep their principal until they close, with no
+  CRL or OCSP check. The server does not start with the flag until
+  `-authz-policy-file` exists, and the flag needs `-tls-cert-file`
+  (docs/plans/caller-auth, CA-5, CA-14, CA-32).
+- With `--enable-tracing`, the server span of each authenticated gRPC call
+  carries the caller's principal as `enduser.id`: `token:static`,
+  `mtls:<SPIFFE ID>` or `anonymous` (CA-37).
 - Environment labels and `label_selector` behind `--environment-store=configmaps`:
   `CreateEnvironmentRequest.labels` attaches up to 32 immutable labels (1–63
   byte printable ASCII keys, <= 256 byte valid UTF-8 values), returned on
@@ -311,6 +327,9 @@ user needs to know across them.
   `https://`, bare `host:port` and the C-core gRPC schemes (`dns`, `unix`,
   `unix-abstract`, `xds`, `ipv4`, `ipv6`, `google-c2p`). Explicit transport
   credentials (Go `DialOptions`, Python `credentials`) keep working (CA-12).
+- The port proxy answers 401 when an `Authorization` it would forward to a
+  daemon is the `-auth-token-file` token, for example next to
+  `X-Env-Authorization`. Before, it forwarded that token (CA-13).
 - `ate-env manifest` (breaking for an older `--api-image`): the generated
   Deployment passes `-insecure-plaintext` to `ate-env-api` unless `--api-tls` is
   `podcert` or `secret`, and `--insecure-no-auth` also passes
