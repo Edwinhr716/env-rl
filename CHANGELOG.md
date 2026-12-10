@@ -39,6 +39,14 @@ user needs to know across them.
   `FleetConfig.egress_policy` when the fleet has one, or of tasks without a
   policy otherwise. A trainer with several policies runs at most one warmer
   for each policy key (docs/plans/fleet-sdk/egress-policy.md, FL-33).
+- TLS options for the clients of `ate-env-api` (CA-12): Go
+  `ClientOptions.TLSConfig`; the Python variables `SUBSTRATE_ENV_TLS_CA_FILE`,
+  `SUBSTRATE_ENV_TLS_SERVER_NAME` and `SUBSTRATE_ENV_TLS_CLIENT_CERT`; the
+  CLI's `--tls-ca-file`, `--tls-server-name` and `--tls-client-cert`, with
+  those variables as defaults; `swebench-loader -tls-ca-file` and
+  `-tls-server-name`. Each sets the roots, the expected server name or the
+  client certificate of an `https://` endpoint, and is an error with a
+  plaintext one.
 - `ate-env manifest --default-egress-policy-file` deploys `ate-env-api` with
   a default egress policy. It reads a local file, checks it as `ate-env-api`
   does at start, and renders it into a ConfigMap that the Deployment mounts
@@ -288,6 +296,21 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- Clients of `ate-env-api` (breaking for callers using `https://` against a
+  plaintext server): the Go and Python clients, and the tools built on them
+  (`ate-env`, `swebench-loader`, `bench`), dial TLS for an `https://` endpoint,
+  with the system roots. They used plaintext for it before, thus a caller
+  that writes `https://` for a plaintext `ate-env-api` must switch to
+  `http://` or a bare `host:port`. Endpoints with an unknown scheme (for
+  example `HTTPS://` or `grpcs://`) or an empty target fail at construction.
+  `http://` and `https://` must be lowercase, while gRPC resolver schemes are
+  matched case-insensitively. Go accepts `http://`, `https://`, bare
+  `host:port` and globally registered gRPC resolver schemes (for a resolver
+  given only via `grpc.WithResolvers` in `DialOptions`, prefix the target with
+  `http://` for plaintext or `https://` for TLS). Python accepts `http://`,
+  `https://`, bare `host:port` and the C-core gRPC schemes (`dns`, `unix`,
+  `unix-abstract`, `xds`, `ipv4`, `ipv6`, `google-c2p`). Explicit transport
+  credentials (Go `DialOptions`, Python `credentials`) keep working (CA-12).
 - `ate-env manifest` (breaking for an older `--api-image`): the generated
   Deployment passes `-insecure-plaintext` to `ate-env-api` unless `--api-tls` is
   `podcert` or `secret`, and `--insecure-no-auth` also passes
