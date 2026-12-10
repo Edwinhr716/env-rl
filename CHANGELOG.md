@@ -23,6 +23,14 @@ user needs to know across them.
 - With `--enable-tracing`, the server span of each authenticated gRPC call
   carries the caller's principal as `enduser.id`: `token:static`,
   `mtls:<SPIFFE ID>` or `anonymous` (CA-37).
+- `Environment.crash_reason` (`proto/ateenv/v1alpha/env.proto`, field 10):
+  `GetEnvironment` and `ListEnvironments` return the control plane's
+  `status.crash.message` when the environment is `CRASHED`, and an empty string
+  in all other states. Both the Go client (`GetCrashReason()`) and Python
+  client (`EnvironmentInfo.crash_reason`) expose it, and `ate-env get` displays
+  the crash reason in human-readable output (with control characters escaped)
+  when crashed and includes `crash_reason` in `--json` output
+  (docs/plans/ate-env-api/acceptance-criteria.md, AE-20 to AE-22, #138).
 - Environment labels and `label_selector` behind `--environment-store=configmaps`:
   `CreateEnvironmentRequest.labels` attaches up to 32 immutable labels (1–63
   byte printable ASCII keys, <= 256 byte valid UTF-8 values), returned on
@@ -330,6 +338,12 @@ user needs to know across them.
 - The port proxy answers 401 when an `Authorization` it would forward to a
   daemon is the `-auth-token-file` token, for example next to
   `X-Env-Authorization`. Before, it forwarded that token (CA-13).
+- Go and Python clients: raise the default gRPC max receive message size on
+  client-created connections to 32 MiB per message across all RPCs (including
+  streams) so a full 1,000-item `ListEnvironments` page of crashed environments
+  succeeds; callers can override the default via `DialOptions` in Go or
+  `channel_options` in Python (a caller-supplied `GRPCConn` or `channel` keeps
+  its own receive limit) (AE-21, #138).
 - `ate-env manifest` (breaking for an older `--api-image`): the generated
   Deployment passes `-insecure-plaintext` to `ate-env-api` unless `--api-tls` is
   `podcert` or `secret`, and `--insecure-no-auth` also passes

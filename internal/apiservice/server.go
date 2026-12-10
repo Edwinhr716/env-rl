@@ -1254,6 +1254,12 @@ func ActorToEnvironment(actor *ateapipb.Actor) *ateenvv1alpha.Environment {
 		templateName = tmpl.GetName()
 		templateAtespace = tmpl.GetAtespace()
 	}
+	// ate-env-api forwards status.crash.message verbatim and relies on
+	// Substrate (newActorCrash) to enforce valid UTF-8 and the 4,096-byte bound.
+	crashReason := ""
+	if actor.GetStatus().GetState() == ateapipb.ActorState_ACTOR_STATE_CRASHED {
+		crashReason = actor.GetStatus().GetCrash().GetMessage()
+	}
 	return &ateenvv1alpha.Environment{
 		Id:       actor.GetMetadata().GetName(),
 		Atespace: actor.GetMetadata().GetAtespace(),
@@ -1265,6 +1271,7 @@ func ActorToEnvironment(actor *ateapipb.Actor) *ateenvv1alpha.Environment {
 		Node:           actorNode(actor.GetStatus()),
 		WorkerSelector: actor.GetWorkerSelector().GetMatchLabels(),
 		CreateTime:     actor.GetMetadata().GetCreateTime(),
+		CrashReason:    crashReason,
 	}
 }
 
