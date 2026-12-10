@@ -38,7 +38,7 @@ Conventions:
 | OH-7  | Warm, cold and contended acquire numbers recorded next to agent-sandbox's                                         | met (record only)        | `bcabb35` (combined state 2): table below; burst on new images 0/32 and 0/64 crashed after the fixes                                                                |
 | OH-8  | Docs and threat model describe the merged behavior                                                                | met                      | Doc review round 2 (2026-10-27): no blocking or before-merge finding; the drift found on 2026-11-09 is fixed by #345 (`40d7ef88`), checked on `main` (section OH-8) |
 | OH-9  | The plan pull requests are approved and merged                                                                    | met                      | All 15 squash-merged by 2026-11-02; CI green on `main`                                                                                                              |
-| OH-10 | A Tunix DeepSWE episode runs with `--sandbox_backend ate-env` on a fork branch                                    | stretch, not started     | —                                                                                                                                                                   |
+| OH-10 | A Tunix DeepSWE episode runs with `sandbox_backend: substrate` on a fork branch                                   | stretch, not started     | —                                                                                                                                                                   |
 | OH-11 | A draft upstream pull request adds `AteEnvWorkspace` to OpenHands                                                 | stretch, not started     | —                                                                                                                                                                   |
 | OH-12 | Merged `main` passes the live regression on the test cluster                                                      | open, not run            | —                                                                                                                                                                   |
 | OH-13 | OH-2, OH-3, OH-4 and OH-12 pass on Substrate `274605f1`                                                           | open, not run            | —                                                                                                                                                                   |
@@ -217,9 +217,10 @@ Conventions:
 
 ## OH-10 and OH-11 (stretch, D-4)
 
-- OH-10: a branch of `google/tunix` with `--sandbox_backend {agent-sandbox,ate-env}` in
-  `examples/deepswe`; one r2egym-scaffold episode (no training step) against `$API` gives the OH-4
-  reward for the same instance and patch. Pass rule: the reward matches. Not started.
+- OH-10: the Tunix plan tracks this run as `TX-14` and `TX-16` (#146). A branch of `google/tunix`
+  with `sandbox_backend: {agent-sandbox,substrate}` in `examples/deepswe`; one r2egym-scaffold
+  episode (no training step) against `$API` gives the OH-4 reward for the same instance and patch.
+  Pass rule: the reward matches. Not started.
 - OH-11: a draft pull request to `OpenHands/software-agent-sdk` with
   `openhands.workspace.AteEnvWorkspace` and an example. With D-5 it documents building the layer; it
   ships no image. Pass rule: the draft exists. Not started.
