@@ -500,6 +500,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             environment.status = env_pb2.ENVIRONMENT_STATUS_PAUSED
         else:
             environment.status = env_pb2.ENVIRONMENT_STATUS_SUSPENDED
+        environment.crash_reason = ""
         return env_pb2.SuspendEnvironmentResponse()
 
     async def DeleteEnvironment(self, request, context):

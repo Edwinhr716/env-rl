@@ -1474,47 +1474,94 @@ func TestAE21CrashReason(t *testing.T) {
 	}
 }
 
+type oversizedListStub struct {
+	ateenvv1alpha.UnimplementedEnvironmentServiceServer
+	envs []*ateenvv1alpha.Environment
+}
+
+func (s *oversizedListStub) ListEnvironments(context.Context, *ateenvv1alpha.ListEnvironmentsRequest) (*ateenvv1alpha.ListEnvironmentsResponse, error) {
+	return &ateenvv1alpha.ListEnvironmentsResponse{Environments: s.envs}, nil
+}
+
 // TestAE21ListFullPageCrashedEnvironments checks AE-21: the Go client sets a
 // 32 MiB gRPC max receive size so listing a full MaxListPageSize (1,000) page
-// of crashed environments (> 4 MiB) works, and DialOptions can override it.
+// of crashed environments at field limits (> 17 MiB) works, DialOptions can
+// override it in both directions, and responses above 32 MiB are rejected by default.
 func TestAE21ListFullPageCrashedEnvironments(t *testing.T) {
 	f := newFixture(t)
 	ctx := t.Context()
 
+	kube := fake.NewSimpleClientset()
+	var objNum atomic.Int64
+	kube.PrependReactor("create", "configmaps", func(action k8stesting.Action) (bool, k8sruntime.Object, error) {
+		cm := action.(k8stesting.CreateAction).GetObject().(*corev1.ConfigMap)
+		cm.UID, cm.ResourceVersion, cm.CreationTimestamp = types.UID(fmt.Sprintf("object-%d", objNum.Add(1))), "1", metav1.Now()
+		return false, nil, nil
+	})
+	store := envstore.New(kube.CoreV1().ConfigMaps("ate-env"), "ate-env")
+
 	at := &timestamppb.Timestamp{Seconds: 1794441600} // 2026-11-12T00:00:00Z
 	prefix := strings.Repeat("x", 4090)
+	longAtespace := strings.Repeat("a", 63)
+	longTemplate := strings.Repeat("t", 63)
+	longNode := strings.Repeat("n", 253)
+	maxLabels := make(map[string]string, 32)
+	for j := range 32 {
+		maxLabels[fmt.Sprintf("%s%03d", strings.Repeat("k", 60), j)] = fmt.Sprintf("%s%04d", strings.Repeat("v", 252), j)
+	}
+	maxSelector := make(map[string]string, 10)
+	for j := range 10 {
+		maxSelector[fmt.Sprintf("sel-%02d-%s", j, strings.Repeat("s", 56))] = strings.Repeat("w", 256)
+	}
+	idSuffix := strings.Repeat("e", 56)
+
 	for i := range apiservice.MaxListPageSize {
-		id := fmt.Sprintf("c-%04d", i)
-		if _, err := f.control.CreateActor(ctx, &ateapipb.CreateActorRequest{Actor: &ateapipb.Actor{
-			Metadata:      &ateapipb.ResourceMetadata{Atespace: apiservice.DefaultAtespace, Name: id},
-			ActorTemplate: &ateapipb.ObjectRef{Atespace: apiservice.DefaultAtespace, Name: "default-template"},
-		}}); err != nil {
+		id := fmt.Sprintf("c-%04d-%s", i, idSuffix)
+		created, err := f.control.CreateActor(ctx, &ateapipb.CreateActorRequest{Actor: &ateapipb.Actor{
+			Metadata:      &ateapipb.ResourceMetadata{Atespace: longAtespace, Name: id},
+			ActorTemplate: &ateapipb.ObjectRef{Atespace: longAtespace, Name: longTemplate},
+		}})
+		if err != nil {
 			t.Fatalf("CreateActor(%s): %v", id, err)
 		}
 		reason := fmt.Sprintf("%s%06d", prefix, i)
 		f.control.MutateActor(id, func(a *ateapipb.Actor) {
 			a.Metadata.CreateTime, a.Metadata.UpdateTime = at, at
-			a.WorkerSelector = &ateapipb.Selector{MatchLabels: map[string]string{
-				"ate-env/pool": "default-worker-pool",
-				"ate-env/zone": "us-central1-a",
-			}}
+			a.WorkerSelector = &ateapipb.Selector{MatchLabels: maxSelector}
 			a.Status = &ateapipb.ActorStatus{
 				State:        ateapipb.ActorState_ACTOR_STATE_CRASHED,
-				AssignedNode: "gke-worker-node-pool-01-abcde",
+				AssignedNode: longNode,
 				Crash:        &ateapipb.ActorCrash{Message: reason, CrashTime: at},
 			}
 		})
+		if err := store.Put(ctx, envstore.Record{
+			Atespace: longAtespace,
+			ID:       id,
+			UID:      created.GetMetadata().GetUid(),
+			Labels:   maxLabels,
+		}); err != nil {
+			t.Fatalf("store.Put(%s): %v", id, err)
+		}
 	}
+	if err := store.Run(ctx, 5*time.Second); err != nil {
+		t.Fatalf("store.Run: %v", err)
+	}
+	f.service.Store = store
 
-	resp, err := f.client.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{PageSize: apiservice.MaxListPageSize})
+	resp, err := f.client.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{
+		Atespace: longAtespace,
+		PageSize: apiservice.MaxListPageSize,
+	})
 	if err != nil {
 		t.Fatalf("List(1000 crashed environments): %v", err)
 	}
 	if len(resp.GetEnvironments()) != apiservice.MaxListPageSize {
 		t.Fatalf("List returned %d environments, want %d", len(resp.GetEnvironments()), apiservice.MaxListPageSize)
 	}
-	if size := proto.Size(resp); size <= 4<<20 {
-		t.Fatalf("encoded ListEnvironmentsResponse is %d bytes, want > %d (4 MiB)", size, 4<<20)
+	size := proto.Size(resp)
+	t.Logf("encoded 1000-env max-limit ListEnvironmentsResponse size = %d bytes (%.2f MiB)", size, float64(size)/(1<<20))
+	if size <= 17<<20 {
+		t.Fatalf("encoded ListEnvironmentsResponse is %d bytes, want > %d (17 MiB)", size, 17<<20)
 	}
 	for i, e := range resp.GetEnvironments() {
 		want := fmt.Sprintf("%s%06d", prefix, i)
@@ -1524,18 +1571,67 @@ func TestAE21ListFullPageCrashedEnvironments(t *testing.T) {
 		if e.GetCrashReason() != want {
 			t.Fatalf("env[%d].CrashReason len=%d, want 4096 suffix %06d", i, len(e.GetCrashReason()), i)
 		}
+		if len(e.GetLabels()) != 32 {
+			t.Fatalf("env[%d].Labels len=%d, want 32", i, len(e.GetLabels()))
+		}
 	}
 
-	// Negative control / DialOptions override: a 4 MiB client limit rejects the same response.
-	smallClient, err := env.NewClient(env.ClientOptions{
-		Endpoint:    f.apiURL,
-		DialOptions: []grpc.DialOption{grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(4 << 20))},
+	// Negative control / DialOptions override: 4 MiB and 16 MiB limits reject the >17 MiB page.
+	for _, limit := range []int{4 << 20, 16 << 20} {
+		smallClient, err := env.NewClient(env.ClientOptions{
+			Endpoint:    f.apiURL,
+			DialOptions: []grpc.DialOption{grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(limit))},
+		})
+		if err != nil {
+			t.Fatalf("NewClient(%d): %v", limit, err)
+		}
+		_, listErr := smallClient.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{
+			Atespace: longAtespace,
+			PageSize: apiservice.MaxListPageSize,
+		})
+		_ = smallClient.Close()
+		if status.Code(listErr) != codes.ResourceExhausted {
+			t.Errorf("%d-byte List error = %v (code %v), want ResourceExhausted", limit, listErr, status.Code(listErr))
+		}
+	}
+
+	// Upper 32 MiB cap: a >32 MiB response (2,000 environments) is rejected by default
+	// and succeeds with a 64 MiB DialOptions override.
+	doubled := append(slices.Clone(resp.GetEnvironments()), resp.GetEnvironments()...)
+	if got := proto.Size(&ateenvv1alpha.ListEnvironmentsResponse{Environments: doubled}); got <= 32<<20 {
+		t.Fatalf("doubled response size = %d, want > %d (32 MiB)", got, 32<<20)
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oversizedGS := grpc.NewServer()
+	ateenvv1alpha.RegisterEnvironmentServiceServer(oversizedGS, &oversizedListStub{envs: doubled})
+	go oversizedGS.Serve(lis)
+	t.Cleanup(oversizedGS.Stop)
+
+	defaultClient, err := env.NewClient(env.ClientOptions{Endpoint: lis.Addr().String()})
+	if err != nil {
+		t.Fatalf("NewClient(default): %v", err)
+	}
+	t.Cleanup(func() { defaultClient.Close() })
+	if _, err := defaultClient.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{PageSize: apiservice.MaxListPageSize}); status.Code(err) != codes.ResourceExhausted {
+		t.Errorf("default client on >32 MiB List: got %v (code %v), want ResourceExhausted", err, status.Code(err))
+	}
+
+	largeClient, err := env.NewClient(env.ClientOptions{
+		Endpoint:    lis.Addr().String(),
+		DialOptions: []grpc.DialOption{grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(64 << 20))},
 	})
 	if err != nil {
-		t.Fatalf("NewClient(4 MiB): %v", err)
+		t.Fatalf("NewClient(64 MiB): %v", err)
 	}
-	t.Cleanup(func() { smallClient.Close() })
-	if _, err := smallClient.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{PageSize: apiservice.MaxListPageSize}); status.Code(err) != codes.ResourceExhausted {
-		t.Errorf("4 MiB List error = %v (code %v), want ResourceExhausted", err, status.Code(err))
+	t.Cleanup(func() { largeClient.Close() })
+	largeResp, err := largeClient.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{PageSize: apiservice.MaxListPageSize})
+	if err != nil {
+		t.Fatalf("64 MiB List: %v", err)
+	}
+	if len(largeResp.GetEnvironments()) != len(doubled) {
+		t.Errorf("64 MiB List returned %d environments, want %d", len(largeResp.GetEnvironments()), len(doubled))
 	}
 }

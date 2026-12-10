@@ -27,6 +27,7 @@ import (
 	"maps"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -43,6 +44,12 @@ func envOr(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+// escapeSingleLine formats s on a single line with control characters escaped.
+func escapeSingleLine(s string) string {
+	q := strconv.Quote(s)
+	return q[1 : len(q)-1]
 }
 
 // authFlags are the caller-token and TLS flags of the commands that call
@@ -334,7 +341,7 @@ func newGetCommand() *cobra.Command {
 				e.GetId(), e.GetAtespace(), e.GetTemplate().GetAtespace(), e.GetTemplate().GetName(),
 				strings.ToLower(strings.TrimPrefix(e.GetStatus().String(), "ENVIRONMENT_STATUS_")))
 			if e.GetStatus() == ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_CRASHED {
-				fmt.Fprintf(out, "crash reason: %s\n", e.GetCrashReason())
+				fmt.Fprintf(out, "crash reason: %s\n", escapeSingleLine(e.GetCrashReason()))
 			}
 			fmt.Fprintf(out, "node: %s\n", e.GetNode())
 			if sel := e.GetWorkerSelector(); len(sel) > 0 {

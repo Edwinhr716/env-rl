@@ -155,6 +155,12 @@ async def test_ae21_crash_reason_parity(fake_stack):
 
     assert (await client.get("env-3")).crash_reason == ""
 
+    # Suspending a crashed environment in the fake clears a non-empty crash_reason.
+    await client.suspend("env-1")
+    suspended = await client.get("env-1")
+    assert suspended.status == EnvironmentStatus.SUSPENDED
+    assert suspended.crash_reason == ""
+
     default_info = EnvironmentInfo(
         id="local",
         atespace="ate-env",
@@ -162,6 +168,22 @@ async def test_ae21_crash_reason_parity(fake_stack):
         status=EnvironmentStatus.RUNNING,
     )
     assert default_info.crash_reason == ""
+    other_reason_info = EnvironmentInfo(
+        id="local",
+        atespace="ate-env",
+        template=None,
+        status=EnvironmentStatus.CRASHED,
+        crash_reason="boom",
+    )
+    same_status_other_reason = EnvironmentInfo(
+        id="local",
+        atespace="ate-env",
+        template=None,
+        status=EnvironmentStatus.CRASHED,
+        crash_reason="other",
+    )
+    assert other_reason_info != same_status_other_reason
+    assert len({other_reason_info, same_status_other_reason}) == 2
     assert hash(default_info) == hash(
         EnvironmentInfo(
             id="local",
@@ -182,23 +204,32 @@ async def test_ae21_list_full_page_crashed_environments():
 
     client: Client | None = None
     small_client: Client | None = None
+    mid_client: Client | None = None
+    large_client: Client | None = None
     try:
         prefix = "r" * 4090
         ts = Timestamp(seconds=1794441600)
-        template = env_pb2.Template(name="default-template", atespace="ate-env")
+        long_atespace = "a" * 63
+        template = env_pb2.Template(name="t" * 63, atespace=long_atespace)
+        max_labels = {
+            f"{'k' * 60}{j:03d}": f"{'v' * 252}{j:04d}"
+            for j in range(32)
+        }
+        max_selector = {
+            f"sel-{j:02d}-" + ("s" * 56): "w" * 256
+            for j in range(10)
+        }
+        max_node = "n" * 253
         for i in range(1000):
-            env_id = f"c-{i:04d}"
-            service.environments[("ate-env", env_id)] = env_pb2.Environment(
+            env_id = f"c-{i:04d}-" + ("e" * 56)
+            service.environments[(long_atespace, env_id)] = env_pb2.Environment(
                 id=env_id,
-                atespace="ate-env",
+                atespace=long_atespace,
                 template=template,
                 status=env_pb2.ENVIRONMENT_STATUS_CRASHED,
-                node="gke-worker-node-pool-01-abcde",
-                worker_selector={
-                    "ate-env/pool": "default-worker-pool",
-                    "ate-env/zone": "us-central1-a",
-                },
-                labels={"run": "r1"},
+                node=max_node,
+                worker_selector=max_selector,
+                labels=max_labels,
                 create_time=ts,
                 crash_reason=f"{prefix}{i:06d}",
             )
@@ -208,26 +239,59 @@ async def test_ae21_list_full_page_crashed_environments():
                 environments=list(service.environments.values())
             ).SerializeToString()
         )
-        assert encoded_size > 4 * 1024 * 1024
+        assert encoded_size > 17 * 1024 * 1024
 
         client = Client(f"127.0.0.1:{port}")
-        page = await client.list_environments(page_size=1000)
+        page = await client.list_environments(atespace=long_atespace, page_size=1000)
         assert len(page.environments) == 1000
         for i, item in enumerate(page.environments):
             assert item.status == EnvironmentStatus.CRASHED
             assert item.crash_reason == f"{prefix}{i:06d}"
 
-        # Negative control / channel_options override: a 4 MiB limit rejects the same page.
-        small_client = Client(
-            f"127.0.0.1:{port}",
-            channel_options=[("grpc.max_receive_message_length", 4 * 1024 * 1024)],
-        )
-        with pytest.raises(RpcError) as exc_info:
-            await small_client.list_environments(page_size=1000)
-        assert exc_info.value.code == grpc.StatusCode.RESOURCE_EXHAUSTED
+        # Negative control / channel_options override: 4 MiB and 16 MiB reject the >17 MiB page.
+        for limit in (4 * 1024 * 1024, 16 * 1024 * 1024):
+            small_client = Client(
+                f"127.0.0.1:{port}",
+                channel_options=[("grpc.max_receive_message_length", limit)],
+            )
+            with pytest.raises(RpcError) as exc_info:
+                await small_client.list_environments(atespace=long_atespace, page_size=1000)
+            assert exc_info.value.code == grpc.StatusCode.RESOURCE_EXHAUSTED
+            await small_client.close()
+            small_client = None
+
+        # Upper 32 MiB cap: a >32 MiB response (2,000 environments) is rejected by default
+        # and succeeds with a 64 MiB channel_options override.
+        class _OversizedListServicer(env_pb2_grpc.EnvironmentServiceServicer):
+            async def ListEnvironments(self, request, context):
+                envs = list(service.environments.values())
+                return env_pb2.ListEnvironmentsResponse(environments=envs + envs)
+
+        oversized_server = grpc.aio.server()
+        env_pb2_grpc.add_EnvironmentServiceServicer_to_server(_OversizedListServicer(), oversized_server)
+        oversized_port = oversized_server.add_insecure_port("127.0.0.1:0")
+        await oversized_server.start()
+        try:
+            mid_client = Client(f"127.0.0.1:{oversized_port}")
+            with pytest.raises(RpcError) as exc_info:
+                await mid_client.list_environments(atespace=long_atespace, page_size=1000)
+            assert exc_info.value.code == grpc.StatusCode.RESOURCE_EXHAUSTED
+
+            large_client = Client(
+                f"127.0.0.1:{oversized_port}",
+                channel_options=[("grpc.max_receive_message_length", 64 * 1024 * 1024)],
+            )
+            large_page = await large_client.list_environments(atespace=long_atespace, page_size=1000)
+            assert len(large_page.environments) == 2000
+        finally:
+            await oversized_server.stop(None)
     finally:
         if small_client is not None:
             await small_client.close()
+        if mid_client is not None:
+            await mid_client.close()
+        if large_client is not None:
+            await large_client.close()
         if client is not None:
             await client.close()
         await server.stop(None)

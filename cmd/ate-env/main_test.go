@@ -591,6 +591,14 @@ func TestAE22GetCrashReasonCommand(t *testing.T) {
 				Status:   ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_CRASHED,
 				Node:     "worker-2",
 			},
+			"crashed-ctrl": {
+				Id:          "crashed-ctrl",
+				Atespace:    "ate-env",
+				Template:    &ateenvv1alpha.Template{Atespace: "ate-env", Name: "default-template"},
+				Status:      ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_CRASHED,
+				CrashReason: "resume failed: \x1b[2J\x1b]0;title\x07boom\nnode: fake-node\r\nstatus: running",
+				Node:        "worker-4",
+			},
 			"running": {
 				Id:       "running",
 				Atespace: "ate-env",
@@ -627,6 +635,24 @@ func TestAE22GetCrashReasonCommand(t *testing.T) {
 		t.Errorf("get crashed-empty output = %q, want block %q", out, wantEmptyBlock)
 	}
 
+	out, err = runCLI(t, "get", "crashed-ctrl", "--api", lis.Addr().String())
+	if err != nil {
+		t.Fatalf("get crashed-ctrl: %v\n%s", err, out)
+	}
+	const wantCtrlBlock = `template: ate-env/default-template` + "\n" +
+		`status: crashed` + "\n" +
+		`crash reason: resume failed: \x1b[2J\x1b]0;title\aboom\nnode: fake-node\r\nstatus: running` + "\n" +
+		`node: worker-4` + "\n"
+	if !strings.Contains(out, wantCtrlBlock) {
+		t.Errorf("get crashed-ctrl output = %q, want block %q", out, wantCtrlBlock)
+	}
+	if strings.ContainsAny(out, "\x1b\x07\r") {
+		t.Errorf("get crashed-ctrl output contains raw control character: %q", out)
+	}
+	if gotNodes := strings.Count(out, "\nnode: "); gotNodes != 1 {
+		t.Errorf("get crashed-ctrl output has %d node lines, want 1: %q", gotNodes, out)
+	}
+
 	out, err = runCLI(t, "get", "running", "--api", lis.Addr().String())
 	if err != nil {
 		t.Fatalf("get running: %v\n%s", err, out)
@@ -642,11 +668,15 @@ func TestAE22GetCrashReasonCommand(t *testing.T) {
 	}{
 		{"crashed-msg", "restore failed: snapshot missing"},
 		{"crashed-empty", ""},
+		{"crashed-ctrl", "resume failed: \x1b[2J\x1b]0;title\x07boom\nnode: fake-node\r\nstatus: running"},
 		{"running", ""},
 	} {
 		jsonOut, err := runCLI(t, "get", tc.id, "--json", "--api", lis.Addr().String())
 		if err != nil {
 			t.Fatalf("get %s --json: %v\n%s", tc.id, err, jsonOut)
+		}
+		if strings.ContainsAny(jsonOut, "\x1b\x07\r") {
+			t.Errorf("get %s --json contains raw control character: %q", tc.id, jsonOut)
 		}
 		var decoded map[string]any
 		if err := json.Unmarshal([]byte(jsonOut), &decoded); err != nil {
