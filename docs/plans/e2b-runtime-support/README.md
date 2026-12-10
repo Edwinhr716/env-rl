@@ -271,7 +271,7 @@ them. Each follow-up has a server part, which any client can use, and a class pa
 | Follow-up                      | E2B surface                              | Issue | Criterion | Server part                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    | Class part                           |
 | ------------------------------ | ---------------------------------------- | ----- | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
 | 1. Time to live                | `timeout`, `set_timeout`                 | #28   | E2B-31    | Merged (#36, [6183240](https://github.com/gke-labs/env-rl/commit/6183240c51344569c1e34043a098ee3ed845b5e5); decisions `EM-D`, `EM-G`, `EM-H`, `EM-I` and criteria `EM-15`, `EM-16` in #34, [ba690c9](https://github.com/gke-labs/env-rl/commit/ba690c92a11304a542b72626570f2eefc785dd1a); store in [0e73c34](https://github.com/gke-labs/env-rl/commit/0e73c34c718634076cd115c96dd0161641744ad3)): `time_to_live` on create, `Environment.expire_time`, `SetEnvironmentTimeToLive`, `GetServerInfo` TTL capability and the deadline sweep ([environment-metadata.md](../ate-env-api/environment-metadata.md)). | Not started                          |
-| 2. Labels and the list         | `metadata`, `Sandbox.list`               | #29   | E2B-32    | Merged: `ListEnvironments` and `Environment.create_time` ([469f18a](https://github.com/gke-labs/env-rl/commit/469f18a0697c7e3818961bc84a1b1f33434fc05e), criteria `AE-6` to `AE-10`), the store ([0e73c34](https://github.com/gke-labs/env-rl/commit/0e73c34c718634076cd115c96dd0161641744ad3)), and `labels` / `label_selector` (#144, pull request 2 of [environment-metadata.md](../ate-env-api/environment-metadata.md), criteria `EM-1`, `EM-3` to `EM-5`, `EM-8`).                                                                                                                                       | Criteria: group M (E2B-66 to E2B-79) |
+| 2. Labels and the list         | `metadata`, `Sandbox.list`               | #29   | E2B-32    | Merged: `ListEnvironments` and `Environment.create_time` ([469f18a](https://github.com/gke-labs/env-rl/commit/469f18a0697c7e3818961bc84a1b1f33434fc05e), criteria `AE-6` to `AE-10`), the store ([0e73c34](https://github.com/gke-labs/env-rl/commit/0e73c34c718634076cd115c96dd0161641744ad3)), and `labels` / `label_selector` (#144, pull request 2 of [environment-metadata.md](../ate-env-api/environment-metadata.md), criteria `EM-1`, `EM-3` to `EM-5`, `EM-8`).                                                                                                                                       | Criteria: group M (E2B-66 to E2B-82) |
 | 3. Hostnames and the file URLs | `get_host`, `download_url`, `upload_url` | #30   | E2B-33    | The hostname form of the port proxy is merged ([cec5740](https://github.com/gke-labs/env-rl/commit/cec5740a81b2ea1d252622a78052cd6f06d6431a), criteria `PP-4` to `PP-13`): `--port-proxy-host-suffix`, with the caller token as its credential.                                                                                                                                                                                                                                                                                                                                                                | Not started                          |
 
 What each class part does, and what it waits for:
@@ -282,17 +282,18 @@ What each class part does, and what it waits for:
    (decision EM-H of environment-metadata.md, criterion `EM-16`); the classes read `GetServerInfo`
    to know. With it off, the classes keep today's behaviour. `get_info` then reports a real
    `end_at`. The server part is merged (#36).
-2. **Labels and the list.** Criteria: group M (`E2B-66` to `E2B-79`). On a server with `labels`,
+2. **Labels and the list.** Criteria: group M (`E2B-66` to `E2B-82`). On a server with `labels`,
    `create(metadata=...)` stores metadata as environment labels. On a server without `labels`,
    non-empty `metadata` raises `SandboxException` naming `labels`. Both `metadata=None` and
-   `metadata={}` send no labels and skip `GetServerInfo`. Values outside the limits (31 caller
-   labels reserving one of the server's 32 for `ate-env.dev/e2b-timeout` of E2B-65 of #157, 1 to 63
-   byte printable ASCII keys, 256-byte valid UTF-8 values) raise `InvalidArgumentException` before
-   any RPC and are never truncated. Keys starting with `ate-env.dev/e2b-` are reserved for internal
-   `ate_env_e2b` labels, refused on input, and stripped from `SandboxInfo.metadata`. `get_info`
-   returns `metadata` from `EnvironmentInfo.labels` (`started_at` is E2B-61 of #157). `Sandbox.list`
-   and `AsyncSandbox.list` return paginator subclasses built on public SDK names only (`E2B-28`).
-   Each `next_items()` call makes one `ListEnvironments` RPC, excludes `CRASHED` and `DELETING`
+   `metadata={}` send no label from `metadata` and skip `GetServerInfo` for labels. Values outside
+   the limits (31 caller labels out of the server's 32 max with 1 reserved for `ate_env_e2b`, 1 to
+   63 byte printable ASCII keys, 256-byte valid UTF-8 values) raise `InvalidArgumentException`
+   before any RPC and are never truncated. Group M reserves keys starting with `ate-env.dev/e2b-`
+   for internal `ate_env_e2b` labels and decides `ate-env.dev/e2b-timeout` for timeout restore.
+   Those keys are refused on input and stripped from `SandboxInfo.metadata`. `get_info` returns
+   `metadata` from `EnvironmentInfo.labels` (`started_at` is E2B-61 of #157). `Sandbox.list` and
+   `AsyncSandbox.list` return paginator subclasses built on public SDK names only (`E2B-28`). Each
+   `next_items()` call makes one `ListEnvironments` RPC, excludes `CRASHED` and `DELETING`
    environments, and returns short or empty pages as-is while `has_next` is `True`. Listing works
    without `labels` when no metadata filter is set, supports
    `SandboxQuery(state=..., metadata=...)`, `limit` and `next_token`, and refuses `order`,
