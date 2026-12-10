@@ -7,6 +7,14 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `ate-env manifest` takes `--router-pool-size` and `--reactive-wake` and
+  renders `ate-env-api`'s `-router-pool-size` and `-reactive-wake` from them.
+  A deployment from the manifest can now pool its router connections and
+  skip the wake probe on environments cached as awake, with no edit of the
+  Deployment. Without the two flags the manifest is unchanged, and both
+  settings stay off (#142). With `--api-replicas` above 1, read the limits
+  of `-reactive-wake` for an environment that another replica suspends or
+  recreates (docs/security/threat-model.md).
 - `ate-env-api -tls-client-ca-file` turns on the mTLS authenticator: the TLS
   listener requests a client certificate, a client may send none, and one that
   does not chain to the bundle fails the handshake. A certificate with exactly
