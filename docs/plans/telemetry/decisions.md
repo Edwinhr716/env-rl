@@ -520,8 +520,9 @@ Append-only. Each entry: date, who, what, why.
   per #141, documented in `docs/glossary.md`. Third, Python emits only the thirteen
   `(tier, category)` pairs Go's `ClassifyEventFault` emits, matching `CommandStartError` to
   `(tier2_policy, nonzero_exit)`, `START_FAILURE_NO_CAPACITY` to
-  `(tier1_before_episode, no_capacity)`, pre-episode `UNAVAILABLE` only to `transport_error`, and
-  pre-episode catch-all failures (including non-`UNAVAILABLE` `RpcError` and non-SDK exceptions) to
+  `(tier1_before_episode, no_capacity)`, pre-episode `SandboxUnavailableError` (non-deadline) and
+  `RpcError` with code `UNAVAILABLE` to `transport_error`, and pre-episode catch-all failures
+  (including non-`UNAVAILABLE` `RpcError` and non-SDK exceptions) to
   `(tier1_before_episode, other)`. Fourth, passing `exc` to `Observer.task_done` or
   `RunReport.add_task` requires `phase` in `{"before_episode", "during_episode"}` (matching Go's
   required `inEpisode` flag), cancellations (`asyncio.CancelledError`, `KeyboardInterrupt`) keep

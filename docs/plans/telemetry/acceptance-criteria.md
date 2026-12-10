@@ -576,10 +576,13 @@ Conventions:
   `RunReport.add_task(status, *, exc=None, phase=None)` accept optional `exc` and `phase`
   parameters. Whenever `status != "ok"` and `exc is not None`, `phase` must be `"before_episode"` or
   `"during_episode"`. Passing `exc` with `phase=None` or an unknown phase string raises `ValueError`
-  (matching Go's required `inEpisode` flag). Both `fleet.run()` (sync and async) and direct callers
-  passing `exc` with a valid `phase` populate `fault_classification` identically. Every report
-  satisfies `infra_dropped == tier1_dropped + tier3_dropped`,
-  `all_rollouts == tasks_ok + tasks_err`, and
+  before changing any counter or report field (`tasks_err`, `all_rollouts`, `fault_classification`,
+  `ate_env_fleet_tasks_total`, or `ate_env_fleet_faults_total`), so an invalid call has zero side
+  effects (matching Go's required `inEpisode` flag). In `fleet.run()` (sync and async), an `acquire`
+  failure passes `phase="before_episode"` and a `process_fn` failure passes
+  `phase="during_episode"`. Both `fleet.run()` and direct callers passing `exc` with a valid `phase`
+  populate `fault_classification` identically. Every report satisfies
+  `infra_dropped == tier1_dropped + tier3_dropped`, `all_rollouts == tasks_ok + tasks_err`, and
   `tier1_dropped + tier2_policy + tier3_dropped <= tasks_err`, with equality whenever every failed
   task passes `exc`. A legacy direct caller (such as
   `integrations/nemo-gym/benchmarks/rollout_bench.py`) passing `status != "ok"` with `exc=None`
@@ -645,26 +648,29 @@ Conventions:
   `set_time_to_live`, `fork`, `set_egress_policy`, `get_egress_policy`, `check_egress`), and `Env`
   (`shell`, `start_process`, `read_file`, `read_file_bytes`, `write_file`, `info`, `suspend`,
   `set_time_to_live`, `fork`, `set_egress_policy`, `egress_policy`, `check_egress`). Method calls
-  map to the closed `operation` label set:
+  map 1:1 to the `ate_env_client.<op>` span suffixes in the closed `operation` label set:
   - `SandboxFleet.acquire`, `AsyncSandboxFleet.acquire` -> `acquire`
   - `Client.create` -> `create_environment`
-  - `Client.get` -> `get_environment`
-  - `Client.suspend` -> `suspend_environment`
-  - `Client.set_time_to_live`, `Env.set_time_to_live` -> `set_time_to_live`
-  - `Client.fork`, `Env.fork` -> `fork`
-  - `Client.set_egress_policy`, `Env.set_egress_policy` -> `set_egress_policy`
-  - `Client.get_egress_policy`, `Env.egress_policy` -> `egress_policy`
-  - `Client.check_egress`, `Env.check_egress` -> `check_egress`
+  - `Client.get`, `Env.info` -> `get_environment`
+  - `Client.suspend`, `Env.suspend` -> `suspend_environment`
+  - `Client.set_time_to_live`, `Env.set_time_to_live` -> `set_environment_time_to_live`
+  - `Client.fork`, `Env.fork` -> `fork_environment`
+  - `Client.set_egress_policy`, `Env.set_egress_policy` -> `set_environment_egress_policy`
+  - `Client.get_egress_policy`, `Env.egress_policy` -> `get_environment_egress_policy`
+  - `Client.check_egress`, `Env.check_egress` -> `check_environment_egress`
   - `SandboxHandle.exec`, `SandboxHandle.exec_async` -> `exec`
   - `SandboxHandle.read_file_bytes`, `SandboxHandle.read_file_bytes_async`, `Env.read_file`,
     `Env.read_file_bytes` -> `read_file`
   - `SandboxHandle.write_file`, `SandboxHandle.write_file_async`, `Env.write_file` -> `write_file`
-  - `Env.shell` -> `shell`, `Env.start_process` -> `start_process`, `Env.info` -> `info`,
-    `Env.suspend` -> `suspend`.
+  - `Env.shell` -> `shell`
+  - `Env.start_process` -> `start_process`
 
-  Nested calls (for example `SandboxFleet.acquire` invoking `Client.create`) can each increment
-  their own `operation`. Calling `exec` with `check=False` that returns an `ExecResult` (non-zero
-  exit or `timed_out=True`) without raising records no fault.
+  One failure produces at most one increment per `operation` value. Nested calls with distinct
+  `operation` values (for example `SandboxFleet.acquire` invoking `Client.create`) increment each
+  distinct `operation` once, whereas thin `Env` wrappers delegating to `Client` with the same
+  `operation` (for example `Env.fork` invoking `Client.fork`) increment that `operation` once only.
+  Calling `exec` with `check=False` that returns an `ExecResult` (non-zero exit or `timed_out=True`)
+  without raising records no fault.
 
 - 25.3: On both `ate_env_fleet_faults_total` and `ate_env_client_faults_total`, `(tier, category)`
   stays strictly inside the thirteen permitted Go pairs (`AC-23.2`). Free-form error text never
@@ -677,12 +683,12 @@ Conventions:
   `ate_env_fleet.acquire` and `ate_env_fleet.process` spans during `fleet.run()`, client spans
   nested inside `fleet.run()`, and direct-caller spans (`ate_env_fleet.acquire`,
   `ate_env_client.acquire`, `ate_env_client.create_environment`, `ate_env_client.get_environment`,
-  `ate_env_client.suspend_environment`, `ate_env_client.set_time_to_live`, `ate_env_client.fork`,
-  `ate_env_client.set_egress_policy`, `ate_env_client.get_egress_policy`,
-  `ate_env_client.check_egress`, `ate_env_client.exec`, `ate_env_client.read_file`,
-  `ate_env_client.write_file`, `ate_env_client.shell`, `ate_env_client.start_process`, and
-  mid-episode `Env` spans). `ate_env.fault.*` is a Python-only span attribute difference under
-  `AC-17.2`, recorded in [decisions.md](./decisions.md).
+  `ate_env_client.suspend_environment`, `ate_env_client.set_environment_time_to_live`,
+  `ate_env_client.fork_environment`, `ate_env_client.set_environment_egress_policy`,
+  `ate_env_client.get_environment_egress_policy`, `ate_env_client.check_environment_egress`,
+  `ate_env_client.exec`, `ate_env_client.read_file`, `ate_env_client.write_file`,
+  `ate_env_client.shell`, and `ate_env_client.start_process`). `ate_env.fault.*` is a Python-only
+  span attribute difference under `AC-17.2`, recorded in [decisions.md](./decisions.md).
 - Command:
   `pytest clients/python/tests/test_observability.py clients/python/tests/test_telemetry_metrics.py clients/python/tests/test_telemetry_tracing.py -k fault`
   in `$VENV_FULL`.
