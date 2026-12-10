@@ -7,6 +7,38 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- Environment labels and `label_selector` behind `--environment-store=configmaps`:
+  `CreateEnvironmentRequest.labels` attaches up to 32 immutable labels (1–63
+  byte printable ASCII keys, <= 256 byte valid UTF-8 values), returned on
+  `Environment.labels` by `CreateEnvironment`, `GetEnvironment`,
+  `ListEnvironments`, and `SetEnvironmentTimeToLive` (and preserved across
+  deadline updates). `ListEnvironmentsRequest.label_selector` filters by exact
+  key/value match in ascending environment ID order with ID-based `page_token` /
+  `next_page_token`, skips missing or UID-mismatched orphans, and applies
+  `statuses` afterwards. `GetServerInfo` lists `labels` alongside
+  `time_to_live` when the store is on; without it, setting `labels` or
+  `label_selector` fails with `FailedPrecondition`. Includes Go client (`Labels`,
+  `LabelSelector`) and Python client (`labels`, `label_selector`,
+  `EnvironmentInfo.labels`) support
+  (docs/plans/ate-env-api/environment-metadata.md, EM-1, EM-3, EM-4, EM-5, EM-8,
+  #29).
+- `ate-env manifest --network-policy` adds a NetworkPolicy, `ate-env-api`,
+  that admits only the flows its flags turn on: the API port from any source,
+  or with `--network-policy-ingress-namespaces` from the non-worker pods of
+  those namespaces; `--metrics-port` from any source; egress to
+  `ate-api-server` on 443, the router's `https` and `connect-tls` ports, DNS on
+  port 53, the Kubernetes API addresses of `--network-policy-kube-api` (required
+  with `--environment-metadata`), and the `--otlp-endpoint` port with
+  `--enable-tracing`. It fails with `--api-router-tls=false` and with an
+  `--otlp-endpoint` that names no port or that the trace exporter would ignore.
+  Off by default, and effective only where the network plugin enforces
+  NetworkPolicy (docs/plans/manifest-hardening, MH-6 to MH-12, MH-15).
+- Python fleet: `LookaheadWarmer(fleet, egress_policy=P)` sizes only the
+  image pools of `P` and counts only the acquires of those pools. With
+  `egress_policy=None` or omitted it sizes and counts the pools of
+  `FleetConfig.egress_policy` when the fleet has one, or of tasks without a
+  policy otherwise. A trainer with several policies runs at most one warmer
+  for each policy key (docs/plans/fleet-sdk/egress-policy.md, FL-33).
 - `ate-env manifest --default-egress-policy-file` deploys `ate-env-api` with
   a default egress policy. It reads a local file, checks it as `ate-env-api`
   does at start, and renders it into a ConfigMap that the Deployment mounts
@@ -33,6 +65,24 @@ user needs to know across them.
 - `ate-env-api` closes a connection that does not finish the TLS handshake,
   or send the headers of an HTTP/1.1 request, within 10 s, in TLS and in
   plaintext. Streams have no time limit after their headers (CA-1).
+- `ate-env manifest --api-tls` picks the serving certificate of
+  `ate-env-api`. `podcert` projects a servicedns PodCertificate (it needs
+  `--api-router-tls`), and `secret` mounts the `kubernetes.io/tls` Secret of
+  `--api-tls-secret`. Both mount it read-only, pass `-tls-cert-file` and
+  `-tls-key-file`, and switch the readiness probe to HTTPS. The default is
+  `off` (docs/plans/caller-auth, CA-16).
+- Harbor provider: `--ek dynamic_network_policy=true` declares Harbor's
+  `dynamic_network_policy`, so the network policy can change between the agent
+  and verifier phases of one environment. `start` then needs a server that
+  lists `egress_policy_wait`. Each change writes the mapped policy with
+  `set_egress_policy(..., wait=True)` and checks the added hostnames with
+  `check_egress`, both under `network_policy_timeout_sec` (default 30). A
+  change that removes a host, or follows another within about 15 seconds,
+  takes about 15 seconds. Connections opened before a change stay open. After
+  a failed change, `exec` and the uploads fail with its error until a later
+  change succeeds, so a verifier after a failed change back to the baseline
+  gets no reward. A `public` phase on a `no-network` or `allowlist`
+  baseline needs `public_policy=allow-all` (docs/plans/harbor, HB-41 to HB-46).
 - `GetEnvironmentEgressPolicy` returns `matches_server_default`: true when
   the environment's policy allows what the server's default egress policy
   allows now. The two are compared as sets of protocol, hostname and port,
@@ -42,12 +92,41 @@ user needs to know across them.
   for an environment created under a default that the operator changed since.
   False on a server with no default. The Go and Python clients do not return
   it yet (docs/plans/egress-policy/default-policy.md).
+- Python fleet: `FleetConfig.egress_policy` is the egress policy of every
+  task without its own `Task.egress_policy`, on `SandboxFleet` and
+  `AsyncSandboxFleet`. Such a task is created with it and claims from and
+  recycles to its pools, `plan()` and the strategies count it there, and the
+  pool calls without `egress_policy=` act on those pools. It overrides the
+  server's default policy, and a task's own policy overrides it. The config
+  keeps the policy's canonical form. It also takes a dict in the protobuf
+  JSON of an `EgressPolicy` (the format of `--default-egress-policy-file`),
+  and `to_dict()` writes the policy in that format, so the config round-trips
+  through JSON. Any other value, or a rule with two protocols, raises
+  `ValidationError`. Unset, nothing changes
+  (docs/plans/fleet-sdk/egress-policy.md, FL-27, FL-31, FL-35).
+- Python fleet: warm pools per egress policy. The Substrate driver keys its
+  pools by template, image and policy key, and a warm create sends the
+  policy. `plan()` has one `PlanEntry` per image and policy key, with a new
+  `egress_policy` field, and `setup()` warms each with its policy.
+  `warm_images`, `warm_image`, `set_pool_replicas`, `unwarm_image`,
+  `pool_size` and `acquired_count` take `egress_policy=`, and
+  `FleetPlan.for_image` takes it too. Without it they act on the pool of tasks
+  without a policy. A claim takes only from the pool of its task's policy, a
+  recycle returns the sandbox to that pool, and `wait_pools_ready` waits for
+  each pool of an image. `plan().entries` can hold an image once per policy.
+  After `SandboxHandle.set_egress_policy`, a recycle deletes the sandbox. The
+  `sliding` and `pipelined` strategies warm each window's pools per policy,
+  sized together and in parallel (up to `warm_parallelism` pools at once),
+  through `warm_images`. Each different policy is a pool with at least one
+  replica, which `max_concurrent` does not limit. Four changes of current
+  behavior are under Changed. `BackendDriver.warm_pool`, `resize_pool`,
+  `unwarm_pool` and `pool_size` take an `egress_policy` keyword, which the
+  fleet passes only for a pool with a policy
+  (docs/plans/fleet-sdk/egress-policy.md, FL-22 to FL-29, FL-34, FL-35).
 - Python fleet: `Task.egress_policy` is sent as the `egress_policy` of the
-  task's create, on `SandboxFleet` and `AsyncSandboxFleet`. A task with a
-  policy is always cold-created, since the warm pools hold sandboxes created
-  without one, and a recycle deletes its sandbox. A rule with more than one
-  protocol raises `ValueError` at acquire, before the task's create. Tasks
-  without a policy create as before
+  task's create, on `SandboxFleet` and `AsyncSandboxFleet`. A rule with more
+  than one protocol raises `ValueError` at acquire, before the task's create.
+  Tasks without a policy create as before
   (docs/plans/fleet-sdk/egress-policy.md, FL-20, FL-21).
 - Go client: `ClientOptions.MetricsRegisterer` also registers the Python
   client's `ate_env_client_ttfi_seconds`, `ate_env_client_grade_seconds`,
@@ -104,8 +183,20 @@ user needs to know across them.
   and 443 to every host for both; unset, the first gets no egress and the
   second is refused.
   IP addresses, CIDR blocks, deny entries other than `ALL_TRAFFIC` and the
-  other `network` keys stay refused, and `update_network` stays refused (see
-  `integrations/e2b/README.md`, E2B-38 to E2B-45).
+  other `network` keys stay refused (see `integrations/e2b/README.md`, E2B-38
+  to E2B-45).
+- E2B classes: `update_network` replaces the environment's egress policy, in
+  the instance form and the class form of `Sandbox` and `AsyncSandbox`. Its
+  dict maps as the arguments of `create` do, with `allow_internet_access` as a
+  key. It calls `SetEnvironmentEgressPolicy` with `wait_for_enforcement` and
+  returns once the change is enforced, so it needs a server that lists
+  `egress_policy_wait`. `request_timeout` (60 s by default) is the deadline of
+  the wait; a wait that ends first raises `TimeoutException` with the
+  server's message, and the policy is written only when that message says so.
+  An allow-all update (`{}`, empty lists, or `allow_internet_access=True`)
+  needs `SUBSTRATE_ENV_E2B_INTERNET_ACCESS=allow-all` on a server without a
+  default. An explicit `*` in `allow_out` needs no setting. It does not wake a paused sandbox, and open
+  connections stay open (`integrations/e2b/README.md`, E2B-46 to E2B-50).
 - Harbor provider: `network_mode` `no-network` and `allowlist` run on
   ate-env. `start` writes the policy on the create: `no-network` denies all
   egress, and `allowlist` allows TLS on port 443 (passthrough on the SNI) and
@@ -197,6 +288,29 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- `ate-env manifest` (breaking for an older `--api-image`): the generated
+  Deployment passes `-insecure-plaintext` to `ate-env-api` unless `--api-tls` is
+  `podcert` or `secret`, and `--insecure-no-auth` also passes
+  `-insecure-no-auth`. Both silence the start warnings. An `ate-env-api` image
+  older than this release exits at start on the unknown flag (CA-16).
+- R2E-Gym adapter (breaking): `fresh_eval_env` acquires the grading
+  environment with a deny-all egress policy, `EgressPolicy()`, whatever the
+  task's policy. It takes an `egress_policy` keyword: `egress_policy=P` grades
+  with `P`, and `egress_policy=None` acquires the task as it is, as before.
+  Because the default grade now sends a policy on create, it needs an
+  `ate-env-api` server that lists the feature `egress_policy` (an older server
+  refuses the create and the acquire raises `SandboxStartError`) and a custom
+  `BackendDriver` whose `acquire` accepts the `egress_policy` keyword
+  (`egress_policy=None` avoids both). When the image's deny-all pool is empty,
+  the acquire is a cold create: warm the pool with
+  `fleet.warm_image(image, egress_policy=EgressPolicy())`, or, for a trainer
+  that uses `LookaheadWarmer`, run a second
+  `LookaheadWarmer(fleet, egress_policy=EgressPolicy())` and exclude grades
+  from the first warmer's demand. When `FleetConfig.egress_policy` is
+  `EgressPolicy()` (deny-all), `LookaheadWarmer(fleet)` and
+  `LookaheadWarmer(fleet, egress_policy=EgressPolicy())` share one pool key,
+  so such a fleet uses a single warmer whose demand includes grades
+  (docs/plans/fleet-sdk/egress-policy.md, FL-32).
 - `ate-env manifest` and `ate-env manifest reporter` (breaking for images
   that run as root): the `ate-env-api` and `ate-env-reporter` pods run with
   `runAsNonRoot`, the `RuntimeDefault` seccomp profile, a read-only root
@@ -206,6 +320,19 @@ user needs to know across them.
   name fails at container create. The README's "Upgrading a live deployment"
   keeps your own Deployment changes with a kustomize patch or a
   `kubectl patch` of the context alone (MH-1 to MH-5).
+- Python fleet, with the warm pools per egress policy above
+  (docs/plans/fleet-sdk/egress-policy.md, FL-24 to FL-26, FL-29):
+  `PoolReadiness.ready` from `wait_pools_ready` caps each pool's count at that
+  pool's target, also for an image with one pool, where it reported the whole
+  pool before. `acquired_count(image)`, `pool_size(image)` and
+  `FleetPlan.for_image(image)` without `egress_policy=` count only the tasks
+  without a policy. A create that sends a policy and that the server refuses
+  with `InvalidArgumentError` raises `SandboxStartError` at once: the acquire
+  after one create, and the warm fill without starting more creates. A create
+  without a policy keeps its retries. `plan()`, `setup()` and the strategy
+  windows count each task by its `image` and `egress_policy` as `load_tasks`
+  or `add_tasks` read them. They used to read `image` at each call:
+  after a change to a loaded task, call `load_tasks` again.
 - Harbor provider (breaking): a `public` task gets the server's default
   egress policy. On an `ate-env-api` that does not list the feature
   `default_egress_policy`, `start` now fails before the image build and the

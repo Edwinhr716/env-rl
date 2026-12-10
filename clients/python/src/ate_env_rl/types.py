@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import enum
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
@@ -165,6 +165,10 @@ class EnvironmentInfo:
     # when the environment has no deadline, or the server runs without the
     # environment store.
     expire_time: datetime | None = None
+    # Caller-supplied labels for the environment; {} when none were set or the
+    # server runs without the environment store. Left out of the hash so
+    # EnvironmentInfo stays hashable.
+    labels: Mapping[str, str] = field(default_factory=dict, hash=False)
 
 
 @dataclass(frozen=True)
@@ -340,11 +344,14 @@ class GoldenSnapshotState(enum.IntEnum):
 
 @dataclass(frozen=True)
 class PoolReadiness:
-    """One image's warm pool in ``wait_pools_ready()`` (FL-15).
+    """One image's warm pools in ``wait_pools_ready()`` (FL-15, FL-26).
 
-    ``ready`` is the idle warm sandboxes the backend reports for the pool
-    (None when the backend cannot tell), ``target`` the replicas that the
-    last ``warm_images``, ``warm_image`` or ``set_pool_replicas`` asked for.
+    ``target`` sums the replicas that the last ``warm_images``,
+    ``warm_image`` or ``set_pool_replicas`` asked for per pool (an egress
+    policy) of the image. ``ready`` sums the idle warm sandboxes the backend
+    reports per pool, each capped at its pool's target, so a surplus in one
+    pool does not hide a short one. It is None when the backend cannot tell
+    for a pool.
     """
 
     ready: int | None
@@ -545,6 +552,7 @@ def _environment_info_from_pb(pb: env_pb2.Environment) -> EnvironmentInfo:
         expire_time=(
             pb.expire_time.ToDatetime(tzinfo=timezone.utc) if pb.HasField("expire_time") else None
         ),
+        labels=dict(pb.labels),
     )
 
 
@@ -629,6 +637,31 @@ def _egress_policy_key(policy: EgressPolicy | None) -> EgressPolicy | None:
             member_pb.ports.numbers[:] = sorted(member_pb.ports.numbers)
     rules = sorted(pb.rules, key=lambda r: r.SerializeToString(deterministic=True))
     return _egress_policy_from_pb(env_pb2.EgressPolicy(rules=rules))
+
+
+def _task_pools(
+    tasks: Iterable[Any], default: EgressPolicy | None = None
+) -> list[tuple[str, EgressPolicy | None]]:
+    """The pool (image, effective policy key) of each task, in task order.
+
+    ``default`` is the key of a task without its own policy: the fleet's
+    ``FleetConfig.egress_policy``, which the config keeps in canonical form
+    (FL-31). The key of each policy object is built once per call: tasks that
+    share one object (the usual shape of a trainer with one policy) cost one
+    key.
+    """
+    keys: dict[int, EgressPolicy | None] = {}
+    out = []
+    for t in tasks:
+        policy = t.egress_policy
+        if policy is None:
+            key = default
+        elif id(policy) in keys:
+            key = keys[id(policy)]
+        else:
+            key = keys[id(policy)] = _egress_policy_key(policy)
+        out.append((t.image, key))
+    return out
 
 
 def _egress_policy_update_from_pb(
@@ -748,11 +781,13 @@ class Task:
             as rootfs_image to derive a template on the fly.
         metadata: Optional dictionary of arbitrary task metadata.
         template: Optional explicit ActorTemplate name override.
-        egress_policy: Optional egress policy that a cold create sends as
-            ``CreateEnvironment``'s ``egress_policy`` (FL-20). None sends no
-            policy: the server applies its default, or Substrate denies all
-            egress. A task with a policy is always cold-created, and a
-            recycle deletes its sandbox.
+        egress_policy: Optional egress policy that a create sends as
+            ``CreateEnvironment``'s ``egress_policy`` (FL-20). None sends
+            ``FleetConfig.egress_policy`` when the fleet sets one (FL-31),
+            else no policy: the server applies its default, or Substrate
+            denies all egress. The task claims warm sandboxes only from the
+            pool of its policy's key, and a recycle returns its sandbox to
+            that pool (FL-23, FL-27).
     """
     id: str
     image: str
@@ -837,26 +872,48 @@ class RawSandboxInstance:
     rootfs_image: str | None = None
     # The egress policy of the create, None for a create without one (FL-20).
     egress_policy: EgressPolicy | None = None
+    # The key of egress_policy, computed once here: a recycle pools the
+    # sandbox by this key, not by a key computed again from a policy object
+    # whose lists the caller can change after the create (FL-27). The
+    # Substrate driver's acquire sets it to the key it computed before its
+    # RPC, so a change during the RPC does not move the sandbox either.
+    egress_policy_key: EgressPolicy | None = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        self.egress_policy_key = _egress_policy_key(self.egress_policy)
 
 
 @dataclass
 class PlanEntry:
-    """One environment's calculated provisioning plan."""
+    """One pool's calculated provisioning plan: an image and an egress policy key.
+
+    ``egress_policy`` is the effective policy of the entry's tasks: a task's
+    own, else ``FleetConfig.egress_policy``, else None (FL-24, FL-31).
+    """
     image: str
     template_id: str
     replicas: int
     tasks: int
     rootfs_image: str | None = None
+    egress_policy: EgressPolicy | None = None
 
 
 class FleetPlan:
-    """The complete provisioning plan computed by SandboxFleet.plan()."""
-    def __init__(self, entries: list[PlanEntry]):
-        self.entries = entries
-        self._by_image = {e.image: e for e in entries}
+    """The complete provisioning plan computed by SandboxFleet.plan().
 
-    def for_image(self, image: str) -> PlanEntry | None:
-        return self._by_image.get(image)
+    ``default_egress_policy`` is the fleet's ``FleetConfig.egress_policy``.
+    """
+    def __init__(self, entries: list[PlanEntry], default_egress_policy: EgressPolicy | None = None):
+        self.entries = entries
+        self._default_key = _egress_policy_key(default_egress_policy)
+        self._by_pool = {(e.image, _egress_policy_key(e.egress_policy)): e for e in entries}
+
+    def for_image(self, image: str, *, egress_policy: EgressPolicy | None = None) -> PlanEntry | None:
+        """The entry of ``image`` and ``egress_policy``'s key; None means the
+        fleet's default policy, or the tasks without a policy when the fleet
+        has none (FL-31)."""
+        key = self._default_key if egress_policy is None else _egress_policy_key(egress_policy)
+        return self._by_pool.get((image, key))
 
     @property
     def total_replicas(self) -> int:

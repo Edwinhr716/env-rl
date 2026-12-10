@@ -27,7 +27,7 @@ from .handle import SandboxHandle
 from .observability import null_observer, repo_family
 from .telemetry.metrics import status_of
 from .telemetry.trace_recorder import current_slot_wait_s, task_context
-from .types import Task
+from .types import EgressPolicy, Task, _egress_policy_key, _task_pools
 
 logger = logging.getLogger("ate_env_rl.strategies")
 
@@ -130,6 +130,86 @@ def _torn_down(fleet: Any, teardown: bool) -> Iterator[None]:
         fleet.teardown()
 
 
+def _window_pools(fleet: Any, tasks: list[Task]) -> list[tuple[str, EgressPolicy | None]]:
+    """The pools of a window's tasks, in task order: one (image, policy) per
+    image and effective policy key, with the effective policy of its first
+    task: its own, else the fleet's default (FL-31, FL-34)."""
+    default = fleet.config.egress_policy
+    pools: dict[tuple[str, EgressPolicy | None], EgressPolicy | None] = {}
+    for t, pool in zip(tasks, _task_pools(tasks, default)):
+        pools.setdefault(pool, default if t.egress_policy is None else t.egress_policy)
+    return [(img, policy) for (img, _key), policy in pools.items()]
+
+
+def _warm_window(fleet: Any, tasks: list[Task]) -> None:
+    """Warm the pool of each image and policy among a window's tasks, sized
+    together, through the public ``fleet.warm_images`` (FL-34).
+
+    A window of one policy key makes the one ``warm_images(images)`` call it
+    made before pools per policy, so a caller that wraps ``warm_images`` (as
+    the agent-sandbox-rl window test does) still sees every window. A window
+    of several keys sizes its pools together, as one window of one key is
+    sized, and makes one ``warm_images`` call per policy and replica count.
+    Those calls run in parallel, with at most ``warm_parallelism`` pools
+    warming at once, and the first error is raised after every call returned.
+    """
+    pools = _window_pools(fleet, tasks)
+    by_policy: dict[Any, tuple[EgressPolicy | None, list[str]]] = {}
+    for img, policy in pools:
+        by_policy.setdefault(_egress_policy_key(policy), (policy, []))[1].append(img)
+    if len(by_policy) == 1:
+        [(policy, images)] = by_policy.values()
+        _warm_images(fleet, images, policy)
+        return
+    sized = fleet._size_pools(
+        fleet._pool_counts()[0], [(img, _egress_policy_key(p)) for img, p in pools]
+    )
+    groups: dict[tuple[Any, int], tuple[EgressPolicy | None, list[str]]] = {}
+    for img, policy in pools:
+        key = _egress_policy_key(policy)
+        groups.setdefault((key, sized[(img, key)]), (policy, []))[1].append(img)
+    calls = [(policy, images, replicas) for (_key, replicas), (policy, images) in groups.items()]
+    # Each warm_images call warms up to warm_parallelism images at once, so
+    # the calls that run together stay within warm_parallelism pools.
+    parallelism = fleet.config.warm_parallelism
+    per_call = max(min(parallelism, len(images)) for _, images, _ in calls)
+    workers = max(1, min(len(calls), parallelism // per_call))
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ate-env-window") as ex:
+        # A copy of the caller's context, so each warm span nests under it.
+        futures = [
+            ex.submit(contextvars.copy_context().run, _warm_images, fleet, images, policy, replicas)
+            for policy, images, replicas in calls
+        ]
+        errors = [e for e in (f.exception() for f in futures) if e is not None]
+    if errors:
+        if len(errors) > 1:
+            logger.warning("%d of %d warm calls of a window failed; raising the first",
+                           len(errors), len(calls))
+        raise errors[0]
+
+
+def _warm_images(
+    fleet: Any, images: list[str], policy: EgressPolicy | None, replicas: int | None = None
+) -> None:
+    """``fleet.warm_images`` with ``egress_policy`` only when there is one, so
+    a fleet whose ``warm_images`` has no such keyword keeps working."""
+    kwargs: dict[str, Any] = {"wait": True}
+    if replicas is not None:
+        kwargs["replicas"] = replicas
+    if policy is not None:
+        kwargs["egress_policy"] = policy
+    fleet.warm_images(images, **kwargs)
+
+
+def _unwarm_window(fleet: Any, tasks: list[Task]) -> None:
+    """Drain the pool of each image and policy among a window's tasks."""
+    for img, policy in _window_pools(fleet, tasks):
+        if policy is None:
+            fleet.unwarm_image(img)
+        else:
+            fleet.unwarm_image(img, egress_policy=policy)
+
+
 def run_none(
     fleet: Any,
     process_fn: Callable[[Task, SandboxHandle], Any],
@@ -177,9 +257,9 @@ def run_sliding(
     with _torn_down(fleet, teardown):
         for start in range(0, len(images), window):
             batch = images[start : start + window]
-            fleet.warm_images(batch, wait=True)
             batch_pairs = [(i, t) for img in batch for (i, t) in by_image[img]]
             batch_tasks = [t for _i, t in batch_pairs]
+            _warm_window(fleet, batch_tasks)
 
             logger.info(
                 "Sliding window [%d..%d): %d image(s), %d task(s)",
@@ -192,8 +272,7 @@ def run_sliding(
             for (orig_idx, _t), r in zip(batch_pairs, batch_results):
                 results[orig_idx] = r
 
-            for img in batch:
-                fleet.unwarm_image(img)
+            _unwarm_window(fleet, batch_tasks)
 
     return results
 
@@ -222,18 +301,19 @@ def run_pipelined(
 
     results: list[Any] = [None] * len(tasks)
     batches = [images[s:s + window] for s in range(0, len(images), window)]
+    batch_tasks_of = [[t for img in batch for (_i, t) in by_image[img]] for batch in batches]
 
     prefetch_executor = ThreadPoolExecutor(max_workers=1)
     with _torn_down(fleet, teardown):
         try:
             if batches:
-                fleet.warm_images(batches[0], wait=True)
+                _warm_window(fleet, batch_tasks_of[0])
 
             for n, batch in enumerate(batches):
                 # Asynchronously prefetch window N+1
                 nxt_future = (
                     prefetch_executor.submit(
-                        contextvars.copy_context().run, fleet.warm_images, batches[n + 1], wait=True
+                        contextvars.copy_context().run, _warm_window, fleet, batch_tasks_of[n + 1]
                     )
                     if n + 1 < len(batches)
                     else None
@@ -254,8 +334,7 @@ def run_pipelined(
                     results[orig_idx] = r
 
                 # Unwarm batch N before awaiting next batch to maintain <= 2 windows bound
-                for img in batch:
-                    fleet.unwarm_image(img)
+                _unwarm_window(fleet, batch_tasks)
 
                 if nxt_future is not None:
                     nxt_future.result()

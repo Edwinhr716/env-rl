@@ -73,6 +73,21 @@ const (
 	routerTrustBundlePath      = "/run/servicedns-ca/trust-bundle.pem"
 )
 
+// Values of --api-tls: where ate-env-api's serving certificate comes from.
+const (
+	apiTLSOff     = "off"
+	apiTLSPodcert = "podcert"
+	apiTLSSecret  = "secret"
+)
+
+// Where the API deployment mounts its serving certificate: the servicedns
+// credential bundle with --api-tls=podcert, the kubernetes.io/tls Secret with
+// --api-tls=secret.
+const (
+	apiTLSCredentialBundlePath = "/run/servicedns.podcert.ate.dev/credential-bundle.pem"
+	apiTLSSecretMountPath      = "/var/run/secrets/ate-env-tls"
+)
+
 // servicednsTrustBundle returns the mount and the volume that project the
 // servicedns trust bundle at routerTrustBundlePath. The bundle signs the
 // router's and ate-api-server's serving certificates, and the kubelet
@@ -219,6 +234,10 @@ type manifestConfig struct {
 	// the only ones Substrate serves since v0.6.0. Off only for the test
 	// fakes, which serve the plaintext listeners.
 	routerTLS bool
+	// apiTLS is --api-tls: off, podcert or secret. apiTLSSecret names the
+	// kubernetes.io/tls Secret of --api-tls=secret.
+	apiTLS       string
+	apiTLSSecret string
 
 	// Telemetry of ate-env-api. enableTracing renders --enable-tracing;
 	// otlpEndpoint and otlpInsecure set OTEL_EXPORTER_OTLP_ENDPOINT and
@@ -235,6 +254,18 @@ type manifestConfig struct {
 	// that scrapes the metrics port every podMonitoringInterval; it needs
 	// metricsPort.
 	podMonitoring bool
+
+	// networkPolicy adds the NetworkPolicy of ate-env-api
+	// (docs/plans/manifest-hardening). networkPolicyIngressNamespaces
+	// narrows its API port to those namespaces. networkPolicyKubeAPIValues
+	// are the --network-policy-kube-api values, parsed into
+	// networkPolicyKubeAPI, and otlpPort is the port of otlpEndpoint, both
+	// set by validateNetworkPolicy.
+	networkPolicy                  bool
+	networkPolicyIngressNamespaces []string
+	networkPolicyKubeAPIValues     []string
+	networkPolicyKubeAPI           []kubeAPIPeer
+	otlpPort                       int32
 }
 
 // podMonitoringInterval is the scrape interval of the PodMonitoring, the
@@ -371,6 +402,29 @@ func (c *manifestConfig) resolveAuth(secretChanged bool) error {
 	c.authTokenSecret = strings.TrimSpace(c.authTokenSecret)
 	if c.authTokenSecret == "" {
 		return errors.New("--auth-token-secret is empty; pass --insecure-no-auth to deploy ate-env-api without a caller token")
+	}
+	return nil
+}
+
+// validateAPITLS checks --api-tls and --api-tls-secret.
+func (c *manifestConfig) validateAPITLS() error {
+	c.apiTLSSecret = strings.TrimSpace(c.apiTLSSecret)
+	switch c.apiTLS {
+	case apiTLSOff:
+	case apiTLSPodcert:
+		if !c.routerTLS {
+			return errors.New("--api-tls=podcert needs --api-router-tls: both use the podcert signers of Substrate")
+		}
+	case apiTLSSecret:
+		if c.apiTLSSecret == "" {
+			return errors.New("--api-tls=secret needs --api-tls-secret, the kubernetes.io/tls Secret to serve")
+		}
+		return nil
+	default:
+		return fmt.Errorf("--api-tls %q: want off, podcert or secret", c.apiTLS)
+	}
+	if c.apiTLSSecret != "" {
+		return fmt.Errorf("--api-tls-secret needs --api-tls=secret, got --api-tls=%s", c.apiTLS)
 	}
 	return nil
 }
@@ -687,6 +741,9 @@ namespace this manifest creates, with
 "ate-env manifest auth-secret | kubectl create -f -"; ate-env-api starts when
 the Secret exists. --insecure-no-auth deploys without the token.
 
+ate-env-api serves plaintext unless --api-tls is podcert or secret. Both
+serve TLS on --api-port, and the readiness probe uses HTTPS.
+
 To generate the Substrate ActorTemplate manifest (for kubectl-ate), use
 the "template" subcommand: ate-env manifest template. To render WorkerPool
 manifests alone (for example, additional node pools), use:
@@ -699,10 +756,16 @@ ate-env manifest workerpool`,
 			if err := mCfg.validateTelemetry(); err != nil {
 				return err
 			}
+			if err := mCfg.validateAPITLS(); err != nil {
+				return err
+			}
 			if err := mCfg.resolveWorkerPools(cmd, nodeSelector); err != nil {
 				return err
 			}
 			if err := mCfg.resolveImages(); err != nil {
+				return err
+			}
+			if err := mCfg.validateNetworkPolicy(cmd.Flags().Changed); err != nil {
 				return err
 			}
 			mCfg.egressPolicyCacheTTLSet = cmd.Flags().Changed("egress-policy-cache-ttl")
@@ -735,6 +798,9 @@ ate-env manifest workerpool`,
 				fmt.Fprintf(cmd.ErrOrStderr(), "note: ate-env-api presents %s to the atenet router; install Substrate with that ID in the router's ingress allow-list (ate-setup: ATE_INGRESS_ALLOWED_SPIFFE_IDS)\n",
 					routertls.SPIFFEID(mCfg.namespace, apiName))
 			}
+			if mCfg.networkPolicy {
+				fmt.Fprint(cmd.ErrOrStderr(), networkPolicyNote)
+			}
 			return nil
 		},
 	}
@@ -747,7 +813,9 @@ ate-env manifest workerpool`,
 	cmd.Flags().Int32Var(&mCfg.apiReplicas, "api-replicas", 1, "number of API service replicas")
 	cmd.Flags().Int32Var(&mCfg.apiPort, "api-port", 7777, "port the ate-env-api service listens on")
 	cmd.Flags().StringVar(&mCfg.authTokenSecret, "auth-token-secret", defaultAuthTokenSecret, "Kubernetes Secret (key 'token') mounted into ate-env-api; its value is the bearer token ate-env-api requires from callers. Create it with 'ate-env manifest auth-secret'")
-	cmd.Flags().BoolVar(&mCfg.insecureNoAuth, "insecure-no-auth", false, "deploy ate-env-api without a caller token: anyone who can reach its Service can create environments, run commands in them and reach their ports")
+	cmd.Flags().BoolVar(&mCfg.insecureNoAuth, "insecure-no-auth", false, "deploy ate-env-api without a caller token, and pass it -insecure-no-auth: anyone who can reach its Service can create environments, run commands in them and reach their ports")
+	cmd.Flags().StringVar(&mCfg.apiTLS, "api-tls", apiTLSOff, "where ate-env-api's serving certificate comes from: podcert projects a servicedns.podcert.ate.dev/identity certificate for <service>.<namespace>.svc (needs --api-router-tls), secret mounts the kubernetes.io/tls Secret of --api-tls-secret (cert-manager writes one), and off serves plaintext and passes -insecure-plaintext. With podcert or secret, clients must dial TLS and the readiness probe uses HTTPS")
+	cmd.Flags().StringVar(&mCfg.apiTLSSecret, "api-tls-secret", "", "kubernetes.io/tls Secret in --namespace whose tls.crt and tls.key ate-env-api serves with --api-tls=secret; ate-env-api reloads them when the kubelet updates the mounted files")
 	cmd.Flags().StringVar(&mCfg.listAtespaces, "list-environments-atespaces", "", "comma-separated atespaces whose environments ate-env-api's ListEnvironments returns, or * for any (defaults to ate-env)")
 	cmd.Flags().DurationVar(&mCfg.egressPolicyCacheTTL, "egress-policy-cache-ttl", 0, "render ate-env-api's --egress-policy-cache-ttl: the TTL of the egress gateway's policy cache (Substrate's --egress-policy-cache-ttl), which the wait of SetEnvironmentEgressPolicy uses. Unset leaves the server's default, 10s, Substrate's default")
 	cmd.Flags().StringVar(&defaultEgressPolicyFile, "default-egress-policy-file", "", "local file with the default egress policy of ate-env-api, as the protobuf JSON of an EgressPolicy: the policy of each environment created without egress_policy. The manifest carries the file in a ConfigMap, mounts it into ate-env-api and passes it as --default-egress-policy-file; a changed file restarts the Deployment when the manifest is applied. A file that ate-env-api would refuse, or one larger than a ConfigMap holds (1 MiB), is an error. A file larger than about 256 KiB needs 'kubectl apply --server-side', because client-side apply copies the ConfigMap into an annotation limited to 256 KiB. The policy applies to every such environment in every atespace, and the code in an environment can send data to each host the policy allows: name the hosts tasks install from, and avoid *. Limits: docs/security/threat-model.md")
@@ -765,6 +833,9 @@ ate-env manifest workerpool`,
 	cmd.Flags().BoolVar(&mCfg.otlpInsecure, "otlp-insecure", false, "set OTEL_EXPORTER_OTLP_INSECURE=true: talk to the collector in plaintext")
 	cmd.Flags().Int32Var(&mCfg.metricsPort, "metrics-port", 0, "port ate-env-api serves Prometheus metrics on (--metrics-listen-addr), exposed on the container and the Service as \"metrics\" with prometheus.io scrape annotations; 0 leaves metrics off. The metrics listener has no authentication and no Host check")
 	cmd.Flags().BoolVar(&mCfg.podMonitoring, "pod-monitoring", false, "add a PodMonitoring (monitoring.googleapis.com/v1) that has Google Cloud Managed Service for Prometheus scrape the metrics port every "+podMonitoringInterval+"; needs --metrics-port and Managed Prometheus on the cluster. The pod keeps its prometheus.io annotations, so a cluster that also runs an annotation-based scraper scrapes the port twice")
+	cmd.Flags().BoolVar(&mCfg.networkPolicy, "network-policy", false, "add a NetworkPolicy, ate-env-api, that admits only what the other flags turn on: TCP to the API port from any source (see --network-policy-ingress-namespaces) and to --metrics-port from any source, and egress to ate-api-server's 443 and the atenet router's https and connect-tls ports in ate-system, DNS on port 53 to any destination, the Kubernetes API (--network-policy-kube-api) with --environment-metadata, and the --otlp-endpoint port to any destination with --enable-tracing; an endpoint on 443 thus opens 443 to every destination. A policy matches the pod port after Service DNAT, so the collector's Service port must equal its pod port. It needs --api-router-tls, and an --otlp-endpoint that names a port and that net/url.Parse accepts. It takes effect only where the network plugin enforces NetworkPolicy. Turning it off later leaves the object: kubectl -n <namespace> delete networkpolicy ate-env-api")
+	cmd.Flags().StringSliceVar(&mCfg.networkPolicyIngressNamespaces, "network-policy-ingress-namespaces", nil, "with --network-policy, admit the API port only from pods in these namespaces (comma-separated or repeated) that are not worker pods (label ate.dev/worker-pool); this blocks a Gateway, Ingress or LoadBalancer in front of the API, which reaches the pod from outside the cluster")
+	cmd.Flags().StringSliceVar(&mCfg.networkPolicyKubeAPIValues, "network-policy-kube-api", nil, "with --network-policy and --environment-metadata, required: an address of the Kubernetes API endpoints (kubectl get endpointslice kubernetes -n default) as IP:port, CIDR:port, [IPv6]:port or [IPv6 CIDR]:port, e.g. 10.0.0.2:443 on GKE or 172.18.0.2:6443 on Kind (comma-separated or repeated). Render the policy again when the endpoints change")
 
 	cmd.AddCommand(newManifestTemplateCommand())
 	cmd.AddCommand(newManifestWorkerPoolCommand())
@@ -1038,6 +1109,9 @@ func buildManifests(cfg manifestConfig) []any {
 		buildAPIDeployment(cfg),
 		buildAPIService(cfg),
 	)
+	if cfg.networkPolicy {
+		objs = append(objs, buildNetworkPolicy(cfg))
+	}
 	if cfg.podMonitoring {
 		objs = append(objs, buildPodMonitoring(apiName, cfg.namespace))
 	}
@@ -1580,6 +1654,37 @@ func buildAPIDeployment(cfg manifestConfig) *appsv1.Deployment {
 			}}},
 			trustVolume)
 	}
+	probeScheme := corev1.URISchemeHTTPS
+	switch cfg.apiTLS {
+	case apiTLSPodcert:
+		// The servicedns signer issues a certificate for the Service that
+		// selects the pod, and the kubelet rotates it in place.
+		args = append(args,
+			"-tls-cert-file="+apiTLSCredentialBundlePath,
+			"-tls-key-file="+apiTLSCredentialBundlePath)
+		mounts = append(mounts, corev1.VolumeMount{Name: "servicedns-cert", MountPath: path.Dir(apiTLSCredentialBundlePath), ReadOnly: true})
+		volumes = append(volumes, corev1.Volume{Name: "servicedns-cert", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
+			Sources: []corev1.VolumeProjection{{PodCertificate: &corev1.PodCertificateProjection{
+				SignerName:           "servicedns.podcert.ate.dev/identity",
+				KeyType:              "ECDSAP256",
+				CredentialBundlePath: path.Base(apiTLSCredentialBundlePath),
+			}}},
+		}}})
+	case apiTLSSecret:
+		args = append(args,
+			"-tls-cert-file="+apiTLSSecretMountPath+"/"+corev1.TLSCertKey,
+			"-tls-key-file="+apiTLSSecretMountPath+"/"+corev1.TLSPrivateKeyKey)
+		mounts = append(mounts, corev1.VolumeMount{Name: "ate-env-tls", MountPath: apiTLSSecretMountPath, ReadOnly: true})
+		volumes = append(volumes, corev1.Volume{Name: "ate-env-tls", VolumeSource: corev1.VolumeSource{
+			Secret: &corev1.SecretVolumeSource{SecretName: cfg.apiTLSSecret},
+		}})
+	default:
+		args = append(args, "-insecure-plaintext")
+		probeScheme = corev1.URISchemeHTTP
+	}
+	if cfg.insecureNoAuth {
+		args = append(args, "-insecure-no-auth")
+	}
 	if cfg.authTokenSecret != "" {
 		args = append(args, "-auth-token-file="+authTokenMountPath+"/"+authTokenSecretKey)
 		mounts = append(mounts, corev1.VolumeMount{
@@ -1692,8 +1797,9 @@ func buildAPIDeployment(cfg manifestConfig) *appsv1.Deployment {
 						ReadinessProbe: &corev1.Probe{
 							ProbeHandler: corev1.ProbeHandler{
 								HTTPGet: &corev1.HTTPGetAction{
-									Path: "/healthz",
-									Port: intstr.FromInt32(cfg.apiPort),
+									Path:   "/healthz",
+									Port:   intstr.FromInt32(cfg.apiPort),
+									Scheme: probeScheme,
 								},
 							},
 						},

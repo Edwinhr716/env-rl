@@ -509,14 +509,50 @@ requests and port-proxy requests
 rotate the token, replace the Secret's value; `ate-env-api` reads it again once the kubelet updates
 the mounted file, within about a minute. One token is valid at a time: from that moment, callers
 that still send the old one get 401, thus update the clients together with the Secret.
-`--insecure-no-auth` deploys `ate-env-api` without the token, in which case anyone who can reach
-its Service can create environments and run commands in them.
-The clients connect without TLS by default, thus the token travels in clear text. `ate-env-api` can
-serve TLS itself with `--tls-cert-file` and `--tls-key-file`, but `ate-env manifest` does not set
-them yet. The Go client uses TLS only with transport credentials in `ClientOptions.DialOptions`, and
-the Python client only with `credentials`. The CLI dials plaintext only. Past the cluster boundary,
-for example through an internal LoadBalancer, put TLS termination or a mesh with mTLS in front of
-`ate-env-api`.
+`--insecure-no-auth` deploys `ate-env-api` without the token and passes it `-insecure-no-auth`, in
+which case anyone who can reach its Service can create environments and run commands in them.
+
+`ate-env manifest --api-tls` picks where the serving certificate of `ate-env-api` comes from:
+
+- `off` (the default) serves plaintext and passes `-insecure-plaintext`. The token travels in
+  clear text.
+- `podcert` projects a `servicedns.podcert.ate.dev/identity` PodCertificate for
+  `ate-env-api.<namespace>.svc` and passes it to `-tls-cert-file` and `-tls-key-file`. The kubelet
+  rotates it in place. It needs `--api-router-tls`, the default. The certificate names only
+  `ate-env-api.<namespace>.svc`: dial that name, or set the TLS server name to it. The hostname
+  form (`--port-proxy-host-suffix`) needs `--api-tls=secret` with a certificate for `*.<domain>`, or
+  a proxy in front.
+- `secret` mounts the `kubernetes.io/tls` Secret that `--api-tls-secret` names, for example one that
+  cert-manager writes, and passes `tls.crt` and `tls.key`. `ate-env-api` reloads them once the
+  kubelet updates the files, within about a minute.
+
+With `podcert` or `secret`, the readiness probe uses HTTPS. The Go client then needs transport
+credentials in `ClientOptions.DialOptions`, and the Python client `credentials`. The CLI dials
+plaintext only. For the port-forward dev loop with `podcert`, write the servicedns trust bundle to
+`ca.pem` and name the Service in the TLS handshake:
+
+```bash
+kubectl get clustertrustbundles -l podcert.ate.dev/canarying=live \
+  --field-selector spec.signerName=servicedns.podcert.ate.dev/identity \
+  -o jsonpath='{range .items[*]}{.spec.trustBundle}{end}' > ca.pem
+kubectl port-forward -n ate-env svc/ate-env-api 7777:7777 &
+```
+
+```python
+import grpc
+
+from ate_env_rl import Client
+
+client = Client(
+    "127.0.0.1:7777",
+    credentials=grpc.ssl_channel_credentials(open("ca.pem", "rb").read()),
+    channel_options=[("grpc.ssl_target_name_override", "ate-env-api.ate-env.svc")],
+)
+```
+
+Past the cluster boundary, for example through an internal LoadBalancer, serve a certificate for
+that name with `--api-tls=secret` and add the name to `--api-allowed-hosts`, or put TLS termination
+or a mesh with mTLS in front of `ate-env-api`.
 
 ### 2. Register the ActorTemplate in Substrate
 
@@ -774,6 +810,117 @@ domain as a client-side workaround:
    by default), which does not exist when `--domains` names the pools `<workerpool>-d0` through
    `<workerpool>-d<N-1>`.
 
+### 7. Optional: a NetworkPolicy for ate-env-api
+
+`ate-env manifest --network-policy` adds one NetworkPolicy, `ate-env-api`, that selects the API pods
+and admits only the flows that the other flags turn on:
+
+- Ingress: TCP on `--api-port` from any source, and on `--metrics-port` from any source when it is
+  set. `--network-policy-ingress-namespaces a,b` narrows the API port to pods in namespaces `a` and
+  `b` that do not carry `ate.dev/worker-pool`, so the worker pods of the API's own namespace stay
+  out. A Gateway, Ingress or LoadBalancer in front of the API (for example for
+  `--port-proxy-host-suffix`) reaches the pod from outside the cluster and needs the default.
+  Kubelet probes and `kubectl port-forward` come from the node, which policies do not filter.
+- Egress: TCP 443 to `ate-api-server` and the router's named ports `https` and `connect-tls` in
+  `ate-system`, and UDP and TCP 53 to any destination for DNS. With `--environment-metadata`, each
+  `--network-policy-kube-api` address (required) adds the Kubernetes API endpoints. With
+  `--enable-tracing`, the port of `--otlp-endpoint` opens to any destination, so the endpoint must
+  name a port, and an endpoint on 443 opens 443 everywhere. A policy matches the pod port after
+  Service DNAT, so the collector's Service port must equal its pod port.
+
+```bash
+# The Kubernetes API endpoints: 443 on GKE, 6443 on Kind.
+kubectl get endpointslice kubernetes -n default
+ate-env manifest --network-policy --network-policy-ingress-namespaces trainers \
+  --environment-metadata --network-policy-kube-api 10.0.0.2:443 ... | kubectl apply -f -
+# Then create and delete one environment: a pod that already serves stays
+# Ready under a wrong egress rule, because /healthz does not call ateapi.
+ate-env create np-check && ate-env delete np-check
+```
+
+With `--api-tls` set to `podcert` or `secret`, run that create-and-delete check with the Go or Python
+client, because the CLI dials plaintext only.
+
+The command fails with `--api-router-tls=false`, whose plaintext router ports only the test fakes
+serve. The policy takes effect only where the network plugin enforces NetworkPolicy (for example GKE
+Dataplane V2, Calico, or kindnet in Kind v0.24 and later); elsewhere the API server accepts it and
+it blocks nothing. The command prints a note to stderr that says so. A mesh sidecar or a server flag
+that points `-ateapi` or `-atenet` elsewhere needs egress that this policy does not name: add a
+second policy, since policies are additive. A change of the Kubernetes API endpoints (a control plane
+IP change) breaks the environment store until you render the policy again. Deleting the policy
+restores all traffic, and `kubectl apply` of a manifest without `--network-policy` leaves it in
+place:
+
+```bash
+kubectl -n ate-env delete networkpolicy ate-env-api
+```
+
+### 8. Optional: a default egress policy
+
+Substrate denies all egress from an environment that has no egress policy. A caller can pass
+`egress_policy` on create. However, some callers send none: a fleet task with neither
+`Task.egress_policy` nor `FleetConfig.egress_policy`, the warm pools for those tasks, and an
+integration that sets none. A default egress policy on `ate-env-api` gives every environment created
+without `egress_policy` the same rules, with no client change.
+
+1. Write the policy as the protobuf JSON of one `EgressPolicy`. This example lets `pip` reach PyPI:
+
+   ```json
+   {
+     "rules": [
+       {
+         "tls_passthrough": {
+           "hostnames": ["pypi.org", "files.pythonhosted.org"],
+           "ports": { "numbers": [443] }
+         }
+       }
+     ]
+   }
+   ```
+
+2. Deploy `ate-env-api` with the file. Pass the flag next to the other flags of your deployment:
+
+   ```bash
+   ate-env manifest --default-egress-policy-file policy.json ... | kubectl apply -f -
+   ```
+
+   The manifest carries the file in the ConfigMap `ate-env-api-default-egress-policy` and mounts it
+   into `ate-env-api`. The command fails, and prints no manifest, for a file that `ate-env-api`
+   would refuse and for one larger than a ConfigMap holds (1 MiB). A file larger than about 256 KiB
+   needs `kubectl apply --server-side`, because client-side apply copies the ConfigMap into an
+   annotation limited to 256 KiB.
+
+   Each later run of `ate-env manifest` must include the flag. Without it, the manifest sets no
+   default, and environments created after it is applied get none.
+
+3. Check that the server has the default. `ate-env server-info` then lists the feature
+   `default_egress_policy`. With `--api-tls` set to `podcert` or `secret`, check it with the Go
+   client (`ServerInfo`) or the Python client (`server_info`), because the CLI dials plaintext only.
+
+To change the default, edit the file and run the command of step 2 of this section again. The pod
+template carries a hash of the file, so the Deployment restarts and reads the new default.
+
+A changed default applies to new environments only:
+
+- An environment keeps the policy written at its create. In order to move one to the new rules, send
+  them with `SetEnvironmentEgressPolicy`.
+- Warm-pool environments for tasks with neither `Task.egress_policy` nor `FleetConfig.egress_policy`
+  keep the old default. Drain or recreate those warm pools after a change.
+- During the rollout, replicas with the old and the new default serve together, and a create gets
+  the default of the replica that serves it.
+
+Limits:
+
+- One default applies to every atespace. A request's `egress_policy` replaces it for one
+  environment. The default is not a maximum: a caller can set a policy that allows more hosts, or
+  one with no rules, which denies all egress.
+- `WarmImage` probes do not get the default. A `ForkEnvironment` copy gets the rules of its source.
+- The code in an environment can send data to each host the default allows. Name the hosts tasks
+  install from, and avoid `*`. See [docs/security/threat-model.md](docs/security/threat-model.md).
+
+A deployment made without `ate-env manifest` mounts the file itself and sets
+`ate-env-api --default-egress-policy-file`.
+
 ### Upgrading a live deployment
 
 `ate-env manifest` sets this `securityContext` on the `ate-env-api` pod, and
@@ -932,6 +1079,9 @@ namespace this manifest creates, with
 "ate-env manifest auth-secret | kubectl create -f -"; ate-env-api starts when
 the Secret exists. --insecure-no-auth deploys without the token.
 
+ate-env-api serves plaintext unless --api-tls is podcert or secret. Both
+serve TLS on --api-port, and the readiness probe uses HTTPS.
+
 To generate the Substrate ActorTemplate manifest (for kubectl-ate), use
 the "template" subcommand: ate-env manifest template. To render WorkerPool
 manifests alone (for example, additional node pools), use:
@@ -950,33 +1100,38 @@ Available Commands:
   workerpool    Generate Substrate WorkerPool manifest(s)
 
 Flags:
-      --api-allowed-hosts strings            extra host names that HTTP clients may use to reach ate-env-api, e.g. an internal load balancer name (a leading *. allows the names below it); the Service's in-cluster names, in the cluster's own DNS domain, IP addresses and localhost are always allowed
-      --api-image string                     digest-pinned ate-env-api image for the API service; it must run as a numeric non-root uid, or the pod fails at container create (runAsNonRoot) (required: this ate-env was built from source; release binaries default to the image published with the release, see docs/release.md)
-      --api-port int32                       port the ate-env-api service listens on (default 7777)
-      --api-replicas int32                   number of API service replicas (default 1)
-      --api-router-tls                       mount the pod identity certificate and the servicedns trust bundle into ate-env-api and dial the atenet router's TLS listeners, the only ones Substrate serves since v0.6.0; the API's SPIFFE ID must then be in the router's --ingress-allowed-spiffe-ids. It also passes -ateapi-ca-file with that bundle, so ate-env-api verifies the control plane's certificate. Off, the API dials the plaintext addresses, which only the test fakes serve, and does not verify the control plane's certificate (default true)
-      --ateom-image string                   alias for --worker-image, kept from before Substrate renamed ateom to ateworker
-      --auth-token-secret string             Kubernetes Secret (key 'token') mounted into ate-env-api; its value is the bearer token ate-env-api requires from callers. Create it with 'ate-env manifest auth-secret' (default "ate-env-api-token")
-      --default-egress-policy-file string    local file with the default egress policy of ate-env-api, as the protobuf JSON of an EgressPolicy: the policy of each environment created without egress_policy. The manifest carries the file in a ConfigMap, mounts it into ate-env-api and passes it as --default-egress-policy-file; a changed file restarts the Deployment when the manifest is applied. A file that ate-env-api would refuse, or one larger than a ConfigMap holds (1 MiB), is an error. A file larger than about 256 KiB needs 'kubectl apply --server-side', because client-side apply copies the ConfigMap into an annotation limited to 256 KiB. The policy applies to every such environment in every atespace, and the code in an environment can send data to each host the policy allows: name the hosts tasks install from, and avoid *. Limits: docs/security/threat-model.md
-      --domains int                          number of placement-domain WorkerPools to render instead of one shared pool (ate-env/domain=d0..d<n-1>, each with --replicas workers and matching spec.template.nodeSelector)
-      --egress-policy-cache-ttl duration     render ate-env-api's --egress-policy-cache-ttl: the TTL of the egress gateway's policy cache (Substrate's --egress-policy-cache-ttl), which the wait of SetEnvironmentEgressPolicy uses. Unset leaves the server's default, 10s, Substrate's default
-      --enable-tracing                       run ate-env-api with --enable-tracing, exporting OpenTelemetry traces over OTLP/gRPC
-      --environment-metadata                 let ate-env-api keep the labels and the deadline of an environment, which Substrate has no field for, in one ConfigMap for each such environment in its namespace (--environment-store=configmaps). This gives ate-env-api what it does not have by default: the Kubernetes API token in its pod, and a Role to list, watch, create, update and delete the ConfigMaps of the namespace. Limits: docs/security/threat-model.md
-  -h, --help                                 help for manifest
-      --insecure-no-auth                     deploy ate-env-api without a caller token: anyone who can reach its Service can create environments, run commands in them and reach their ports
-      --list-environments-atespaces string   comma-separated atespaces whose environments ate-env-api's ListEnvironments returns, or * for any (defaults to ate-env)
-      --metrics-port int32                   port ate-env-api serves Prometheus metrics on (--metrics-listen-addr), exposed on the container and the Service as "metrics" with prometheus.io scrape annotations; 0 leaves metrics off. The metrics listener has no authentication and no Host check
-      --namespace string                     Kubernetes namespace to deploy into (default "ate-env")
-      --node-selector strings                node label a worker pod's node must carry (spec.template.nodeSelector), key=value; repeat the flag or separate with commas
-      --otlp-endpoint string                 OTLP/gRPC collector endpoint for ate-env-api's traces, set as OTEL_EXPORTER_OTLP_ENDPOINT, e.g. http://otel-collector.observability:4317
-      --otlp-insecure                        set OTEL_EXPORTER_OTLP_INSECURE=true: talk to the collector in plaintext
-      --pod-monitoring                       add a PodMonitoring (monitoring.googleapis.com/v1) that has Google Cloud Managed Service for Prometheus scrape the metrics port every 5s; needs --metrics-port and Managed Prometheus on the cluster. The pod keeps its prometheus.io annotations, so a cluster that also runs an annotation-based scraper scrapes the port twice
-      --port-proxy-atespaces string          comma-separated atespaces whose environments ate-env-api's port proxy forwards to, or * for any (defaults to ate-env)
-      --port-proxy-host-suffix string        domain of two labels or more that turns on the hostname form of ate-env-api's port proxy: <port>-<id>.<domain> and <port>-<id>.<atespace>.<domain> reach an environment port; the manifest renders no Ingress, DNS record or certificate for it (off when empty)
-      --replicas int32                       number of pre-warmed worker pods (per domain pool when --domains is set) (default 5)
-      --template string                      ActorTemplate name (default "default-template")
-      --worker-image string                  digest-pinned worker image for the worker pool, e.g. ateworker-gvisor built from the Substrate repo
-      --workerpool string                    WorkerPool name (defaults to <template>-workerpool)
+      --api-allowed-hosts strings                   extra host names that HTTP clients may use to reach ate-env-api, e.g. an internal load balancer name (a leading *. allows the names below it); the Service's in-cluster names, in the cluster's own DNS domain, IP addresses and localhost are always allowed
+      --api-image string                            digest-pinned ate-env-api image for the API service; it must run as a numeric non-root uid, or the pod fails at container create (runAsNonRoot) (required: this ate-env was built from source; release binaries default to the image published with the release, see docs/release.md)
+      --api-port int32                              port the ate-env-api service listens on (default 7777)
+      --api-replicas int32                          number of API service replicas (default 1)
+      --api-router-tls                              mount the pod identity certificate and the servicedns trust bundle into ate-env-api and dial the atenet router's TLS listeners, the only ones Substrate serves since v0.6.0; the API's SPIFFE ID must then be in the router's --ingress-allowed-spiffe-ids. It also passes -ateapi-ca-file with that bundle, so ate-env-api verifies the control plane's certificate. Off, the API dials the plaintext addresses, which only the test fakes serve, and does not verify the control plane's certificate (default true)
+      --api-tls string                              where ate-env-api's serving certificate comes from: podcert projects a servicedns.podcert.ate.dev/identity certificate for <service>.<namespace>.svc (needs --api-router-tls), secret mounts the kubernetes.io/tls Secret of --api-tls-secret (cert-manager writes one), and off serves plaintext and passes -insecure-plaintext. With podcert or secret, clients must dial TLS and the readiness probe uses HTTPS (default "off")
+      --api-tls-secret string                       kubernetes.io/tls Secret in --namespace whose tls.crt and tls.key ate-env-api serves with --api-tls=secret; ate-env-api reloads them when the kubelet updates the mounted files
+      --ateom-image string                          alias for --worker-image, kept from before Substrate renamed ateom to ateworker
+      --auth-token-secret string                    Kubernetes Secret (key 'token') mounted into ate-env-api; its value is the bearer token ate-env-api requires from callers. Create it with 'ate-env manifest auth-secret' (default "ate-env-api-token")
+      --default-egress-policy-file string           local file with the default egress policy of ate-env-api, as the protobuf JSON of an EgressPolicy: the policy of each environment created without egress_policy. The manifest carries the file in a ConfigMap, mounts it into ate-env-api and passes it as --default-egress-policy-file; a changed file restarts the Deployment when the manifest is applied. A file that ate-env-api would refuse, or one larger than a ConfigMap holds (1 MiB), is an error. A file larger than about 256 KiB needs 'kubectl apply --server-side', because client-side apply copies the ConfigMap into an annotation limited to 256 KiB. The policy applies to every such environment in every atespace, and the code in an environment can send data to each host the policy allows: name the hosts tasks install from, and avoid *. Limits: docs/security/threat-model.md
+      --domains int                                 number of placement-domain WorkerPools to render instead of one shared pool (ate-env/domain=d0..d<n-1>, each with --replicas workers and matching spec.template.nodeSelector)
+      --egress-policy-cache-ttl duration            render ate-env-api's --egress-policy-cache-ttl: the TTL of the egress gateway's policy cache (Substrate's --egress-policy-cache-ttl), which the wait of SetEnvironmentEgressPolicy uses. Unset leaves the server's default, 10s, Substrate's default
+      --enable-tracing                              run ate-env-api with --enable-tracing, exporting OpenTelemetry traces over OTLP/gRPC
+      --environment-metadata                        let ate-env-api keep the labels and the deadline of an environment, which Substrate has no field for, in one ConfigMap for each such environment in its namespace (--environment-store=configmaps). This gives ate-env-api what it does not have by default: the Kubernetes API token in its pod, and a Role to list, watch, create, update and delete the ConfigMaps of the namespace. Limits: docs/security/threat-model.md
+  -h, --help                                        help for manifest
+      --insecure-no-auth                            deploy ate-env-api without a caller token, and pass it -insecure-no-auth: anyone who can reach its Service can create environments, run commands in them and reach their ports
+      --list-environments-atespaces string          comma-separated atespaces whose environments ate-env-api's ListEnvironments returns, or * for any (defaults to ate-env)
+      --metrics-port int32                          port ate-env-api serves Prometheus metrics on (--metrics-listen-addr), exposed on the container and the Service as "metrics" with prometheus.io scrape annotations; 0 leaves metrics off. The metrics listener has no authentication and no Host check
+      --namespace string                            Kubernetes namespace to deploy into (default "ate-env")
+      --network-policy                              add a NetworkPolicy, ate-env-api, that admits only what the other flags turn on: TCP to the API port from any source (see --network-policy-ingress-namespaces) and to --metrics-port from any source, and egress to ate-api-server's 443 and the atenet router's https and connect-tls ports in ate-system, DNS on port 53 to any destination, the Kubernetes API (--network-policy-kube-api) with --environment-metadata, and the --otlp-endpoint port to any destination with --enable-tracing; an endpoint on 443 thus opens 443 to every destination. A policy matches the pod port after Service DNAT, so the collector's Service port must equal its pod port. It needs --api-router-tls, and an --otlp-endpoint that names a port and that net/url.Parse accepts. It takes effect only where the network plugin enforces NetworkPolicy. Turning it off later leaves the object: kubectl -n <namespace> delete networkpolicy ate-env-api
+      --network-policy-ingress-namespaces strings   with --network-policy, admit the API port only from pods in these namespaces (comma-separated or repeated) that are not worker pods (label ate.dev/worker-pool); this blocks a Gateway, Ingress or LoadBalancer in front of the API, which reaches the pod from outside the cluster
+      --network-policy-kube-api strings             with --network-policy and --environment-metadata, required: an address of the Kubernetes API endpoints (kubectl get endpointslice kubernetes -n default) as IP:port, CIDR:port, [IPv6]:port or [IPv6 CIDR]:port, e.g. 10.0.0.2:443 on GKE or 172.18.0.2:6443 on Kind (comma-separated or repeated). Render the policy again when the endpoints change
+      --node-selector strings                       node label a worker pod's node must carry (spec.template.nodeSelector), key=value; repeat the flag or separate with commas
+      --otlp-endpoint string                        OTLP/gRPC collector endpoint for ate-env-api's traces, set as OTEL_EXPORTER_OTLP_ENDPOINT, e.g. http://otel-collector.observability:4317
+      --otlp-insecure                               set OTEL_EXPORTER_OTLP_INSECURE=true: talk to the collector in plaintext
+      --pod-monitoring                              add a PodMonitoring (monitoring.googleapis.com/v1) that has Google Cloud Managed Service for Prometheus scrape the metrics port every 5s; needs --metrics-port and Managed Prometheus on the cluster. The pod keeps its prometheus.io annotations, so a cluster that also runs an annotation-based scraper scrapes the port twice
+      --port-proxy-atespaces string                 comma-separated atespaces whose environments ate-env-api's port proxy forwards to, or * for any (defaults to ate-env)
+      --port-proxy-host-suffix string               domain of two labels or more that turns on the hostname form of ate-env-api's port proxy: <port>-<id>.<domain> and <port>-<id>.<atespace>.<domain> reach an environment port; the manifest renders no Ingress, DNS record or certificate for it (off when empty)
+      --replicas int32                              number of pre-warmed worker pods (per domain pool when --domains is set) (default 5)
+      --template string                             ActorTemplate name (default "default-template")
+      --worker-image string                         digest-pinned worker image for the worker pool, e.g. ateworker-gvisor built from the Substrate repo
+      --workerpool string                           WorkerPool name (defaults to <template>-workerpool)
 
 Use "ate-env manifest [command] --help" for more information about a command.
 ```
@@ -1014,9 +1169,9 @@ Manages the lifecycle of isolated execution environments (defined in [`proto/ate
 
 | RPC | Description |
 | --- | ----------- |
-| `CreateEnvironment` | Creates and starts a new environment actor from an ActorTemplate, or from a digest-pinned `rootfs_image` on top of one: the template becomes the base, the image the container, and the guest is mounted in as a read-only image volume. An optional `egress_policy` is written as the actor's Substrate egress policy before `CreateEnvironment` returns, while the actor is suspended: each rule allows `http`, `https` (intercepted, the image must trust the egress gateway CA) or `tls_passthrough` to a list of hostnames on a list of ports, and a policy with no rules denies all egress. Without it, the server writes its default policy when it runs with `--default-egress-policy-file`, and else Substrate denies all egress. Advertised as feature `egress_policy` |
-| `GetEnvironment` | Retrieves environment details and status, the node it is on, its worker selector, its create time and, when it has one, its deadline (`expire_time`) |
-| `ListEnvironments` | Returns the environments of one atespace, one page per call: `page_size` (default 100; the server asks Substrate for at most 1000) and `page_token`, which is Substrate's token. An optional `statuses` filter applies to each page after the read, thus a page can be shorter than `page_size`, or empty, while `next_page_token` is set. `ate-env-api` reads only the atespaces that `--list-environments-atespaces` names (default `ate-env`; `*` means any; an empty value is an error) and answers `PermissionDenied` for another. A request that names no atespace targets `ate-env`, thus list it to serve such requests |
+| `CreateEnvironment` | Creates and starts a new environment actor from an ActorTemplate, or from a digest-pinned `rootfs_image` on top of one: the template becomes the base, the image the container, and the guest is mounted in as a read-only image volume. Optional `labels` (immutable key/value pairs, feature `labels`) and `time_to_live` (feature `time_to_live`) are written to the environment store when `--environment-store=configmaps` is enabled. An optional `egress_policy` is written as the actor's Substrate egress policy before `CreateEnvironment` returns, while the actor is suspended: each rule allows `http`, `https` (intercepted, the image must trust the egress gateway CA) or `tls_passthrough` to a list of hostnames on a list of ports, and a policy with no rules denies all egress. Without it, the server writes its default policy when it runs with `--default-egress-policy-file`, and else Substrate denies all egress. Advertised as feature `egress_policy` |
+| `GetEnvironment` | Retrieves environment details and status, the node it is on, its worker selector, its create time, its labels (`labels`) and, when it has one, its deadline (`expire_time`) |
+| `ListEnvironments` | Returns the environments of one atespace, one page per call: `page_size` (default 100; the server asks Substrate for at most 1000) and `page_token`, which is Substrate's token without `label_selector`. With `label_selector` (requires `--environment-store=configmaps`, feature `labels`), the server matches labels in the replica's informer in ascending environment ID order, fetches those actors from Substrate, and sets `next_page_token` to the last taken ID. An optional `statuses` filter applies to each page after the read, thus a page can be shorter than `page_size`, or empty, while `next_page_token` is set. `ate-env-api` reads only the atespaces that `--list-environments-atespaces` names (default `ate-env`; `*` means any; an empty value is an error) and answers `PermissionDenied` for another. A request that names no atespace targets `ate-env`, thus list it to serve such requests |
 | `GetImageStatus` | Reports the ActorTemplate derived for a digest-pinned `rootfs_image` (whether it exists) and the state of its golden snapshot: `NONE` (no template), `PENDING` (baking; environments boot from the image), `READY` (with the golden tag), `FAILED` (with the reason). Reads only. `ate-env image-status <image>` |
 | `EnsureImageTemplate` | Creates the derived ActorTemplate when it is missing, which starts the golden bake, and reports it like `GetImageStatus`; no environment is created, and a template whose bake failed is recreated the way a create would. `ate-env image-status <image> --ensure`. Advertised as feature `image_status` |
 | `ListPlacementDomains` | Reports the worker pools a per-environment worker selector can address: the labels all their schedulable workers carry (the selector), their distinct nodes, workers and slots per node, read from Substrate's workers; with a `template`, only the pools that template's own worker selector matches (`ate-env placement-domains --template`); needs the global viewer role (`ate-env manifest access-policy --global`) |
@@ -1024,10 +1179,10 @@ Manages the lifecycle of isolated execution environments (defined in [`proto/ate
 | `SuspendEnvironment` | Suspends and checkpoints the environment: to snapshot storage by default, or to its node first with `mode: SUSPEND_MODE_LOCAL` (the upload follows in the background) |
 | `DeleteEnvironment` | Deletes the environment permanently |
 | `SetEnvironmentTimeToLive` | Gives an environment a new deadline, the time of the call plus `time_to_live`, or removes its deadline with zero, and returns the environment with the new `expire_time`. `CreateEnvironment` takes the same `time_to_live`, counted from the create time. `ate-env-api` deletes an environment after its deadline, in any status, also while it is suspended: each replica sweeps every 30 s and deletes 16 environments at a time, thus a large backlog takes more than one sweep. Needs `--environment-store=configmaps`: without it, a time to live is refused with `FailedPrecondition` and nothing is created or changed. Advertised as feature `time_to_live` |
-| `ForkEnvironment` | Copies one environment `count` times (1 to 64): suspends the source locally, tags its snapshot with Substrate's `CreateTag` and creates each copy from the tag under the source's template, so every copy resumes from the source's state. Each copy gets the rules of the source's egress policy, written while the copy is still suspended unless another caller wakes it first; a source with no policy gives copies with none. All or nothing: a failed copy deletes the others and the tag. The tag of a fork that succeeds stays (its name is in the response), because deleting it makes a copy that has not suspended since unrecoverable. `ate-env fork <id> --count N`. Advertised as feature `fork_environment` |
+| `ForkEnvironment` | Copies one environment `count` times (1 to 64): suspends the source locally, tags its snapshot with Substrate's `CreateTag` and creates each copy from the tag under the source's template, so every copy resumes from the source's state. Forked copies do not inherit labels from their source. Each copy gets the rules of the source's egress policy, written while the copy is still suspended unless another caller wakes it first; a source with no policy gives copies with none. All or nothing: a failed copy deletes the others and the tag. The tag of a fork that succeeds stays (its name is in the response), because deleting it makes a copy that has not suspended since unrecoverable. `ate-env fork <id> --count N`. Advertised as feature `fork_environment` |
 | `SetEnvironmentEgressPolicy` / `GetEnvironmentEgressPolicy` | Replace an environment's egress policy (or give it one) and read it, with the port defaults applied (80 for `http`, 443 for `https`). A policy with no rules denies all egress. Set does not wake a suspended environment. A running one applies a change within seconds, for new connections once the egress gateway's policy cache expires, and connections already open stay open. Get on an environment with no policy is `NotFound`. Set retries a few times after a concurrent writer, then answers `Aborted`. Advertised as feature `egress_policy`. With `wait_for_enforcement`, Set returns once each removed hostname without a wildcard answers NXDOMAIN inside the environment, and `max(--egress-policy-cache-ttl + 5s, 7s)` has passed since a write that removes access, or since the old policy's last update when it was updated after its create. The probes do not wake a suspended environment: on an environment that is not running, the wait rests on the time condition alone and confirms no DNS answer. The response's `probed_hostnames` lists the hostnames the server sent to the guest: none when the environment was not running, and each answered NXDOMAIN unless the environment stopped running during the wait. The wait ends with `DeadlineExceeded` at 60 seconds or 1 second before the caller's deadline. When the server probes, a guest that predates `NetworkService` is `FailedPrecondition` at once. In both cases the policy stays written. A retry with the same policy probes nothing and still waits out the time condition of the earlier write, so confirm DNS with `CheckEnvironmentEgress`. The wait probes DNS only. For new connections it relies on `--egress-policy-cache-ttl` matching the egress gateway, and connections opened before the change stay open. Advertised as feature `egress_policy_wait`: an older server refuses the field with `InvalidArgument`. The get also returns `matches_server_default`: true when the policy allows what the server's default egress policy (`--default-egress-policy-file`) allows now, as a set of protocol, hostname and port. It compares rules and does not record where the policy came from |
 | `CheckEnvironmentEgress` | Resolves up to 256 hostnames from inside the environment with the guest's `NetworkService.ResolveHosts`, which asks the environment's nameservers without `/etc/hosts` or a cache, and returns one result per hostname: addresses, `nxdomain` (the egress policy blocks the name, or it does not exist), `no_records`, or an error such as a timeout. It checks DNS only. It wakes a suspended environment, but checks the hostnames first: a wildcard, an IP literal or another name that is not a DNS name is `InvalidArgument` without a wake, and an empty list returns an empty response without a wake. A guest that predates `NetworkService`, or whose `/etc/resolv.conf` names no nameserver, is `FailedPrecondition`. A server that predates the RPC answers `Unimplemented` |
-| `GetServerInfo` | Reports the server implementation (`sandboxenv-rl`), its version, the version of the `go.ate.dev/substrate` module it was built against, and its optional features (`rootfs_image`, `pty`, `suspend_mode`, `image_status`, `placement_domains`, `warm_image`, `egress_policy`, `egress_policy_wait`, `fork_environment`, `port_proxy` when enabled, `time_to_live` with `--environment-store=configmaps`, and `default_egress_policy` with `--default-egress-policy-file`); answered by `ate-env-api` itself. The Substrate version is a build fact, not the version of the control plane the server talks to; Substrate has no RPC that reports that. `ate-env server-info --json` prints the four fields as one JSON object |
+| `GetServerInfo` | Reports the server implementation (`sandboxenv-rl`), its version, the version of the `go.ate.dev/substrate` module it was built against, and its optional features (`rootfs_image`, `pty`, `suspend_mode`, `image_status`, `placement_domains`, `warm_image`, `egress_policy`, `egress_policy_wait`, `fork_environment`, `port_proxy` when enabled, `time_to_live` and `labels` with `--environment-store=configmaps`, and `default_egress_policy` with `--default-egress-policy-file`); answered by `ate-env-api` itself. The Substrate version is a build fact, not the version of the control plane the server talks to; Substrate has no RPC that reports that. `ate-env server-info --json` prints the four fields as one JSON object |
 
 ### ProcessService
 
@@ -1221,14 +1376,14 @@ image keeps them. Add other names, such as an internal load balancer, with `--ap
 
 | Flag | Default | Effect |
 |---|---|---|
-| `--tls-cert-file` | none | PEM certificate chain that the `--listen` listener presents. With `--tls-key-file`, gRPC, MCP, the port proxy and `/healthz` are served over TLS 1.2 or later, with ALPN `h2` and `http/1.1`, and a plaintext request fails. One of the two flags alone, or files that are missing, do not parse or do not match, end the process before it listens. Each handshake checks both files and parses them again after a change, so a rotation needs no restart. A change that does not load keeps the last good certificate and is logged. An expired or not yet valid certificate loads with a warning in the log, and a served certificate that expires while the server runs logs the warning once. A client has 10 s to finish the TLS handshake and the headers of each HTTP/1.1 request, with TLS and in plaintext. One certificate, without SNI selection. Empty serves plaintext, and the server logs a warning on a non-loopback address. `ate-env manifest` does not set it yet. |
+| `--tls-cert-file` | none | PEM certificate chain that the `--listen` listener presents. With `--tls-key-file`, gRPC, MCP, the port proxy and `/healthz` are served over TLS 1.2 or later, with ALPN `h2` and `http/1.1`, and a plaintext request fails. One of the two flags alone, or files that are missing, do not parse or do not match, end the process before it listens. Each handshake checks both files and parses them again after a change, so a rotation needs no restart. A change that does not load keeps the last good certificate and is logged. An expired or not yet valid certificate loads with a warning in the log, and a served certificate that expires while the server runs logs the warning once. A client has 10 s to finish the TLS handshake and the headers of each HTTP/1.1 request, with TLS and in plaintext. One certificate, without SNI selection. Empty serves plaintext, and the server logs a warning on a non-loopback address. `ate-env manifest --api-tls` sets it. |
 | `--tls-key-file` | none | PEM private key of `--tls-cert-file`. It can be the same file when that file holds both, as a podcert credential bundle does. |
 | `--insecure-plaintext` | `false` | Serve plaintext on a non-loopback address on purpose: silences the start warning. An error with `--tls-cert-file`. |
 | `--insecure-no-auth` | `false` | Serve callers without authentication on a non-loopback address on purpose: silences the start warning. An error with `--auth-token-file`. |
 | `--allowed-hosts` | none | Comma-separated host names that HTTP callers may send in `Host`, next to IP addresses, `localhost`, names under `.localhost` and the names of `--service-name`, which are always allowed. A leading `*.` allows the names below it. Needed for a name such as an internal load balancer: `ate-env manifest --api-allowed-hosts` renders it. |
 | `--service-name` | `ate-env-api` | The Kubernetes Service in front of `ate-env-api`; its in-cluster names are allowed hosts. Empty allows none of them. |
 | `--atenet-connect` | `atenet-router.ate-system.svc.cluster.local:8081`, or `:8444` with `--atenet-client-cert` | The router's CONNECT listener. An empty value turns the forwarding off. |
-| `--environment-store` | none | Where `ate-env-api` keeps the labels and the deadline of an environment, which Substrate has no field for. Empty keeps none, and `ate-env-api` then makes no call to Kubernetes. `configmaps` keeps one ConfigMap for each such environment in the namespace of `ate-env-api` and needs the Role that `ate-env manifest --environment-metadata` prints. The store turns on the time to live (`CreateEnvironmentRequest.time_to_live`, `SetEnvironmentTimeToLive`, feature `time_to_live`): each replica then deletes the environments whose deadline is past, every 30 s. An environment that never had a time to live has no ConfigMap and costs no call to Kubernetes. With the store turned off again, no deadline is enforced and the ConfigMaps stay. Labels are not written yet. |
+| `--environment-store` | none | Where `ate-env-api` keeps the labels and the deadline of an environment, which Substrate has no field for. Empty keeps none, and `ate-env-api` then makes no call to Kubernetes. `configmaps` keeps one ConfigMap for each such environment in the namespace of `ate-env-api` and needs the Role that `ate-env manifest --environment-metadata` prints. The store turns on environment labels (`CreateEnvironmentRequest.labels`, `Environment.labels`, `ListEnvironmentsRequest.label_selector`, feature `labels`; up to 32 immutable labels with 1–63 byte printable ASCII keys and <= 256 byte valid UTF-8 values) and the time to live (`CreateEnvironmentRequest.time_to_live`, `SetEnvironmentTimeToLive`, feature `time_to_live`): each replica then deletes the environments whose deadline is past, every 30 s. An environment that has neither labels nor a time to live has no ConfigMap and costs no call to Kubernetes. With the store turned off again, no deadline is enforced, label queries are refused, and the ConfigMaps stay. |
 | `--environment-store-qps` | `50` | With `--environment-store=configmaps`, the most requests per second this process sends to the Kubernetes API over time. A negative value sets no limit in the client and leaves the limit to the API server (API Priority and Fairness). The default of client-go, 5, is for a command-line tool. |
 | `--environment-store-burst` | `100` | With `--environment-store=configmaps`, how many requests to the Kubernetes API this process can send at once before `--environment-store-qps` applies. |
 | `--default-egress-policy-file` | none | File with the egress policy, as the protobuf JSON of an `EgressPolicy`, that `CreateEnvironment` writes for a request without `egress_policy`, before the environment's first wake (feature `default_egress_policy`). The server reads it once at start, and a file that is missing or not valid ends the process. A policy with no rules is valid and denies all egress. Empty writes none, and Substrate denies all egress of such an environment. A request's `egress_policy` replaces the default, and an environment keeps the policy of its create when the file changes. The default applies to every such environment in every atespace: name the hosts tasks install from, and avoid `*`. `WarmImage` probes do not get it. A `ForkEnvironment` copy gets the rules of its source, thus the default's when its source got them. |

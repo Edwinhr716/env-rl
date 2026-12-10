@@ -214,6 +214,20 @@ if "time_to_live" in (await client.server_info()).features:
     info = await env.set_time_to_live(None)        # no deadline
 ```
 
+To attach immutable labels at creation and filter by exact key/value match, pass `labels` to
+`create` and `label_selector` to `list_environments` (when `server_info().features` lists
+`"labels"`, i.e. `--environment-store=configmaps`; without it, both raise
+`FailedPreconditionError`). `EnvironmentInfo.labels` returns the labels on `get`, `info`,
+`list_environments`, and `set_time_to_live`:
+
+```python
+if "labels" in (await client.server_info()).features:
+    env = await client.create("dev-labeled", labels={"run": "r1", "stage": "train"})
+    print((await env.info()).labels)
+    page = await client.list_environments(label_selector={"run": "r1"})
+    print([e.id for e in page.environments])
+```
+
 To limit what an environment can reach, pass `egress_policy` (an
 `EgressPolicy`) to `create`. Each `EgressRule` allows `http`, `https`
 (intercepted, the image must trust the egress gateway CA) or `tls_passthrough`
@@ -237,9 +251,36 @@ if "egress_policy" in (await client.server_info()).features:
 ```
 
 In a fleet, `Task.egress_policy` gives a task its policy, which the fleet sends
-on the task's create. A task with a policy is always cold-created, since the
-warm pools hold sandboxes created without one, and a recycle deletes its
-sandbox. A task without a policy creates as before.
+on the task's create. Warm pools are kept per image and policy: `plan()` has
+one entry per image and policy among the tasks, and `setup()` warms each with
+its policy. A task claims a warm sandbox only from the pool of its policy, and
+a recycle returns the sandbox to that pool. `warm_images`, `warm_image`,
+`set_pool_replicas`, `unwarm_image`, `pool_size` and `acquired_count` take
+`egress_policy=` to pick the pool. Without it they act on the pool of tasks
+without a policy, so a fleet that sets no policy works as before. A server
+that refuses a policy fails the acquire or the warm call with
+`SandboxStartError`. Each different policy is a pool of its own, and each pool
+gets at least one replica, which `max_concurrent` does not limit: 50 tasks of
+one image with 50 different policies plan 50 replicas, where one policy plans
+`max_concurrent` of them. The fleet reads each task's `image` and
+`egress_policy` in `load_tasks()` and `add_tasks()`, and sizes the pools from
+that. After a change to a loaded task, such as `task.egress_policy = other` or
+a change of a `hostnames` list in its policy, call `load_tasks()` again: the
+sizing keeps the old pools, while an acquire uses the changed task. A
+strategy window with several policies warms their pools in parallel, up to
+`warm_parallelism` pools at once.
+
+`FleetConfig(egress_policy=P)` gives every task without its own policy the
+policy `P`. Such a task is created with `P` and uses the pools of `P`, and the
+pool calls above without `egress_policy=` act on the pools of `P`. A task's own
+policy, `EgressPolicy()` included, overrides `P`, and `P` overrides the
+server's default policy. With `P` set, a task cannot ask for the server's
+default. The config keeps the canonical form of `P` (the default ports filled
+in, and rules, hostnames and ports sorted). `P` can also be a dict in the
+protobuf JSON of an `EgressPolicy`, the format of `ate-env-api
+--default-egress-policy-file`, and `FleetConfig.to_dict()` writes it in that
+format, so a config loaded from JSON or YAML can set it. An empty dict
+(`egress_policy={}`) is deny-all, and `None` is no policy.
 
 `set_egress_policy` returns an `EgressPolicyUpdate` with the stored `policy`. It
 returns once the server stored the policy, and a running environment applies it
@@ -283,6 +324,11 @@ if "egress_policy_wait" in features:
 A fleet's `SandboxHandle` has `set_egress_policy`, `get_egress_policy` and
 `check_egress`, with `_async` forms, which call these on the handle's
 environment. They raise `NotImplementedError` on the mock backend.
+After a set on the handle, also one that raised, a recycle deletes the sandbox
+instead of pooling it. A change made outside these methods is not seen by the
+handle, and a recycle pools that sandbox in the pool of its first policy:
+`Client.set_egress_policy` on the environment, and
+`handle.runtime.set_egress_policy`, which skips the handle.
 
 `check_egress` resolves hostnames from inside the environment and returns one
 `EgressHostCheck` per hostname. `result == "nxdomain"` means that the policy
@@ -540,8 +586,10 @@ is the run id of warm environments created by calling a driver's
 The run id stays in the client. It is not sent to ate-env-api, and environment
 names (`sb-…`, `warm-…`) don't contain it. So `teardown()` still releases only
 the environments that this process created and tracks. An orchestrator can't
-reap a crashed worker's environments by run id. Reaping across processes needs
-server-side labels in ate-env-api, which don't exist yet.
+reap a crashed worker's environments by run id: while server-side labels now
+exist on `ate-env-api` (when `--environment-store=configmaps` is enabled),
+fleet-level run labeling and cross-process reaping are not wired in the fleet
+SDK yet (#137).
 
 `teardown(verify=True)` returns a `TeardownReport`: of the environments that the
 reap targeted, the ones that still exist (`surviving`), counted per status
@@ -917,6 +965,18 @@ The warmer sizes pools with `fleet.set_pool_replicas(img, n)` (shrinking deletes
 idle paused actors only), reads them with `fleet.pool_size(img)` (None when the
 driver cannot tell) to trim recycled surplus, and counts claims with
 `fleet.acquired_count(img)`.
+
+`LookaheadWarmer(fleet, egress_policy=P)` sizes only the pools of `P` and
+counts only the acquires of `P`'s pools. With `egress_policy=None` or omitted
+it sizes and counts the pools of `FleetConfig.egress_policy` when the fleet
+has one, or of tasks without a policy otherwise. A trainer with several
+policies runs at most one warmer for each policy key. A trainer that grades
+with `fresh_eval_env` runs a second warmer with `egress_policy=EgressPolicy()`,
+and the first warmer's demand excludes the grades. When
+`FleetConfig.egress_policy` is `EgressPolicy()` (deny-all),
+`LookaheadWarmer(fleet)` and `LookaheadWarmer(fleet, egress_policy=EgressPolicy())`
+share one pool key, so that fleet uses a single warmer whose demand includes
+the grades.
 
 ### RL rollouts and benchmark adapters
 

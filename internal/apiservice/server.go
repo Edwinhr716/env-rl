@@ -43,7 +43,6 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // DefaultTemplate is the ActorTemplate name used when a create request
@@ -225,28 +224,30 @@ func (s *Server) isRouterClosed() bool {
 // recreateFailedImageTemplate), and the response reports it in
 // Environment.template. When rootfs_image is empty the template is used as is.
 //
-// With time_to_live, the environment gets a deadline: the create time of its
-// actor plus the value. The actor is created first, then its object in the
-// store, with the uid of the actor and the deadline (decision EM-E). When
-// that write fails, the actor is deleted, with its uid as the precondition,
-// and the create fails. A create with no time_to_live writes no object and
-// makes no call to Kubernetes.
+// With labels or time_to_live, the actor is created first, then its object in
+// the store, with the uid of the actor, its labels, and/or its deadline (the
+// create time of the actor plus time_to_live; decision EM-E). When that write
+// fails, the actor is deleted, with its uid as the precondition, and the create
+// fails. A create with neither labels nor time_to_live writes no object and
+// makes no call to Kubernetes (EM-3).
 //
-// Errors: InvalidArgument for a missing id, a negative time_to_live, a rootfs
-// image not pinned by digest, a
+// Errors: InvalidArgument for a missing id, a negative time_to_live, labels
+// outside the limits (more than 32, or a key/value outside length or encoding
+// limits), a rootfs image not pinned by digest, a
 // derived name that is too long or not a valid resource name, or a base that
 // cannot be derived from (no containers, unpinned guest image, or a command
 // that cannot be re-rooted under the guest volume). FailedPrecondition when
 // the base template does not exist in the atespace, when the derived name
-// is already held by a template running a different image, or for a
-// time_to_live on a server that runs without the store (nothing is created).
+// is already held by a template running a different image, or when
+// time_to_live or labels are set on a server that runs without the store
+// (nothing is created).
 // InvalidArgument for an egress_policy that Substrate would refuse (nothing
 // is created). When the egress policy is not written, the code of that
 // write, after the environment was deleted again; Internal when the delete
 // fails too, or when the control plane returned the actor with no uid, and
 // the environment then exists with no policy.
-// Unavailable when the deadline was not written and the environment was
-// deleted again. DeadlineExceeded
+// Unavailable when the labels or deadline were not written and the environment
+// was deleted again. DeadlineExceeded
 // or Canceled when the request ends while a recreate of its derived template
 // runs. Other control plane failures are mapped by toGRPCError.
 func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.CreateEnvironmentRequest) (resp *ateenvv1alpha.CreateEnvironmentResponse, retErr error) {
@@ -257,10 +258,16 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 	if err != nil {
 		return nil, err
 	}
+	if err := validateLabels("labels", req.GetLabels()); err != nil {
+		return nil, err
+	}
 	if ttl > 0 && s.Store == nil {
 		// Never accept and drop: the caller would wait for a delete that
 		// does not come.
-		return nil, errStoreOff("time_to_live")
+		return nil, errStoreOff("time_to_live", FeatureTimeToLive)
+	}
+	if len(req.GetLabels()) > 0 && s.Store == nil {
+		return nil, errStoreOff("labels", FeatureLabels)
 	}
 	if err := checkEgressPolicy(req.GetEgressPolicy()); err != nil {
 		return nil, err
@@ -317,7 +324,7 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 		WorkerSelector: req.GetWorkerSelector(),
 		CreateTime:     actor.GetMetadata().GetCreateTime(),
 	}
-	// The policy goes first: a failed deadline write below deletes the
+	// The policy goes first: a failed metadata write below deletes the
 	// actor, and Substrate deletes its policy with it.
 	// A request's policy replaces the server's default and is never merged
 	// with it, also when it has no rules (EG-21).
@@ -331,13 +338,13 @@ func (s *Server) CreateEnvironment(ctx context.Context, req *ateenvv1alpha.Creat
 			return nil, err
 		}
 	}
-	if ttl > 0 {
-		expire, err := s.writeCreateDeadline(ctx, atespace, actor, ttl)
+	if ttl > 0 || len(req.GetLabels()) > 0 {
+		written, err := s.writeCreateMetadata(ctx, atespace, actor, ttl, req.GetLabels())
 		if err != nil {
 			return nil, err
 		}
 		// What this call wrote: the informer can be behind it (EM-D).
-		env.ExpireTime = timestamppb.New(expire)
+		attachRecord(env, written)
 	}
 	return &ateenvv1alpha.CreateEnvironmentResponse{Environment: env}, nil
 }
@@ -567,7 +574,7 @@ func (s *Server) GetEnvironment(ctx context.Context, req *ateenvv1alpha.GetEnvir
 	setSpanActorAttributes(ctx, actor)
 
 	return &ateenvv1alpha.GetEnvironmentResponse{
-		Environment: s.withDeadline(ActorToEnvironment(actor), actor.GetMetadata().GetUid()),
+		Environment: s.withMetadata(ActorToEnvironment(actor), actor.GetMetadata().GetUid()),
 	}, nil
 }
 
@@ -581,17 +588,24 @@ const (
 )
 
 // ListEnvironments returns one page of the environments of one atespace: one
-// page of Substrate's actors, each converted as GetEnvironment does, with
-// Substrate's token for the next page.
+// page of Substrate's actors (or, when label_selector is set, the matching IDs
+// from the store informer in ascending ID order per EM-G, each fetched via
+// GetActor with missing or UID-mismatched orphans skipped), each converted as
+// GetEnvironment does, with a token for the next page (Substrate's opaque token
+// without label_selector, or the last ID taken before status filtering with
+// label_selector).
 //
 // The statuses filter applies to the page after the read. A page can thus
 // hold fewer environments than page_size, or none, while next_page_token is
 // set.
 //
 // Errors: InvalidArgument for a negative page_size, a status outside
-// EnvironmentStatus, or a page_token Substrate refuses. PermissionDenied for
-// an atespace outside ListEnvironmentsAtespaces. Other control plane failures are mapped
-// by toGRPCError.
+// EnvironmentStatus, a label_selector outside label limits, a non-DNS-label
+// page_token with label_selector, or a page_token Substrate refuses.
+// FailedPrecondition when label_selector is non-empty and the server runs
+// without the environment store. PermissionDenied for an atespace outside
+// ListEnvironmentsAtespaces. Other control plane failures are mapped by
+// toGRPCError.
 func (s *Server) ListEnvironments(ctx context.Context, req *ateenvv1alpha.ListEnvironmentsRequest) (*ateenvv1alpha.ListEnvironmentsResponse, error) {
 	atespace := req.GetAtespace()
 	if atespace == "" {
@@ -617,6 +631,15 @@ func (s *Server) ListEnvironments(ctx context.Context, req *ateenvv1alpha.ListEn
 		}
 		keep[st] = true
 	}
+	if err := validateLabels("label_selector", req.GetLabelSelector()); err != nil {
+		return nil, err
+	}
+	if len(req.GetLabelSelector()) > 0 {
+		if s.Store == nil {
+			return nil, errStoreOff("label_selector", FeatureLabels)
+		}
+		return s.listEnvironmentsByLabels(ctx, atespace, req.GetLabelSelector(), size, req.GetPageToken(), keep)
+	}
 
 	actors, next, err := s.client.ListPage(ctx, atespace, size, req.GetPageToken())
 	if err != nil {
@@ -624,7 +647,7 @@ func (s *Server) ListEnvironments(ctx context.Context, req *ateenvv1alpha.ListEn
 	}
 	resp := &ateenvv1alpha.ListEnvironmentsResponse{NextPageToken: next}
 	for _, actor := range actors {
-		env := s.withDeadline(ActorToEnvironment(actor), actor.GetMetadata().GetUid())
+		env := s.withMetadata(ActorToEnvironment(actor), actor.GetMetadata().GetUid())
 		if len(keep) > 0 && !keep[env.GetStatus()] {
 			continue
 		}
