@@ -1,6 +1,6 @@
 # Plan: Tunix integration
 
-Status: draft, checked against `env-rl` `main` at `ba5a1f2`, and against `google/tunix` `main` at
+Status: draft, checked against `env-rl` `main` at `3d004b3`, and against `google/tunix` `main` at
 `60bf6fc` on 2026-12-08. The criteria are in [acceptance-criteria.md](./acceptance-criteria.md);
 issue #146.
 
@@ -33,15 +33,15 @@ The
 hold one fleet per process. They build it, warm it, hand it to the environment class and tear it
 down.
 
-| What the utilities do      | On agent-sandbox                                                            | On Substrate                                                                                                                                       |
-| -------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Select the backend         | `use_agent_sandbox`                                                         | `sandbox_backend`, next to `use_agent_sandbox`. A false `use_agent_sandbox` keeps the fleet off.                                                   |
-| Build the fleet            | A fleet from a cluster config and a pod template, in a Kubernetes namespace | `SandboxFleet` from `FleetConfig`: `endpoint`, `tenancy` (the atespace) and `template` (an optional base template)                                 |
-| Name the task images       | An optional prefix rewrite of the image name                                | A tag-to-digest map written before the run (section 2.5), since an environment takes an image pinned by digest only                                |
-| Warm before step 0         | Warm pools that the processes of a run share                                | `PreflightWarmer`, which puts each task image on the nodes. A pool lives in one process.                                                           |
-| Warm ahead of the rollouts | A lookahead over the dataset iterator that resizes the warm pools           | `LookaheadWarmer`, behind the same dataset iterator                                                                                                |
-| Patch R2E-Gym at start-up  | Routes R2E-Gym's sandbox backend to the fleet handle                        | A second patch, so that R2E-Gym runs without a Docker or a Kubernetes client                                                                       |
-| Tear down                  | The fleet teardown, and a reap by run id                                    | `SandboxFleet.teardown`, from Tunix's own handlers at exit and on `SIGTERM`. Tunix does not set `FleetConfig.exit_hooks`, which is off by default. |
+| What the utilities do      | On agent-sandbox                                                            | On Substrate                                                                                                                                                     |
+| -------------------------- | --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Select the backend         | `use_agent_sandbox`                                                         | `sandbox_backend`, next to `use_agent_sandbox`. A false `use_agent_sandbox` keeps the fleet off.                                                                 |
+| Build the fleet            | A fleet from a cluster config and a pod template, in a Kubernetes namespace | `SandboxFleet` from `FleetConfig`: `endpoint`, `tenancy` (the atespace) and `template` (an optional base template)                                               |
+| Name the task images       | An optional prefix rewrite of the image name                                | A tag-to-digest map written before the run (section 2.5), since an environment takes an image pinned by digest only                                              |
+| Warm before step 0         | Warm pools that the processes of a run share                                | `PreflightWarmer`, which puts each task image on the nodes. A pool lives in one process.                                                                         |
+| Warm ahead of the rollouts | A lookahead over the dataset iterator that resizes the warm pools           | `LookaheadWarmer`, behind the same dataset iterator. Tunix does not warm the deny-all pool of the grading environment yet, so each clean grade is a cold create. |
+| Patch R2E-Gym at start-up  | Routes R2E-Gym's sandbox backend to the fleet handle                        | A second patch, so that R2E-Gym runs without a Docker or a Kubernetes client                                                                                     |
+| Tear down                  | The fleet teardown, and a reap by run id                                    | `SandboxFleet.teardown`, from Tunix's own handlers at exit and on `SIGTERM`. Tunix does not set `FleetConfig.exit_hooks`, which is off by default.               |
 
 ### 2.2 Environment class
 
@@ -49,15 +49,15 @@ The
 [environment class](https://github.com/google/tunix/blob/60bf6fc812e516bce78f51b0ee28a1d9e8d7f680/examples/deepswe/swe_env.py)
 runs one episode: it acquires a sandbox, runs the agent's tool calls, grades and releases.
 
-| What the class does                          | SDK call on Substrate                                                   |
-| -------------------------------------------- | ----------------------------------------------------------------------- |
-| Acquire a sandbox for the task, with retries | `SandboxFleet.acquire`                                                  |
-| Build R2E-Gym's environment on the sandbox   | `make_fleet_repo_env` of the R2E-Gym adapter                            |
-| Copy R2E-Gym's tool files into the sandbox   | `r2egym_command_files` of the R2E-Gym adapter                           |
-| Run a tool call                              | The adapter's runtime, which runs each command through the fleet handle |
-| Grade in the agent's sandbox                 | The adapter's runtime, with R2E-Gym's own grading                       |
-| Grade in a clean sandbox (opt-in)            | `fresh_eval_env`, which holds a second environment for the grade        |
-| Release the sandbox                          | `SandboxFleet.release`                                                  |
+| What the class does                          | SDK call on Substrate                                                                                                 |
+| -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| Acquire a sandbox for the task, with retries | `SandboxFleet.acquire`                                                                                                |
+| Build R2E-Gym's environment on the sandbox   | `make_fleet_repo_env` of the R2E-Gym adapter                                                                          |
+| Copy R2E-Gym's tool files into the sandbox   | `r2egym_command_files` of the R2E-Gym adapter                                                                         |
+| Run a tool call                              | The adapter's runtime, which runs each command through the fleet handle                                               |
+| Grade in the agent's sandbox                 | The adapter's runtime, with R2E-Gym's own grading                                                                     |
+| Grade in a clean sandbox (opt-in)            | `fresh_eval_env`, which holds a second environment for the grade. That environment has no network by default (FL-32). |
+| Release the sandbox                          | `SandboxFleet.release`                                                                                                |
 
 ### 2.3 OpenHands workspace
 
@@ -76,7 +76,7 @@ section lists what the example needs beyond sections 2.1 and 2.2, and where it d
 | A base template that carries the layer             | Registered by the operator, with the agent-server as a sidecar and its session key. The example has to name it.                                                                                                                                                                                                                                                                      |
 | A path from the rollout worker to the agent-server | The port proxy of `ate-env-api`. The workspace sends the session key of the template.                                                                                                                                                                                                                                                                                                |
 | Task images that can run the layer                 | Each task image needs glibc 2.31 or newer.                                                                                                                                                                                                                                                                                                                                           |
-| A clean grade                                      | `fresh_eval_env` of the R2E-Gym adapter, as in section 2.2                                                                                                                                                                                                                                                                                                                           |
+| A clean grade                                      | `fresh_eval_env` of the R2E-Gym adapter, as in section 2.2. The grading environment has no network by default.                                                                                                                                                                                                                                                                       |
 | No second container in the sandbox                 | On agent-sandbox, the example passes a container name to `make_fleet_repo_env` and defers the setup on the handle, in order to reach a second container of the pod. `make_fleet_repo_env` here takes no container. On Substrate, the example does neither: with the OpenHands scaffold it builds no R2E-Gym environment for the rollout, and the grade runs in a second environment. |
 
 ### 2.4 Harbor provider and tools
@@ -86,19 +86,19 @@ of [`integrations/harbor`](../../../integrations/harbor/README.md). The
 [Harbor plan](../harbor/README.md) owns the provider. This section lists only what a training run
 needs from it.
 
-| What a training run needs                          | What the provider does today                                                                      |
-| -------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| Tools on `PATH` in any task image                  | The `tool_paths` setting with a runtime layer (HB-18)                                             |
-| Tasks that forbid network access                   | Maps the task's network mode to an egress policy (HB-31 to HB-40)                                 |
-| A lost sandbox reported as an infrastructure fault | Passes the client's transport error through unchanged (#139)                                      |
-| A timed-out command told apart from a killed one   | Returns exit code 137 at the deadline (HB-15)                                                     |
-| A bound on the output of one command               | Returns the whole output of a command, without a cap                                              |
-| Task images without a registry lookup per trial    | Uses a digest reference as is. Resolves a tag once per process, and needs `docker` for it (HB-9). |
-| No environment left after a cancelled start        | Deletes the environment when a start fails or is cancelled (HB-2)                                 |
+| What a training run needs                          | What the provider does today                                                                                    |
+| -------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| Tools on `PATH` in any task image                  | The `tool_paths` setting with a runtime layer (HB-18)                                                           |
+| Tasks that forbid network access                   | Maps the task's network mode to an egress policy (HB-31 to HB-40)                                               |
+| A lost sandbox reported as an infrastructure fault | Passes the client's transport error through unchanged. #139 tracks it, and its `HB-` rows are in review (#150). |
+| A timed-out command told apart from a killed one   | Returns exit code 137 at the deadline (HB-15)                                                                   |
+| A bound on the output of one command               | Returns the whole output of a command, without a cap                                                            |
+| Task images without a registry lookup per trial    | Uses a digest reference as is. Resolves a tag once per process, and needs `docker` for it (HB-9).               |
+| No environment left after a cancelled start        | Deletes the environment when a start fails or is cancelled (HB-2)                                               |
 
-The first two rows and the last one are met. Each of the other four is a candidate for an issue and
-an `HB-` row. The rows on the exit code and on the output come from reading the provider, not from a
-run.
+The first two rows and the last one are met, and the third has its issue. Each of the other three is
+a candidate for an issue and an `HB-` row. The rows on the exit code and on the output come from
+reading the provider, not from a run.
 
 ### 2.5 Configuration and recipe
 
@@ -139,16 +139,16 @@ the agent-server layer and registers its base template.
 Tunix needs the items below from this repository. Each one belongs to another plan, and this plan
 only points at it.
 
-| Tunix need                                       | Why                                                                                | Owner                                   |
-| ------------------------------------------------ | ---------------------------------------------------------------------------------- | --------------------------------------- |
-| A default egress policy                          | R2E-Gym installs a package in every sandbox, and its tasks declare no network mode | Egress plan, on `main` (EG-20 to EG-28) |
-| A time to live that the fleet renews             | A hard-killed rollout worker leaves its environments behind                        | #132, fleet plan                        |
-| Labels on an environment                         | A reap has to tell one run, and one worker, from another                           | #29, API plan                           |
-| Reap and verify by label, from any process       | The launcher cleans up after a dead worker while the run continues                 | #137, fleet plan                        |
-| The crash reason on an environment               | A lost rollout is classified by the reason                                         | #138, API plan                          |
-| A lost sandbox raised as an infrastructure error | The R2E-Gym adapter and the OpenHands workspace return it as a failed result today | #139                                    |
-| A liveness check                                 | An episode must not continue on a dead or replaced sandbox                         | #140, API and fleet plans               |
-| Fault tiers in the run report                    | A run reports its infra fault rate apart from the agent's failures                 | #141, telemetry plan                    |
+| Tunix need                                       | Why                                                                                | Owner                                                                     |
+| ------------------------------------------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
+| A default egress policy                          | R2E-Gym installs a package in every sandbox, and its tasks declare no network mode | Egress plan, on `main` (EG-20 to EG-28)                                   |
+| A time to live that the fleet renews             | A hard-killed rollout worker leaves its environments behind                        | #132, fleet plan                                                          |
+| Labels on an environment                         | A reap has to tell one run, and one worker, from another                           | API plan, on `main` (EM-4, EM-5). The fleet does not set them yet (#137). |
+| Reap and verify by label, from any process       | The launcher cleans up after a dead worker while the run continues                 | #137, fleet plan                                                          |
+| The crash reason on an environment               | A lost rollout is classified by the reason                                         | #138, API plan                                                            |
+| A lost sandbox raised as an infrastructure error | The R2E-Gym adapter and the OpenHands workspace return it as a failed result today | #139                                                                      |
+| A liveness check                                 | An episode must not continue on a dead or replaced sandbox                         | #140, API and fleet plans                                                 |
+| Fault tiers in the run report                    | A run reports its infra fault rate apart from the agent's failures                 | #141, telemetry plan                                                      |
 
 ## 4. What it does not cover, and why
 
@@ -187,12 +187,14 @@ before Tunix moves a pin.
 ## 6. Order of the open work
 
 1. The criteria of this plan, in their own pull request.
-2. The tests of TX-28 and TX-29, for the keyword arguments that Tunix passes (#146).
-3. The time to live on the fleet (#132), then labels (#29) and the reap by label (#137).
+2. The tests of TX-28 to TX-31, for the keyword arguments that Tunix passes (#146).
+3. The time to live on the fleet (#132), then the reap by label (#137). The labels that the reap
+   needs are on `main`.
 4. The infrastructure error in the R2E-Gym adapter (#139), then the crash reason (#138) and the
    liveness check (#140).
 5. The fault tiers in the run report (#141).
-6. The Substrate backend merged in Tunix, and the recipe published there.
+6. The Substrate backend merged in Tunix, and the recipe published there. Tunix also warms the
+   deny-all pool of the grading environment, with a second `LookaheadWarmer` or with `warm_image`.
 7. The cluster runs of TX-14 to TX-18 (#146).
 8. The asks of section 2.4 moved into the Harbor provider, one issue for each.
 
