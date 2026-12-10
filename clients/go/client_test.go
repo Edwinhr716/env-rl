@@ -1474,19 +1474,40 @@ func TestAE21CrashReason(t *testing.T) {
 	}
 }
 
-type oversizedListStub struct {
+type listStub struct {
 	ateenvv1alpha.UnimplementedEnvironmentServiceServer
-	envs []*ateenvv1alpha.Environment
+	byToken map[string]*ateenvv1alpha.ListEnvironmentsResponse
 }
 
-func (s *oversizedListStub) ListEnvironments(context.Context, *ateenvv1alpha.ListEnvironmentsRequest) (*ateenvv1alpha.ListEnvironmentsResponse, error) {
-	return &ateenvv1alpha.ListEnvironmentsResponse{Environments: s.envs}, nil
+func (s *listStub) ListEnvironments(_ context.Context, req *ateenvv1alpha.ListEnvironmentsRequest) (*ateenvv1alpha.ListEnvironmentsResponse, error) {
+	return s.byToken[req.GetPageToken()], nil
+}
+
+func exactSizeListResponse(t *testing.T, targetBytes int) *ateenvv1alpha.ListEnvironmentsResponse {
+	t.Helper()
+	makeResp := func(reasonLen int) *ateenvv1alpha.ListEnvironmentsResponse {
+		return &ateenvv1alpha.ListEnvironmentsResponse{
+			Environments: []*ateenvv1alpha.Environment{{
+				Id:          "exact",
+				Atespace:    "ate-env",
+				Status:      ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_CRASHED,
+				CrashReason: strings.Repeat("a", reasonLen),
+			}},
+		}
+	}
+	probe := makeResp(targetBytes)
+	reasonLen := targetBytes - (proto.Size(probe) - targetBytes)
+	resp := makeResp(reasonLen)
+	if got := proto.Size(resp); got != targetBytes {
+		t.Fatalf("exactSizeListResponse(%d) encoded %d bytes", targetBytes, got)
+	}
+	return resp
 }
 
 // TestAE21ListFullPageCrashedEnvironments checks AE-21: the Go client sets a
 // 32 MiB gRPC max receive size so listing a full MaxListPageSize (1,000) page
 // of crashed environments at field limits (> 17 MiB) works, DialOptions can
-// override it in both directions, and responses above 32 MiB are rejected by default.
+// override it in both directions, and the exact 32 MiB wire boundary holds.
 func TestAE21ListFullPageCrashedEnvironments(t *testing.T) {
 	f := newFixture(t)
 	ctx := t.Context()
@@ -1595,28 +1616,39 @@ func TestAE21ListFullPageCrashedEnvironments(t *testing.T) {
 		}
 	}
 
-	// Upper 32 MiB cap: a >32 MiB response (2,000 environments) is rejected by default
-	// and succeeds with a 64 MiB DialOptions override.
-	doubled := append(slices.Clone(resp.GetEnvironments()), resp.GetEnvironments()...)
-	if got := proto.Size(&ateenvv1alpha.ListEnvironmentsResponse{Environments: doubled}); got <= 32<<20 {
-		t.Fatalf("doubled response size = %d, want > %d (32 MiB)", got, 32<<20)
-	}
+	// Exact 32 MiB wire boundary: 32 MiB succeeds by default, 32 MiB + 1 fails
+	// by default with ResourceExhausted, and a 64 MiB DialOptions override succeeds.
+	const maxRecv = 32 << 20
+	exactResp := exactSizeListResponse(t, maxRecv)
+	overResp := exactSizeListResponse(t, maxRecv+1)
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	oversizedGS := grpc.NewServer()
-	ateenvv1alpha.RegisterEnvironmentServiceServer(oversizedGS, &oversizedListStub{envs: doubled})
-	go oversizedGS.Serve(lis)
-	t.Cleanup(oversizedGS.Stop)
+	boundaryGS := grpc.NewServer()
+	ateenvv1alpha.RegisterEnvironmentServiceServer(boundaryGS, &listStub{
+		byToken: map[string]*ateenvv1alpha.ListEnvironmentsResponse{
+			"":     exactResp,
+			"over": overResp,
+		},
+	})
+	go boundaryGS.Serve(lis)
+	t.Cleanup(boundaryGS.Stop)
 
 	defaultClient, err := env.NewClient(env.ClientOptions{Endpoint: lis.Addr().String()})
 	if err != nil {
 		t.Fatalf("NewClient(default): %v", err)
 	}
 	t.Cleanup(func() { defaultClient.Close() })
-	if _, err := defaultClient.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{PageSize: apiservice.MaxListPageSize}); status.Code(err) != codes.ResourceExhausted {
-		t.Errorf("default client on >32 MiB List: got %v (code %v), want ResourceExhausted", err, status.Code(err))
+	gotExact, err := defaultClient.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{PageSize: apiservice.MaxListPageSize})
+	if err != nil {
+		t.Fatalf("default client on exact 32 MiB List: %v", err)
+	}
+	if len(gotExact.GetEnvironments()) != 1 || gotExact.GetEnvironments()[0].GetId() != "exact" {
+		t.Errorf("exact 32 MiB List returned %v, want 1 env \"exact\"", gotExact.GetEnvironments())
+	}
+	if _, err := defaultClient.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{PageSize: apiservice.MaxListPageSize, PageToken: "over"}); status.Code(err) != codes.ResourceExhausted {
+		t.Errorf("default client on 32 MiB + 1 List: got %v (code %v), want ResourceExhausted", err, status.Code(err))
 	}
 
 	largeClient, err := env.NewClient(env.ClientOptions{
@@ -1627,11 +1659,11 @@ func TestAE21ListFullPageCrashedEnvironments(t *testing.T) {
 		t.Fatalf("NewClient(64 MiB): %v", err)
 	}
 	t.Cleanup(func() { largeClient.Close() })
-	largeResp, err := largeClient.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{PageSize: apiservice.MaxListPageSize})
+	largeResp, err := largeClient.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{PageSize: apiservice.MaxListPageSize, PageToken: "over"})
 	if err != nil {
-		t.Fatalf("64 MiB List: %v", err)
+		t.Fatalf("64 MiB List on 32 MiB + 1: %v", err)
 	}
-	if len(largeResp.GetEnvironments()) != len(doubled) {
-		t.Errorf("64 MiB List returned %d environments, want %d", len(largeResp.GetEnvironments()), len(doubled))
+	if len(largeResp.GetEnvironments()) != 1 || largeResp.GetEnvironments()[0].GetId() != "exact" {
+		t.Errorf("64 MiB List returned %v, want 1 env \"exact\"", largeResp.GetEnvironments())
 	}
 }

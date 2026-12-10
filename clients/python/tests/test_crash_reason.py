@@ -260,31 +260,60 @@ async def test_ae21_list_full_page_crashed_environments():
             await small_client.close()
             small_client = None
 
-        # Upper 32 MiB cap: a >32 MiB response (2,000 environments) is rejected by default
-        # and succeeds with a 64 MiB channel_options override.
-        class _OversizedListServicer(env_pb2_grpc.EnvironmentServiceServicer):
-            async def ListEnvironments(self, request, context):
-                envs = list(service.environments.values())
-                return env_pb2.ListEnvironmentsResponse(environments=envs + envs)
+        # Exact 32 MiB wire boundary: 32 MiB succeeds by default, 32 MiB + 1 fails
+        # by default with RESOURCE_EXHAUSTED, and a 64 MiB channel_options override succeeds.
+        def _exact_size_response(target_bytes: int) -> env_pb2.ListEnvironmentsResponse:
+            def _make(reason_len: int) -> env_pb2.ListEnvironmentsResponse:
+                return env_pb2.ListEnvironmentsResponse(
+                    environments=[
+                        env_pb2.Environment(
+                            id="exact",
+                            atespace="ate-env",
+                            status=env_pb2.ENVIRONMENT_STATUS_CRASHED,
+                            crash_reason="a" * reason_len,
+                        )
+                    ]
+                )
 
-        oversized_server = grpc.aio.server()
-        env_pb2_grpc.add_EnvironmentServiceServicer_to_server(_OversizedListServicer(), oversized_server)
-        oversized_port = oversized_server.add_insecure_port("127.0.0.1:0")
-        await oversized_server.start()
+            probe = _make(target_bytes)
+            reason_len = target_bytes - (len(probe.SerializeToString()) - target_bytes)
+            resp = _make(reason_len)
+            assert len(resp.SerializeToString()) == target_bytes
+            return resp
+
+        max_recv = 32 * 1024 * 1024
+        exact_resp = _exact_size_response(max_recv)
+        over_resp = _exact_size_response(max_recv + 1)
+
+        class _BoundaryListServicer(env_pb2_grpc.EnvironmentServiceServicer):
+            async def ListEnvironments(self, request, context):
+                return over_resp if request.page_token == "over" else exact_resp
+
+        boundary_server = grpc.aio.server()
+        env_pb2_grpc.add_EnvironmentServiceServicer_to_server(_BoundaryListServicer(), boundary_server)
+        boundary_port = boundary_server.add_insecure_port("127.0.0.1:0")
+        await boundary_server.start()
         try:
-            mid_client = Client(f"127.0.0.1:{oversized_port}")
+            mid_client = Client(f"127.0.0.1:{boundary_port}")
+            exact_page = await mid_client.list_environments(atespace=long_atespace, page_size=1000)
+            assert [e.id for e in exact_page.environments] == ["exact"]
+
             with pytest.raises(RpcError) as exc_info:
-                await mid_client.list_environments(atespace=long_atespace, page_size=1000)
+                await mid_client.list_environments(
+                    atespace=long_atespace, page_size=1000, page_token="over"
+                )
             assert exc_info.value.code == grpc.StatusCode.RESOURCE_EXHAUSTED
 
             large_client = Client(
-                f"127.0.0.1:{oversized_port}",
+                f"127.0.0.1:{boundary_port}",
                 channel_options=[("grpc.max_receive_message_length", 64 * 1024 * 1024)],
             )
-            large_page = await large_client.list_environments(atespace=long_atespace, page_size=1000)
-            assert len(large_page.environments) == 2000
+            large_page = await large_client.list_environments(
+                atespace=long_atespace, page_size=1000, page_token="over"
+            )
+            assert [e.id for e in large_page.environments] == ["exact"]
         finally:
-            await oversized_server.stop(None)
+            await boundary_server.stop(None)
     finally:
         if small_client is not None:
             await small_client.close()

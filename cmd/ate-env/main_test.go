@@ -596,7 +596,7 @@ func TestAE22GetCrashReasonCommand(t *testing.T) {
 				Atespace:    "ate-env",
 				Template:    &ateenvv1alpha.Template{Atespace: "ate-env", Name: "default-template"},
 				Status:      ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_CRASHED,
-				CrashReason: "resume failed: \x1b[2J\x1b]0;title\x07boom\nnode: fake-node\r\nstatus: running",
+				CrashReason: "échec: \x1b[2J\x1b]0;title\x07boom\nnode: fake-node\r\nstatus: running",
 				Node:        "worker-4",
 			},
 			"running": {
@@ -641,7 +641,7 @@ func TestAE22GetCrashReasonCommand(t *testing.T) {
 	}
 	const wantCtrlBlock = `template: ate-env/default-template` + "\n" +
 		`status: crashed` + "\n" +
-		`crash reason: resume failed: \x1b[2J\x1b]0;title\aboom\nnode: fake-node\r\nstatus: running` + "\n" +
+		`crash reason: échec: \x1b[2J\x1b]0;title\aboom\nnode: fake-node\r\nstatus: running` + "\n" +
 		`node: worker-4` + "\n"
 	if !strings.Contains(out, wantCtrlBlock) {
 		t.Errorf("get crashed-ctrl output = %q, want block %q", out, wantCtrlBlock)
@@ -668,7 +668,7 @@ func TestAE22GetCrashReasonCommand(t *testing.T) {
 	}{
 		{"crashed-msg", "restore failed: snapshot missing"},
 		{"crashed-empty", ""},
-		{"crashed-ctrl", "resume failed: \x1b[2J\x1b]0;title\x07boom\nnode: fake-node\r\nstatus: running"},
+		{"crashed-ctrl", "échec: \x1b[2J\x1b]0;title\x07boom\nnode: fake-node\r\nstatus: running"},
 		{"running", ""},
 	} {
 		jsonOut, err := runCLI(t, "get", tc.id, "--json", "--api", lis.Addr().String())
