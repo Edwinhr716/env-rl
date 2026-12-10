@@ -31,6 +31,7 @@ import (
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/emptypb"
@@ -341,5 +342,126 @@ func TestEG49WaitOlderGuestFailsFastThroughRouter(t *testing.T) {
 	got, err := te.envClient.GetEnvironmentEgressPolicy(ctx, &ateenvv1alpha.GetEnvironmentEgressPolicyRequest{Id: "eg-49"})
 	if err != nil || !slices.Equal(got.GetEgressPolicy().GetRules()[0].GetTlsPassthrough().GetHostnames(), []string{"pypi.org"}) {
 		t.Errorf("GetEnvironmentEgressPolicy = %v, %v; want the new rules", got, err)
+	}
+}
+
+// TestWF16CheckEnvironmentEgressCrashedSkipsRouter checks WF-16: with non-empty
+// hostnames on a CRASHED actor, CheckEnvironmentEgress fails at once with
+// FailedPrecondition, the crashed trailer, and the crash reason when set,
+// sending zero router probes and no second actor read (and evicting the awake
+// cache when ReactiveWake is enabled).
+func TestWF16CheckEnvironmentEgressCrashedSkipsRouter(t *testing.T) {
+	for _, reactive := range []bool{false, true} {
+		for _, reason := range []string{"worker node preempted", ""} {
+			name := fmt.Sprintf("reactive=%t/reason=%t", reactive, reason != "")
+			t.Run(name, func(t *testing.T) {
+				te := newFullTestEnv(t)
+				te.srv.ReactiveWake = reactive
+				te.srv.WakeBudget = 5 * time.Second
+				fake := &fakeNetwork{}
+				id := fmt.Sprintf("wf16-%t-%t", reactive, reason != "")
+				registerNetworkGuest(t, te, id, fake)
+
+				var routed atomic.Int32
+				te.router.Running = func(actorID string) bool {
+					routed.Add(1)
+					return te.control.Status(actorID) == ateapipb.ActorState_ACTOR_STATE_RUNNING
+				}
+
+				if reactive {
+					if _, err := check(te, id, "pypi.org"); err != nil {
+						t.Fatalf("warm CheckEnvironmentEgress: %v", err)
+					}
+					if !te.srv.IsAwakeCached(apiservice.DefaultAtespace + "/" + id) {
+						t.Fatal("expected environment to be cached awake before crash")
+					}
+				}
+
+				if reason != "" {
+					te.control.Crash(id, reason)
+				} else {
+					te.control.SetState(id, ateapipb.ActorState_ACTOR_STATE_CRASHED)
+				}
+
+				routedBefore := routed.Load()
+				getsBefore := te.control.Gets()
+				resolveBefore := len(fake.calls())
+				_, wakeBefore := te.router.GuestRequests("/ateenv.v1alpha.ProcessService/GetProcess")
+
+				var trailer metadata.MD
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				_, err := te.envClient.CheckEnvironmentEgress(ctx, &ateenvv1alpha.CheckEnvironmentEgressRequest{
+					Id:        id,
+					Hostnames: []string{"pypi.org"},
+				}, grpc.Trailer(&trailer))
+
+				if status.Code(err) != codes.FailedPrecondition {
+					t.Fatalf("code = %v (%v), want FailedPrecondition", status.Code(err), err)
+				}
+				if got := trailer.Get(apiservice.StartFailureKey); len(got) != 1 || got[0] != apiservice.StartFailureCrashed {
+					t.Errorf("trailer %s = %v, want [%q]", apiservice.StartFailureKey, got, apiservice.StartFailureCrashed)
+				}
+				if reason != "" && !strings.Contains(status.Convert(err).Message(), reason) {
+					t.Errorf("message %q does not contain crash reason %q", err, reason)
+				}
+				if got := routed.Load() - routedBefore; got != 0 {
+					t.Errorf("router saw %d calls, want 0", got)
+				}
+				if got := te.control.Gets() - getsBefore; got != 1 {
+					t.Errorf("GetActor calls = %d, want 1", got)
+				}
+				if got := len(fake.calls()) - resolveBefore; got != 0 {
+					t.Errorf("ResolveHosts calls = %d, want 0", got)
+				}
+				if _, total := te.router.GuestRequests("/ateenv.v1alpha.ProcessService/GetProcess"); total-wakeBefore != 0 {
+					t.Errorf("wake probes = %d, want 0", total-wakeBefore)
+				}
+				if reactive && te.srv.IsAwakeCached(apiservice.DefaultAtespace+"/"+id) {
+					t.Error("expected crashed environment to be evicted from awake cache")
+				}
+			})
+		}
+	}
+}
+
+// TestWF16CheckEnvironmentEgressEmptyHostnamesKeepsEG34 checks WF-16 and
+// EG-34: an empty hostnames list on a CRASHED environment still returns {}
+// with no error, no crashed trailer, and zero router calls.
+func TestWF16CheckEnvironmentEgressEmptyHostnamesKeepsEG34(t *testing.T) {
+	te := newFullTestEnv(t)
+	fake := &fakeNetwork{}
+	registerNetworkGuest(t, te, "wf16-empty", fake)
+	var routed atomic.Int32
+	te.router.Running = func(actorID string) bool {
+		routed.Add(1)
+		return te.control.Status(actorID) == ateapipb.ActorState_ACTOR_STATE_RUNNING
+	}
+	te.control.Crash("wf16-empty", "oom")
+
+	for _, hosts := range [][]string{nil, {}} {
+		getsBefore := te.control.Gets()
+		var trailer metadata.MD
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		got, err := te.envClient.CheckEnvironmentEgress(ctx, &ateenvv1alpha.CheckEnvironmentEgressRequest{
+			Id:        "wf16-empty",
+			Hostnames: hosts,
+		}, grpc.Trailer(&trailer))
+		cancel()
+		if err != nil || len(got.GetResults()) != 0 {
+			t.Fatalf("hosts=%v: got (%v, %v), want empty response with nil error", hosts, got, err)
+		}
+		if v := trailer.Get(apiservice.StartFailureKey); len(v) != 0 {
+			t.Errorf("hosts=%v: trailer %s = %v, want empty", hosts, apiservice.StartFailureKey, v)
+		}
+		if got := te.control.Gets() - getsBefore; got != 1 {
+			t.Errorf("hosts=%v: GetActor calls = %d, want 1", hosts, got)
+		}
+	}
+	if routed.Load() != 0 {
+		t.Errorf("router saw %d calls, want 0", routed.Load())
+	}
+	if len(fake.calls()) != 0 {
+		t.Errorf("ResolveHosts calls = %v, want 0", fake.calls())
 	}
 }

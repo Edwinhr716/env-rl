@@ -80,9 +80,10 @@ const DefaultWakeStateReadCap = 5 * time.Second
 const StartFailureKey = "ate-env-start-failure"
 
 const (
-	// StartFailureCrashed: the control plane moved the environment to
-	// CRASHED while it was waking (FailedPrecondition; the message carries
-	// the control plane's crash reason).
+	// StartFailureCrashed: the environment is CRASHED (or the router reported
+	// ACTOR_STATE_CRASHED while state reads failed transiently) during a wake
+	// or fast-path check (FailedPrecondition; the message carries the control
+	// plane's crash reason or router error).
 	StartFailureCrashed = "crashed"
 	// StartFailureNoCapacity: no worker had room to run the environment for
 	// the whole WakeNoCapacityGrace (ResourceExhausted).
@@ -99,6 +100,65 @@ const routerNoCapacityText = "no worker has room for the actor"
 // has room for the actor.
 func routerNoCapacity(err error) bool {
 	return err != nil && strings.Contains(err.Error(), routerNoCapacityText)
+}
+
+// routerActorCrashedText is the substring in Substrate's atenet router 503
+// message when resuming an actor that is already in ACTOR_STATE_CRASHED.
+const routerActorCrashedText = "(got: ACTOR_STATE_CRASHED,"
+
+// routerActorCrashed reports whether err is the router saying that the
+// actor is already in ACTOR_STATE_CRASHED.
+func routerActorCrashed(err error) bool {
+	return err != nil && strings.Contains(err.Error(), routerActorCrashedText)
+}
+
+// crashedError records a crashed create_to_ready observation when pending,
+// attaches StartFailureCrashed to the call's trailers, and returns
+// FailedPrecondition carrying the control plane's crash reason when set or
+// fallbackErr otherwise.
+func (s *Server) crashedError(ctx context.Context, atespace, id, detail string, st *ateapipb.ActorStatus, fallbackErr error) error {
+	s.finishCreate(atespace, id, telemetry.ReadyStatusCrashed)
+	setStartFailure(ctx, StartFailureCrashed)
+	if reason := st.GetCrash().GetMessage(); reason != "" {
+		return status.Errorf(codes.FailedPrecondition, "environment %s/%s %s: %s", atespace, id, detail, reason)
+	}
+	if fallbackErr != nil {
+		return status.Errorf(codes.FailedPrecondition, "environment %s/%s %s: %v", atespace, id, detail, fallbackErr)
+	}
+	return status.Errorf(codes.FailedPrecondition, "environment %s/%s %s", atespace, id, detail)
+}
+
+// fastPathUnavailableStateErr runs the bounded read-only actor-state check
+// after a fast-path Unavailable under ReactiveWake (WF-15). When the actor
+// is CRASHED or DELETING, it fails at once with FailedPrecondition (with the
+// StartFailureCrashed trailer and crash reason or routerErr fallback) or
+// NotFound, with zero backoff and no second router probe. If ctx ends during
+// the read, it returns ctx's status error. In any other state, or if the
+// read fails while ctx is live, it returns nil so idempotent calls wake and
+// retry per WF-11 and non-idempotent calls return routerErr without
+// replaying.
+func (s *Server) fastPathUnavailableStateErr(ctx context.Context, atespace, id string, routerErr error) error {
+	readCap := s.WakeStateReadCap
+	if readCap <= 0 {
+		readCap = DefaultWakeStateReadCap
+	}
+	readCtx, cancel := context.WithTimeout(ctx, readCap)
+	st, serr := s.actorStatus(readCtx, atespace, id)
+	cancel()
+	if serr != nil {
+		if ctx.Err() != nil {
+			return status.FromContextError(ctx.Err()).Err()
+		}
+		return nil
+	}
+	switch st.GetState() {
+	case ateapipb.ActorState_ACTOR_STATE_CRASHED:
+		return s.crashedError(ctx, atespace, id, "crashed", st, routerErr)
+	case ateapipb.ActorState_ACTOR_STATE_DELETING:
+		return status.Errorf(codes.NotFound, "environment %s/%s is being deleted", atespace, id)
+	default:
+		return nil
+	}
 }
 
 // setStartFailure marks the call's trailers with why the environment cannot
@@ -144,10 +204,12 @@ func setStartFailure(ctx context.Context, reason string) {
 //
 // Two failures end the wait early, because waiting cannot fix them, and mark
 // the call's trailers with StartFailureKey: an actor the control plane moved
-// to CRASHED (FailedPrecondition, with the control plane's crash reason), and,
-// when WakeNoCapacityGrace is set, a router that has said for that long that
-// no worker has room for the actor (ResourceExhausted). Without the grace a
-// fleet that is full waits the whole WakeBudget, as capacity can come back.
+// to CRASHED (or a router Unavailable carrying ACTOR_STATE_CRASHED when the
+// state read fails transiently; FailedPrecondition with the crash reason or
+// router error), and, when WakeNoCapacityGrace is set, a router that has
+// said for that long that no worker has room for the actor
+// (ResourceExhausted). Without the grace a fleet that is full waits the
+// whole WakeBudget, as capacity can come back.
 //
 // With Metrics set, a wait (a first probe that found the guest unreachable)
 // is observed in ate_env_api_wake_wait_seconds with its outcome, and the
@@ -263,6 +325,9 @@ func (s *Server) awaitWake(ctx context.Context, atespace, id string,
 			if !transientControlPlaneError(serr) {
 				return serr
 			}
+			if routerActorCrashed(err) {
+				return s.crashedError(ctx, atespace, id, "crashed while waking", nil, err)
+			}
 			if !loggedReadErr {
 				loggedReadErr = true
 				if readCtx.Err() != nil {
@@ -290,12 +355,7 @@ func (s *Server) awaitWake(ctx context.Context, atespace, id string,
 			stateText = "UNKNOWN"
 		}
 		if state == ateapipb.ActorState_ACTOR_STATE_CRASHED {
-			s.finishCreate(atespace, id, telemetry.ReadyStatusCrashed)
-			setStartFailure(ctx, StartFailureCrashed)
-			if reason := st.GetCrash().GetMessage(); reason != "" {
-				return status.Errorf(codes.FailedPrecondition, "environment %s/%s crashed while waking: %s", atespace, id, reason)
-			}
-			return status.Errorf(codes.FailedPrecondition, "environment %s/%s crashed while waking: %v", atespace, id, err)
+			return s.crashedError(ctx, atespace, id, "crashed while waking", st, err)
 		}
 		if state == ateapipb.ActorState_ACTOR_STATE_DELETING {
 			// It will not wake; the port proxy answers 404 for it too.
