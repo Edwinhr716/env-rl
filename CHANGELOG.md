@@ -334,6 +334,16 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- Guest calls and egress checks fail fast on crashed or deleting environments
+  ([docs/plans/ate-env-api/acceptance-criteria.md](docs/plans/ate-env-api/acceptance-criteria.md),
+  `WF-15` to `WF-17`): under `-reactive-wake`, a fast-path `Unavailable` runs a bounded read-only
+  actor-state check before any wake probe so `CRASHED` returns `FailedPrecondition` with
+  `ate-env-start-failure: crashed` and `DELETING` or deleted returns `NotFound` without a second
+  router probe (`SignalProcess` and old-guest `StartProcess` never replay on other states or read
+  failures). `CheckEnvironmentEgress` with non-empty `hostnames` fails fast when `CRASHED` or
+  `DELETING` from its initial actor read before calling `guestSession`, and `awaitWake` fails fast
+  with `FailedPrecondition` and `ate-env-start-failure: crashed` when the router returns
+  `ACTOR_STATE_CRASHED` and the follow-up state read fails transiently.
 - Clients of `ate-env-api` (breaking for callers using `https://` against a
   plaintext server): the Go and Python clients, and the tools built on them
   (`ate-env`, `swebench-loader`, `bench`), dial TLS for an `https://` endpoint,
