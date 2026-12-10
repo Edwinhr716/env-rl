@@ -582,18 +582,21 @@ func TestAE22GetCrashReasonCommand(t *testing.T) {
 				Template:    &ateenvv1alpha.Template{Atespace: "ate-env", Name: "default-template"},
 				Status:      ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_CRASHED,
 				CrashReason: "restore failed: snapshot missing",
+				Node:        "worker-1",
 			},
 			"crashed-empty": {
 				Id:       "crashed-empty",
 				Atespace: "ate-env",
 				Template: &ateenvv1alpha.Template{Atespace: "ate-env", Name: "default-template"},
 				Status:   ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_CRASHED,
+				Node:     "worker-2",
 			},
 			"running": {
 				Id:       "running",
 				Atespace: "ate-env",
 				Template: &ateenvv1alpha.Template{Atespace: "ate-env", Name: "default-template"},
 				Status:   ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING,
+				Node:     "worker-3",
 			},
 		},
 	}
@@ -610,24 +613,27 @@ func TestAE22GetCrashReasonCommand(t *testing.T) {
 	if err != nil {
 		t.Fatalf("get crashed-msg: %v\n%s", err, out)
 	}
-	if !strings.Contains(out, "status: crashed\n") || !strings.Contains(out, "crash reason: restore failed: snapshot missing\n") {
-		t.Errorf("get crashed-msg output = %q", out)
+	const wantMsgBlock = "template: ate-env/default-template\nstatus: crashed\ncrash reason: restore failed: snapshot missing\nnode: worker-1\n"
+	if !strings.Contains(out, wantMsgBlock) {
+		t.Errorf("get crashed-msg output = %q, want block %q", out, wantMsgBlock)
 	}
 
 	out, err = runCLI(t, "get", "crashed-empty", "--api", lis.Addr().String())
 	if err != nil {
 		t.Fatalf("get crashed-empty: %v\n%s", err, out)
 	}
-	if !strings.Contains(out, "status: crashed\n") || !strings.Contains(out, "crash reason: \n") {
-		t.Errorf("get crashed-empty output = %q", out)
+	const wantEmptyBlock = "template: ate-env/default-template\nstatus: crashed\ncrash reason: \nnode: worker-2\n"
+	if !strings.Contains(out, wantEmptyBlock) {
+		t.Errorf("get crashed-empty output = %q, want block %q", out, wantEmptyBlock)
 	}
 
 	out, err = runCLI(t, "get", "running", "--api", lis.Addr().String())
 	if err != nil {
 		t.Fatalf("get running: %v\n%s", err, out)
 	}
-	if !strings.Contains(out, "status: running\n") || strings.Contains(out, "crash reason:") {
-		t.Errorf("get running output = %q, want crash reason omitted", out)
+	const wantRunningBlock = "template: ate-env/default-template\nstatus: running\nnode: worker-3\n"
+	if !strings.Contains(out, wantRunningBlock) || strings.Contains(out, "crash reason:") {
+		t.Errorf("get running output = %q, want block %q with crash reason omitted", out, wantRunningBlock)
 	}
 
 	for _, tc := range []struct {

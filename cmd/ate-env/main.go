@@ -330,12 +330,13 @@ func newGetCommand() *cobra.Command {
 				_, err = fmt.Fprintf(out, "%s\n", b)
 				return err
 			}
-			fmt.Fprintf(out, "id: %s\natespace: %s\ntemplate: %s/%s\nstatus: %s\nnode: %s\n",
+			fmt.Fprintf(out, "id: %s\natespace: %s\ntemplate: %s/%s\nstatus: %s\n",
 				e.GetId(), e.GetAtespace(), e.GetTemplate().GetAtespace(), e.GetTemplate().GetName(),
-				strings.ToLower(strings.TrimPrefix(e.GetStatus().String(), "ENVIRONMENT_STATUS_")), e.GetNode())
+				strings.ToLower(strings.TrimPrefix(e.GetStatus().String(), "ENVIRONMENT_STATUS_")))
 			if e.GetStatus() == ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_CRASHED {
 				fmt.Fprintf(out, "crash reason: %s\n", e.GetCrashReason())
 			}
+			fmt.Fprintf(out, "node: %s\n", e.GetNode())
 			if sel := e.GetWorkerSelector(); len(sel) > 0 {
 				keys := slices.Sorted(maps.Keys(sel))
 				items := make([]string, 0, len(keys))

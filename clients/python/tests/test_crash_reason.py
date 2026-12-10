@@ -16,12 +16,51 @@
 
 from __future__ import annotations
 
+import grpc
 import grpc.aio
+import pytest
+from google.protobuf.timestamp_pb2 import Timestamp
 
 from ate_env_rl import Client, EnvironmentInfo, EnvironmentStatus
 from ate_env_rl._gen.ateenv.v1alpha import env_pb2, env_pb2_grpc
+from ate_env_rl.errors import RpcError
 
 from .fakes import FakeEnvironmentService
+
+
+def _wire_field_numbers(data: bytes) -> set[int]:
+    """Return protobuf field numbers present in raw wire bytes."""
+    fields: set[int] = set()
+    i = 0
+
+    def read_varint() -> int:
+        nonlocal i
+        shift = 0
+        val = 0
+        while True:
+            b = data[i]
+            i += 1
+            val |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                return val
+            shift += 7
+
+    while i < len(data):
+        tag = read_varint()
+        fields.add(tag >> 3)
+        wire_type = tag & 0x07
+        if wire_type == 0:
+            read_varint()
+        elif wire_type == 1:
+            i += 8
+        elif wire_type == 2:
+            length = read_varint()
+            i += length
+        elif wire_type == 5:
+            i += 4
+        else:
+            raise AssertionError(f"unexpected wire type {wire_type}")
+    return fields
 
 
 async def test_ae21_crash_reason_get_and_list(fake_stack):
@@ -58,19 +97,22 @@ async def test_ae21_crash_reason_get_and_list(fake_stack):
     assert by_id["crashed-empty"] == info_empty
     assert by_id["running-env"] == info_running
 
-    # A server predating crash_reason omits field 10; the client exposes "".
+    # A CRASHED response from an older server omits field 10 on the wire.
     wire = env_pb2.Environment(
         id="old",
         atespace="ate-env",
-        status=env_pb2.ENVIRONMENT_STATUS_RUNNING,
+        status=env_pb2.ENVIRONMENT_STATUS_CRASHED,
     ).SerializeToString()
+    assert 10 not in _wire_field_numbers(wire)
     old_pb = env_pb2.Environment()
     old_pb.ParseFromString(wire)
     fakes.environments.environments[("ate-env", "old")] = old_pb
 
     old_info = await client.get("old")
+    assert old_info.status == EnvironmentStatus.CRASHED
     assert old_info.crash_reason == ""
     listed_old = {e.id: e for e in (await client.list_environments()).environments}["old"]
+    assert listed_old.status == EnvironmentStatus.CRASHED
     assert listed_old.crash_reason == ""
 
 
@@ -80,12 +122,12 @@ async def test_ae21_crash_reason_parity(fake_stack):
         "env-0": "",
         "env-1": "line1\nline2\r\n日本語 🚀",
         "env-2": ("z" * 4090) + "-tail!",
-        "env-3": "oom killed",
     }
     assert len(reasons["env-2"].encode("utf-8")) == 4096
 
     for env_id in sorted(reasons):
         await client.create(env_id)
+    await client.create("env-3")
     fakes.environments.crash("env-0", reasons["env-0"])
     fakes.environments.crash("env-1", reasons["env-1"])
     fakes.environments.crash("env-2", reasons["env-2"])
@@ -138,24 +180,54 @@ async def test_ae21_list_full_page_crashed_environments():
     port = server.add_insecure_port("127.0.0.1:0")
     await server.start()
 
-    prefix = "r" * 4090
-    for i in range(1000):
-        env_id = f"c-{i:04d}"
-        env = env_pb2.Environment(
-            id=env_id,
-            atespace="ate-env",
-            status=env_pb2.ENVIRONMENT_STATUS_CRASHED,
-            crash_reason=f"{prefix}{i:06d}",
-        )
-        service.environments[("ate-env", env_id)] = env
-
-    client = Client(f"127.0.0.1:{port}")
+    client: Client | None = None
+    small_client: Client | None = None
     try:
+        prefix = "r" * 4090
+        ts = Timestamp(seconds=1794441600)
+        template = env_pb2.Template(name="default-template", atespace="ate-env")
+        for i in range(1000):
+            env_id = f"c-{i:04d}"
+            service.environments[("ate-env", env_id)] = env_pb2.Environment(
+                id=env_id,
+                atespace="ate-env",
+                template=template,
+                status=env_pb2.ENVIRONMENT_STATUS_CRASHED,
+                node="gke-worker-node-pool-01-abcde",
+                worker_selector={
+                    "ate-env/pool": "default-worker-pool",
+                    "ate-env/zone": "us-central1-a",
+                },
+                labels={"run": "r1"},
+                create_time=ts,
+                crash_reason=f"{prefix}{i:06d}",
+            )
+
+        encoded_size = len(
+            env_pb2.ListEnvironmentsResponse(
+                environments=list(service.environments.values())
+            ).SerializeToString()
+        )
+        assert encoded_size > 4 * 1024 * 1024
+
+        client = Client(f"127.0.0.1:{port}")
         page = await client.list_environments(page_size=1000)
         assert len(page.environments) == 1000
         for i, item in enumerate(page.environments):
             assert item.status == EnvironmentStatus.CRASHED
             assert item.crash_reason == f"{prefix}{i:06d}"
+
+        # Negative control / channel_options override: a 4 MiB limit rejects the same page.
+        small_client = Client(
+            f"127.0.0.1:{port}",
+            channel_options=[("grpc.max_receive_message_length", 4 * 1024 * 1024)],
+        )
+        with pytest.raises(RpcError) as exc_info:
+            await small_client.list_environments(page_size=1000)
+        assert exc_info.value.code == grpc.StatusCode.RESOURCE_EXHAUSTED
     finally:
-        await client.close()
+        if small_client is not None:
+            await small_client.close()
+        if client is not None:
+            await client.close()
         await server.stop(None)

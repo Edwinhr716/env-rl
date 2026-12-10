@@ -138,8 +138,8 @@ type ClientOptions struct {
 
 	// DialOptions are added to every connection the client dials, after
 	// its own (the transport credentials of the endpoint's scheme, the
-	// bearer token, the trace handler), thus an option that sets one value
-	// replaces the client's:
+	// bearer token, the trace handler, 32 MiB max receive message size),
+	// thus an option that sets one value replaces the client's:
 	// grpc.WithTransportCredentials replaces the client's credentials,
 	// while grpc.WithCredentialsBundle is an error alongside them. Use
 	// them for keepalive, window sizes or the maximum message size, as the

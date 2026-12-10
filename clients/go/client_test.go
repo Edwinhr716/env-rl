@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"runtime"
@@ -47,9 +48,11 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/emptypb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	k8sruntime "k8s.io/apimachinery/pkg/runtime"
@@ -1290,88 +1293,217 @@ func TestEG45GoClientCheckEgress(t *testing.T) {
 	}
 }
 
-// TestAE21CrashReason checks AE-21 for the Go client: Get and List expose
-// crash_reason matching the server across crashed, non-crashed, and older
-// servers that omit the field.
+type legacyCrashEnvStub struct {
+	ateenvv1alpha.UnimplementedEnvironmentServiceServer
+	env *ateenvv1alpha.Environment
+}
+
+func (s *legacyCrashEnvStub) GetEnvironment(context.Context, *ateenvv1alpha.GetEnvironmentRequest) (*ateenvv1alpha.GetEnvironmentResponse, error) {
+	return &ateenvv1alpha.GetEnvironmentResponse{Environment: proto.Clone(s.env).(*ateenvv1alpha.Environment)}, nil
+}
+
+func (s *legacyCrashEnvStub) ListEnvironments(context.Context, *ateenvv1alpha.ListEnvironmentsRequest) (*ateenvv1alpha.ListEnvironmentsResponse, error) {
+	return &ateenvv1alpha.ListEnvironmentsResponse{Environments: []*ateenvv1alpha.Environment{proto.Clone(s.env).(*ateenvv1alpha.Environment)}}, nil
+}
+
+func wireContainsField(b []byte, want protowire.Number) bool {
+	for len(b) > 0 {
+		num, typ, n := protowire.ConsumeTag(b)
+		if n < 0 {
+			return false
+		}
+		b = b[n:]
+		if num == want {
+			return true
+		}
+		m := protowire.ConsumeFieldValue(num, typ, b)
+		if m < 0 {
+			return false
+		}
+		b = b[m:]
+	}
+	return false
+}
+
+// TestAE21CrashReason checks AE-21 for the Go client: Get, Env.Info, and
+// paginated List expose crash_reason matching the server across crashed
+// (non-empty and empty), non-crashed, and older servers that omit field 10.
 func TestAE21CrashReason(t *testing.T) {
 	f := newFixture(t)
 	ctx := t.Context()
 
-	for _, id := range []string{"crashed-env", "running-env"} {
+	for _, id := range []string{"crashed-empty", "crashed-env", "running-a", "running-b"} {
 		if _, err := f.client.Create(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: id}); err != nil {
 			t.Fatalf("Create(%s): %v", id, err)
 		}
 	}
 	const wantReason = "restore failed: snapshot missing\nline 2 🚀"
 	f.control.Crash("crashed-env", wantReason)
-	f.control.MutateActor("running-env", func(a *ateapipb.Actor) {
+	f.control.Crash("crashed-empty", "")
+	f.control.MutateActor("running-a", func(a *ateapipb.Actor) {
 		a.Status = &ateapipb.ActorStatus{
 			State: ateapipb.ActorState_ACTOR_STATE_RUNNING,
 			Crash: &ateapipb.ActorCrash{Message: "stale message"},
 		}
 	})
 
-	crashedGot, err := f.client.Get(ctx, "", "crashed-env")
-	if err != nil {
-		t.Fatalf("Get(crashed-env): %v", err)
-	}
-	if crashedGot.GetStatus() != ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_CRASHED || crashedGot.GetCrashReason() != wantReason {
-		t.Errorf("Get(crashed-env) = (%v, %q), want (CRASHED, %q)", crashedGot.GetStatus(), crashedGot.GetCrashReason(), wantReason)
-	}
-
-	runningGot, err := f.client.Get(ctx, "", "running-env")
-	if err != nil {
-		t.Fatalf("Get(running-env): %v", err)
-	}
-	if runningGot.GetStatus() != ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING || runningGot.GetCrashReason() != "" {
-		t.Errorf("Get(running-env) = (%v, %q), want (RUNNING, \"\")", runningGot.GetStatus(), runningGot.GetCrashReason())
-	}
-
-	listed, err := f.client.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{})
-	if err != nil {
-		t.Fatalf("List: %v", err)
-	}
-	if len(listed.GetEnvironments()) != 2 {
-		t.Fatalf("List returned %d environments, want 2", len(listed.GetEnvironments()))
-	}
 	byID := map[string]*ateenvv1alpha.Environment{}
-	for _, e := range listed.GetEnvironments() {
-		byID[e.GetId()] = e
+	for _, id := range []string{"crashed-empty", "crashed-env", "running-a", "running-b"} {
+		got, err := f.client.Get(ctx, "", id)
+		if err != nil {
+			t.Fatalf("Get(%s): %v", id, err)
+		}
+		info, err := f.client.Env(apiservice.DefaultAtespace, id).Info(ctx)
+		if err != nil {
+			t.Fatalf("Env(%s).Info: %v", id, err)
+		}
+		if !proto.Equal(got, info) {
+			t.Errorf("Env(%s).Info = %v, Get = %v", id, info, got)
+		}
+		byID[id] = got
 	}
-	if !proto.Equal(byID["crashed-env"], crashedGot) {
-		t.Errorf("List crashed-env = %v, Get = %v", byID["crashed-env"], crashedGot)
+	if byID["crashed-env"].GetStatus() != ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_CRASHED || byID["crashed-env"].GetCrashReason() != wantReason {
+		t.Errorf("Get(crashed-env) = (%v, %q), want (CRASHED, %q)", byID["crashed-env"].GetStatus(), byID["crashed-env"].GetCrashReason(), wantReason)
 	}
-	if !proto.Equal(byID["running-env"], runningGot) {
-		t.Errorf("List running-env = %v, Get = %v", byID["running-env"], runningGot)
+	if byID["crashed-empty"].GetStatus() != ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_CRASHED || byID["crashed-empty"].GetCrashReason() != "" {
+		t.Errorf("Get(crashed-empty) = (%v, %q), want (CRASHED, \"\")", byID["crashed-empty"].GetStatus(), byID["crashed-empty"].GetCrashReason())
+	}
+	for _, id := range []string{"running-a", "running-b"} {
+		if byID[id].GetStatus() != ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING || byID[id].GetCrashReason() != "" {
+			t.Errorf("Get(%s) = (%v, %q), want (RUNNING, \"\")", id, byID[id].GetStatus(), byID[id].GetCrashReason())
+		}
 	}
 
-	// An older server response that omits crash_reason decodes as empty string.
-	var decoded ateenvv1alpha.Environment
-	if err := proto.Unmarshal([]byte{0x0a, 0x03, 'o', 'l', 'd'}, &decoded); err != nil {
-		t.Fatalf("Unmarshal legacy Environment: %v", err)
+	// Paginate unfiltered List with PageSize 2 across all 4 environments.
+	listedAll := map[string]*ateenvv1alpha.Environment{}
+	token := ""
+	pages := 0
+	for {
+		page, err := f.client.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{PageSize: 2, PageToken: token})
+		if err != nil {
+			t.Fatalf("List(all): %v", err)
+		}
+		pages++
+		for _, e := range page.GetEnvironments() {
+			listedAll[e.GetId()] = e
+		}
+		token = page.GetNextPageToken()
+		if token == "" {
+			break
+		}
 	}
-	if decoded.GetId() != "old" || decoded.GetCrashReason() != "" {
-		t.Errorf("legacy Environment = (%q, %q), want (old, \"\")", decoded.GetId(), decoded.GetCrashReason())
+	if pages < 2 || len(listedAll) != 4 {
+		t.Fatalf("List(all) pages=%d count=%d, want >=2 pages and 4 envs", pages, len(listedAll))
+	}
+	for id, want := range byID {
+		if !proto.Equal(listedAll[id], want) {
+			t.Errorf("List(all) %s = %v, Get = %v", id, listedAll[id], want)
+		}
+	}
+
+	// Paginate filtered List(CRASHED) with PageSize 2.
+	listedCrashed := map[string]*ateenvv1alpha.Environment{}
+	token = ""
+	for {
+		page, err := f.client.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{
+			PageSize:  2,
+			PageToken: token,
+			Statuses:  []ateenvv1alpha.EnvironmentStatus{ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_CRASHED},
+		})
+		if err != nil {
+			t.Fatalf("List(CRASHED): %v", err)
+		}
+		for _, e := range page.GetEnvironments() {
+			listedCrashed[e.GetId()] = e
+		}
+		token = page.GetNextPageToken()
+		if token == "" {
+			break
+		}
+	}
+	if len(listedCrashed) != 2 {
+		t.Fatalf("List(CRASHED) returned %d envs, want 2", len(listedCrashed))
+	}
+	for _, id := range []string{"crashed-empty", "crashed-env"} {
+		if !proto.Equal(listedCrashed[id], byID[id]) {
+			t.Errorf("List(CRASHED) %s = %v, Get = %v", id, listedCrashed[id], byID[id])
+		}
+	}
+
+	// Older server over real gRPC whose CRASHED Environment omits field 10 on the wire.
+	legacyEnv := &ateenvv1alpha.Environment{
+		Id:       "old",
+		Atespace: "ate-env",
+		Status:   ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_CRASHED,
+	}
+	wire, err := proto.Marshal(legacyEnv)
+	if err != nil {
+		t.Fatalf("Marshal legacyEnv: %v", err)
+	}
+	if wireContainsField(wire, 10) {
+		t.Fatalf("legacy wire bytes unexpectedly contain field 10")
+	}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyGS := grpc.NewServer()
+	ateenvv1alpha.RegisterEnvironmentServiceServer(legacyGS, &legacyCrashEnvStub{env: legacyEnv})
+	go legacyGS.Serve(lis)
+	t.Cleanup(legacyGS.Stop)
+
+	legacyClient, err := env.NewClient(env.ClientOptions{Endpoint: lis.Addr().String()})
+	if err != nil {
+		t.Fatalf("NewClient(legacy): %v", err)
+	}
+	t.Cleanup(func() { legacyClient.Close() })
+
+	legacyGot, err := legacyClient.Get(ctx, "ate-env", "old")
+	if err != nil {
+		t.Fatalf("legacy Get: %v", err)
+	}
+	if legacyGot.GetStatus() != ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_CRASHED || legacyGot.GetCrashReason() != "" {
+		t.Errorf("legacy Get = (%v, %q), want (CRASHED, \"\")", legacyGot.GetStatus(), legacyGot.GetCrashReason())
+	}
+	legacyListed, err := legacyClient.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{})
+	if err != nil {
+		t.Fatalf("legacy List: %v", err)
+	}
+	if len(legacyListed.GetEnvironments()) != 1 || !proto.Equal(legacyListed.GetEnvironments()[0], legacyGot) {
+		t.Errorf("legacy List = %v, want [%v]", legacyListed.GetEnvironments(), legacyGot)
 	}
 }
 
 // TestAE21ListFullPageCrashedEnvironments checks AE-21: the Go client sets a
 // 32 MiB gRPC max receive size so listing a full MaxListPageSize (1,000) page
-// of crashed environments with 4,096-byte crash_reason values (> 4 MiB) works.
+// of crashed environments (> 4 MiB) works, and DialOptions can override it.
 func TestAE21ListFullPageCrashedEnvironments(t *testing.T) {
 	f := newFixture(t)
 	ctx := t.Context()
 
+	at := &timestamppb.Timestamp{Seconds: 1794441600} // 2026-11-12T00:00:00Z
 	prefix := strings.Repeat("x", 4090)
 	for i := range apiservice.MaxListPageSize {
 		id := fmt.Sprintf("c-%04d", i)
 		if _, err := f.control.CreateActor(ctx, &ateapipb.CreateActorRequest{Actor: &ateapipb.Actor{
 			Metadata:      &ateapipb.ResourceMetadata{Atespace: apiservice.DefaultAtespace, Name: id},
-			ActorTemplate: &ateapipb.ObjectRef{Atespace: apiservice.DefaultAtespace, Name: "tmpl"},
+			ActorTemplate: &ateapipb.ObjectRef{Atespace: apiservice.DefaultAtespace, Name: "default-template"},
 		}}); err != nil {
 			t.Fatalf("CreateActor(%s): %v", id, err)
 		}
-		f.control.Crash(id, fmt.Sprintf("%s%06d", prefix, i))
+		reason := fmt.Sprintf("%s%06d", prefix, i)
+		f.control.MutateActor(id, func(a *ateapipb.Actor) {
+			a.Metadata.CreateTime, a.Metadata.UpdateTime = at, at
+			a.WorkerSelector = &ateapipb.Selector{MatchLabels: map[string]string{
+				"ate-env/pool": "default-worker-pool",
+				"ate-env/zone": "us-central1-a",
+			}}
+			a.Status = &ateapipb.ActorStatus{
+				State:        ateapipb.ActorState_ACTOR_STATE_CRASHED,
+				AssignedNode: "gke-worker-node-pool-01-abcde",
+				Crash:        &ateapipb.ActorCrash{Message: reason, CrashTime: at},
+			}
+		})
 	}
 
 	resp, err := f.client.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{PageSize: apiservice.MaxListPageSize})
@@ -1381,10 +1513,29 @@ func TestAE21ListFullPageCrashedEnvironments(t *testing.T) {
 	if len(resp.GetEnvironments()) != apiservice.MaxListPageSize {
 		t.Fatalf("List returned %d environments, want %d", len(resp.GetEnvironments()), apiservice.MaxListPageSize)
 	}
+	if size := proto.Size(resp); size <= 4<<20 {
+		t.Fatalf("encoded ListEnvironmentsResponse is %d bytes, want > %d (4 MiB)", size, 4<<20)
+	}
 	for i, e := range resp.GetEnvironments() {
 		want := fmt.Sprintf("%s%06d", prefix, i)
+		if e.GetStatus() != ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_CRASHED {
+			t.Fatalf("env[%d].Status = %v, want CRASHED", i, e.GetStatus())
+		}
 		if e.GetCrashReason() != want {
 			t.Fatalf("env[%d].CrashReason len=%d, want 4096 suffix %06d", i, len(e.GetCrashReason()), i)
 		}
+	}
+
+	// Negative control / DialOptions override: a 4 MiB client limit rejects the same response.
+	smallClient, err := env.NewClient(env.ClientOptions{
+		Endpoint:    f.apiURL,
+		DialOptions: []grpc.DialOption{grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(4 << 20))},
+	})
+	if err != nil {
+		t.Fatalf("NewClient(4 MiB): %v", err)
+	}
+	t.Cleanup(func() { smallClient.Close() })
+	if _, err := smallClient.List(ctx, &ateenvv1alpha.ListEnvironmentsRequest{PageSize: apiservice.MaxListPageSize}); status.Code(err) != codes.ResourceExhausted {
+		t.Errorf("4 MiB List error = %v (code %v), want ResourceExhausted", err, status.Code(err))
 	}
 }
