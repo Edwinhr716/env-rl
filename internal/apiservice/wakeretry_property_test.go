@@ -357,6 +357,9 @@ func checkAwaitWake(_ *testing.T, rt *rapid.T) {
 		if startFailureTrailer != StartFailureCrashed {
 			rt.Fatalf("WF-17: trailer = %q, want %q", startFailureTrailer, StartFailureCrashed)
 		}
+		if !now.Equal(last.readDone) {
+			rt.Fatalf("WF-17: returned at %s, want readDone %s (zero post-read backoff)", now.Sub(start), last.readDone.Sub(start))
+		}
 		if readyCrashed != 1 || readyOK != 0 {
 			rt.Fatalf("WF-17: create_to_ready ok=%d crashed=%d after WF-17 crash", readyOK, readyCrashed)
 		}

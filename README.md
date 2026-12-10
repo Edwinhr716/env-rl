@@ -452,8 +452,10 @@ parking budget) and, once the control plane reports the environment RUNNING, up 
 `--wake-running-budget` (default 20s). Both are flags of the `ate-env-api` binary; `ate-env manifest`
 does not set them, thus add them to the Deployment's arguments to change them. Each control-plane
 state read inside that wait is cut at `--wake-state-read-cap` (default 5s; a flag of the same binary).
-When the control plane answers slower than that, the state stays unknown, the crash and no-capacity
-fail-fasts do not fire, and the call fails with `Unavailable` at `--wake-budget`; raise the cap then. `--wake-budget` must
+When the control plane answers slower than that, the state stays unknown, the running fail-fast and
+control-plane crash reads do not fire (a router error carrying `"(got: ACTOR_STATE_CRASHED,"` still
+fails fast with `FailedPrecondition` and `ate-env-start-failure: crashed`), and the call fails with
+`Unavailable` at `--wake-budget`. Raise the cap then. `--wake-budget` must
 be longer than the image pull plus the template's wakeup-probe timeout (`ate-env manifest template
 --wakeup-timeout`), because the control plane reports RUNNING only after the probe passes. The 5m
 default covers the 120 s timeout of a `--sidecar-readyz` template plus three minutes for the pull;
@@ -462,10 +464,13 @@ fails with `Unavailable`, and a retry succeeds once the environment is up. A del
 fails a guest call at once with `NotFound`. To pool router gRPC connections and skip that pre-flight
 wake probe on environments cached as awake, set `-router-pool-size` and `-reactive-wake` (or
 `ATE_ENV_ROUTER_POOL_SIZE` and `ATE_ENV_REACTIVE_WAKE` in the Deployment environment, since `ate-env
-manifest` does not render flags for them). With `-reactive-wake`, if an environment is suspended
-outside that `ate-env-api` replica, idempotent calls and `StartProcess` (to a guest with
-`start-request-id`) wake and retry, while the first `SignalProcess` (or `StartProcess` to an older
-guest) evicts the cache entry and returns `Unavailable`.
+manifest` does not render flags for them). With `-reactive-wake`, if an environment fails on a
+cached fast-path call (`Unavailable`), `ate-env-api` evicts the cache entry and runs a bounded
+read-only actor-state check before any wake probe. `CRASHED` fails at once with `FailedPrecondition`
+(`ate-env-start-failure: crashed`), and `DELETING` or a deleted actor fails at once with `NotFound`.
+Otherwise, idempotent calls and `StartProcess` (to a guest with `start-request-id`) wake and
+retry, while `SignalProcess` and `StartProcess` to an older guest return `Unavailable` without
+replaying.
 
 Two start failures also end the wait at once, because waiting cannot fix them, and mark the call's
 trailing metadata with `ate-env-start-failure`, so a client can retry the work on a fresh
@@ -473,7 +478,7 @@ environment instead of scoring it:
 
 | Failure | Status | `ate-env-start-failure` | When |
 |---|---|---|---|
-| The control plane moved the environment to CRASHED while it was waking | `FailedPrecondition`, with the control plane's crash reason | `crashed` | always |
+| The environment is `CRASHED` (during wake, fast-path check, or `CheckEnvironmentEgress` with hostnames) | `FailedPrecondition`, with the crash reason or router error | `crashed` | always |
 | No worker has room to run the environment | `ResourceExhausted` | `no-capacity` | only with `--wake-no-capacity-grace`, after the router has said so for that long |
 
 `--wake-no-capacity-grace` defaults to 0: a full fleet keeps waiting for the whole `--wake-budget`,

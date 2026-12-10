@@ -46,8 +46,9 @@ import (
 // progress, so the budget is five minutes: that restore, or the probe
 // timeout plus the pull. A crashed or deleted environment still fails at
 // once, not after the budget. With reads slower than the cap the state stays
-// unknown and the wait ends at WakeBudget; the crash and running fail-fasts
-// do not fire then.
+// unknown and the wait ends at WakeBudget; the control-plane crash and running
+// fail-fasts do not fire then, unless the router error itself reports
+// ACTOR_STATE_CRASHED (WF-17).
 const DefaultWakeBudget = 5 * time.Minute
 
 // DefaultWakeRunningBudget bounds the wait when the control plane already
@@ -129,18 +130,23 @@ func (s *Server) crashedError(ctx context.Context, atespace, id, detail string, 
 }
 
 // fastPathUnavailableStateErr runs the bounded read-only actor-state check
-// after a fast-path Unavailable under ReactiveWake (WF-15). When the actor
-// is CRASHED or DELETING, it fails at once with FailedPrecondition (with the
-// StartFailureCrashed trailer and crash reason or routerErr fallback) or
-// NotFound, with zero backoff and no second router probe. If ctx ends during
-// the read, it returns ctx's status error. In any other state, or if the
-// read fails while ctx is live, it returns nil so idempotent calls wake and
-// retry per WF-11 and non-idempotent calls return routerErr without
-// replaying.
+// after a fast-path Unavailable under ReactiveWake (WF-15). The read timeout
+// is capped at WakeStateReadCap (DefaultWakeStateReadCap) and WakeBudget when
+// positive. When the actor is CRASHED, it fails at once with
+// FailedPrecondition (with the StartFailureCrashed trailer and crash reason
+// or routerErr fallback). When the actor is DELETING or GetActor returns
+// NotFound, it fails at once with NotFound. If ctx ends during the read, it
+// returns ctx's status error. In any other state, or on a transient or other
+// control-plane read error while ctx is live, it returns nil so idempotent
+// calls wake and retry per WF-11 and non-idempotent calls return routerErr
+// without replaying.
 func (s *Server) fastPathUnavailableStateErr(ctx context.Context, atespace, id string, routerErr error) error {
 	readCap := s.WakeStateReadCap
 	if readCap <= 0 {
 		readCap = DefaultWakeStateReadCap
+	}
+	if s.WakeBudget > 0 && s.WakeBudget < readCap {
+		readCap = s.WakeBudget
 	}
 	readCtx, cancel := context.WithTimeout(ctx, readCap)
 	st, serr := s.actorStatus(readCtx, atespace, id)
@@ -148,6 +154,9 @@ func (s *Server) fastPathUnavailableStateErr(ctx context.Context, atespace, id s
 	if serr != nil {
 		if ctx.Err() != nil {
 			return status.FromContextError(ctx.Err()).Err()
+		}
+		if status.Code(serr) == codes.NotFound {
+			return serr
 		}
 		return nil
 	}
@@ -191,8 +200,9 @@ func setStartFailure(ctx context.Context, reason string) {
 // that last probe may still take up to the cap. A read that hangs without
 // an error is cut at the cap, so the wait probes again instead of sitting
 // with no probe until WakeBudget. With reads slower than the cap the state
-// stays unknown and the wait ends at WakeBudget; the crash and running
-// fail-fasts do not fire then. A read that runs out of its time, or that
+// stays unknown and the wait ends at WakeBudget; the control-plane crash and
+// running fail-fasts do not fire then, unless the router error carries
+// ACTOR_STATE_CRASHED (WF-17). A read that runs out of its time, or that
 // the control plane answers with a transient error (Unavailable,
 // DeadlineExceeded, or ResourceExhausted such as a quota), leaves the state
 // unknown, and the wait backs off and probes again within the budget. An

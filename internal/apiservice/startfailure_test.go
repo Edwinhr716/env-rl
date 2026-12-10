@@ -294,6 +294,7 @@ func TestWF17RouterCrashedTextFailsFastOnTransientReadError(t *testing.T) {
 		te.control.SetState("wf17-retry", ateapipb.ActorState_ACTOR_STATE_SUSPENDED)
 		te.control.FailGets(1, codes.Unavailable)
 
+		getsBefore := te.control.Gets()
 		var trailer metadata.MD
 		_, err := te.procClient.StartProcess(envCtx, &ateenvv1alpha.StartProcessRequest{Command: []string{"true"}}, grpc.Trailer(&trailer))
 		if err != nil {
@@ -304,6 +305,67 @@ func TestWF17RouterCrashedTextFailsFastOnTransientReadError(t *testing.T) {
 		}
 		if probes.Load() != 1 {
 			t.Errorf("not-running probes = %d, want 1 before RUNNING", probes.Load())
+		}
+		if got := te.control.Gets() - getsBefore; got != 1 {
+			t.Errorf("GetActor calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("near_miss_router_text_retries_per_wf5", func(t *testing.T) {
+		te := newFullTestEnv(t)
+		var probes atomic.Int32
+		te.router.NotRunningBody = func(id string) string {
+			if probes.Add(1) == 1 {
+				te.control.SetState(id, ateapipb.ActorState_ACTOR_STATE_RUNNING)
+			}
+			return "actor ate-env/" + id + " unavailable: ACTOR_STATE_CRASHED"
+		}
+		envCtx := registerGuest(t, te, "wf17-near-miss")
+		te.control.SetState("wf17-near-miss", ateapipb.ActorState_ACTOR_STATE_SUSPENDED)
+		te.control.FailGets(1, codes.Unavailable)
+
+		getsBefore := te.control.Gets()
+		var trailer metadata.MD
+		_, err := te.procClient.StartProcess(envCtx, &ateenvv1alpha.StartProcessRequest{Command: []string{"true"}}, grpc.Trailer(&trailer))
+		if err != nil {
+			t.Fatalf("StartProcess after near-miss router text: %v", err)
+		}
+		if got := startFailure(trailer); got != "" {
+			t.Errorf("trailer %s = %q, want empty", apiservice.StartFailureKey, got)
+		}
+		if probes.Load() != 1 {
+			t.Errorf("not-running probes = %d, want 1 before RUNNING", probes.Load())
+		}
+		if got := te.control.Gets() - getsBefore; got != 1 {
+			t.Errorf("GetActor calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("permission_denied_read_propagates", func(t *testing.T) {
+		te := newFullTestEnv(t)
+		var probes atomic.Int32
+		te.router.NotRunningBody = func(id string) string {
+			probes.Add(1)
+			return strings.Replace(crashedBody, "%s", id, 1)
+		}
+		envCtx := registerGuest(t, te, "wf17-perm")
+		te.control.SetState("wf17-perm", ateapipb.ActorState_ACTOR_STATE_SUSPENDED)
+		te.control.FailGets(1, codes.PermissionDenied)
+
+		getsBefore := te.control.Gets()
+		var trailer metadata.MD
+		_, err := te.procClient.StartProcess(envCtx, &ateenvv1alpha.StartProcessRequest{Command: []string{"true"}}, grpc.Trailer(&trailer))
+		if status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("StartProcess code = %v (%v), want PermissionDenied", status.Code(err), err)
+		}
+		if got := startFailure(trailer); got != "" {
+			t.Errorf("trailer %s = %q, want empty", apiservice.StartFailureKey, got)
+		}
+		if probes.Load() != 1 {
+			t.Errorf("probes = %d, want 1", probes.Load())
+		}
+		if got := te.control.Gets() - getsBefore; got != 1 {
+			t.Errorf("GetActor calls = %d, want 1", got)
 		}
 	})
 

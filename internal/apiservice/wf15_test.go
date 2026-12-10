@@ -25,6 +25,9 @@ import (
 
 	"github.com/agent-substrate/env/guest"
 	"github.com/agent-substrate/env/internal/apiservice"
+	"github.com/agent-substrate/env/internal/ate"
+	"github.com/agent-substrate/env/internal/internaltest/fakecontrol"
+	"github.com/agent-substrate/env/internal/internaltest/fakerouter"
 	ateenvv1alpha "github.com/agent-substrate/env/proto/ateenv/v1alpha"
 	ateapipb "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc"
@@ -33,12 +36,25 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+type interceptGetActorClient struct {
+	ateapipb.ControlClient
+	onGetActor func(context.Context, *ateapipb.GetActorRequest, ...grpc.CallOption) (*ateapipb.Actor, error)
+}
+
+func (c *interceptGetActorClient) GetActor(ctx context.Context, req *ateapipb.GetActorRequest, opts ...grpc.CallOption) (*ateapipb.Actor, error) {
+	if c.onGetActor != nil {
+		return c.onGetActor(ctx, req, opts...)
+	}
+	return c.ControlClient.GetActor(ctx, req, opts...)
+}
+
 // TestWF15ReactiveWakeCrashedNonIdempotentReturnsFailedPrecondition checks
 // WF-15 for SignalProcess and StartProcess to an older guest without
-// start-request-id: after a fast-path Unavailable, the bounded actor-state
-// check fails at once on CRASHED (with StartFailureCrashed and crash reason or
-// router fallback) and DELETING (NotFound), and returns the original
-// Unavailable without replaying when the actor read fails transiently.
+// start-request-id: healthy fast-path calls issue zero GetActor reads, while a
+// fast-path Unavailable runs a bounded actor-state check that fails at once on
+// CRASHED (with StartFailureCrashed and crash reason or router fallback),
+// DELETING, or deleted (NotFound), and returns the original Unavailable without
+// replaying on other states or transient actor-read failures.
 func TestWF15ReactiveWakeCrashedNonIdempotentReturnsFailedPrecondition(t *testing.T) {
 	const routerBody = "actor ate-env/%s unavailable: (got: ACTOR_STATE_CRASHED, want: ACTOR_STATE_RUNNING)"
 
@@ -126,12 +142,40 @@ func TestWF15ReactiveWakeCrashedNonIdempotentReturnsFailedPrecondition(t *testin
 	}
 
 	for _, cs := range calls {
+		t.Run(cs.name+"/healthy_zero_get_actor", func(t *testing.T) {
+			id := "wf15-ni-healthy-" + strings.ToLower(cs.name)
+			te, envCtx, routerHits := setupEnv(t, id, cs.modern)
+
+			hitsBefore := routerHits.Load()
+			getsBefore := te.control.Gets()
+			var trailer metadata.MD
+			err := cs.invoke(te, envCtx, &trailer)
+			if cs.modern {
+				if status.Code(err) != codes.NotFound {
+					t.Fatalf("healthy SignalProcess code = %v (%v), want guest NotFound", status.Code(err), err)
+				}
+			} else if err != nil {
+				t.Fatalf("healthy StartProcess_OldGuest = %v", err)
+			}
+			if got := startFailure(trailer); got != "" {
+				t.Errorf("trailer = %q, want empty", got)
+			}
+			if got := routerHits.Load() - hitsBefore; got != 1 {
+				t.Errorf("router hits = %d, want 1", got)
+			}
+			if got := te.control.Gets() - getsBefore; got != 0 {
+				t.Errorf("GetActor calls = %d, want 0", got)
+			}
+			if !te.srv.IsAwakeCached(apiservice.DefaultAtespace + "/" + id) {
+				t.Error("expected awake cache entry to remain cached")
+			}
+		})
+
 		t.Run(cs.name+"/crashed_with_reason", func(t *testing.T) {
 			id := "wf15-ni-reason-" + strings.ToLower(cs.name)
 			te, envCtx, routerHits := setupEnv(t, id, cs.modern)
 			te.control.Crash(id, "worker OOM")
 
-			_, wakeBefore := te.router.GuestRequests("/ateenv.v1alpha.ProcessService/GetProcess")
 			hitsBefore := routerHits.Load()
 			getsBefore := te.control.Gets()
 			var trailer metadata.MD
@@ -148,10 +192,6 @@ func TestWF15ReactiveWakeCrashedNonIdempotentReturnsFailedPrecondition(t *testin
 			}
 			if got := routerHits.Load() - hitsBefore; got != 1 {
 				t.Errorf("router hits = %d, want 1", got)
-			}
-			_, wakeAfter := te.router.GuestRequests("/ateenv.v1alpha.ProcessService/GetProcess")
-			if wakeAfter-wakeBefore != 0 {
-				t.Errorf("wake probes = %d, want 0", wakeAfter-wakeBefore)
 			}
 			if got := te.control.Gets() - getsBefore; got != 1 {
 				t.Errorf("GetActor calls = %d, want 1", got)
@@ -219,13 +259,41 @@ func TestWF15ReactiveWakeCrashedNonIdempotentReturnsFailedPrecondition(t *testin
 			}
 		})
 
-		t.Run(cs.name+"/transient_get_actor_error_returns_original_unavailable", func(t *testing.T) {
-			id := "wf15-ni-err-" + strings.ToLower(cs.name)
+		t.Run(cs.name+"/deleted_returns_not_found", func(t *testing.T) {
+			id := "wf15-ni-gone-" + strings.ToLower(cs.name)
 			te, envCtx, routerHits := setupEnv(t, id, cs.modern)
-			te.control.Crash(id, "worker OOM")
-			te.control.FailGets(1, codes.Unavailable)
+			if _, err := te.control.DeleteActor(context.Background(), &ateapipb.DeleteActorRequest{
+				Actor: &ateapipb.ObjectRef{Atespace: apiservice.DefaultAtespace, Name: id},
+			}); err != nil {
+				t.Fatalf("DeleteActor: %v", err)
+			}
 
-			_, wakeBefore := te.router.GuestRequests("/ateenv.v1alpha.ProcessService/GetProcess")
+			hitsBefore := routerHits.Load()
+			getsBefore := te.control.Gets()
+			var trailer metadata.MD
+			err := cs.invoke(te, envCtx, &trailer)
+			if status.Code(err) != codes.NotFound {
+				t.Fatalf("code = %v (%v), want NotFound", status.Code(err), err)
+			}
+			if got := startFailure(trailer); got != "" {
+				t.Errorf("trailer = %q, want empty", got)
+			}
+			if got := routerHits.Load() - hitsBefore; got != 1 {
+				t.Errorf("router hits = %d, want 1", got)
+			}
+			if got := te.control.Gets() - getsBefore; got != 1 {
+				t.Errorf("GetActor calls = %d, want 1", got)
+			}
+			if te.srv.IsAwakeCached(apiservice.DefaultAtespace + "/" + id) {
+				t.Error("expected awake cache to be evicted")
+			}
+		})
+
+		t.Run(cs.name+"/suspended_returns_original_unavailable", func(t *testing.T) {
+			id := "wf15-ni-susp-" + strings.ToLower(cs.name)
+			te, envCtx, routerHits := setupEnv(t, id, cs.modern)
+			te.control.SetState(id, ateapipb.ActorState_ACTOR_STATE_SUSPENDED)
+
 			hitsBefore := routerHits.Load()
 			getsBefore := te.control.Gets()
 			var trailer metadata.MD
@@ -239,9 +307,32 @@ func TestWF15ReactiveWakeCrashedNonIdempotentReturnsFailedPrecondition(t *testin
 			if got := routerHits.Load() - hitsBefore; got != 1 {
 				t.Errorf("router hits = %d, want 1 (no replay)", got)
 			}
-			_, wakeAfter := te.router.GuestRequests("/ateenv.v1alpha.ProcessService/GetProcess")
-			if wakeAfter-wakeBefore != 0 {
-				t.Errorf("wake probes = %d, want 0", wakeAfter-wakeBefore)
+			if got := te.control.Gets() - getsBefore; got != 1 {
+				t.Errorf("GetActor calls = %d, want 1", got)
+			}
+			if te.srv.IsAwakeCached(apiservice.DefaultAtespace + "/" + id) {
+				t.Error("expected awake cache to be evicted")
+			}
+		})
+
+		t.Run(cs.name+"/transient_get_actor_error_returns_original_unavailable", func(t *testing.T) {
+			id := "wf15-ni-err-" + strings.ToLower(cs.name)
+			te, envCtx, routerHits := setupEnv(t, id, cs.modern)
+			te.control.Crash(id, "worker OOM")
+			te.control.FailGets(1, codes.Unavailable)
+
+			hitsBefore := routerHits.Load()
+			getsBefore := te.control.Gets()
+			var trailer metadata.MD
+			err := cs.invoke(te, envCtx, &trailer)
+			if status.Code(err) != codes.Unavailable {
+				t.Fatalf("code = %v (%v), want Unavailable without replaying", status.Code(err), err)
+			}
+			if got := startFailure(trailer); got != "" {
+				t.Errorf("trailer = %q, want empty", got)
+			}
+			if got := routerHits.Load() - hitsBefore; got != 1 {
+				t.Errorf("router hits = %d, want 1 (no replay)", got)
 			}
 			if got := te.control.Gets() - getsBefore; got != 1 {
 				t.Errorf("GetActor calls = %d, want 1", got)
@@ -288,14 +379,97 @@ func TestWF15ReactiveWakeCrashedNonIdempotentReturnsFailedPrecondition(t *testin
 			t.Error("expected canceled caller context to keep awake cache entry")
 		}
 	})
+
+	t.Run("SignalProcess/canceled_during_state_read_returns_canceled", func(t *testing.T) {
+		const id = "wf15-ni-cancel-during-read"
+		ctrl := fakecontrol.New()
+		router := fakerouter.New()
+		var routerHits atomic.Int32
+		router.Running = func(actorID string) bool {
+			routerHits.Add(1)
+			return ctrl.Status(actorID) == ateapipb.ActorState_ACTOR_STATE_RUNNING
+		}
+		router.NotRunningBody = func(actorID string) string {
+			return strings.Replace(routerBody, "%s", actorID, 1)
+		}
+		routerAddr, stopRouter := router.Serve()
+		t.Cleanup(stopRouter)
+
+		guestSvc, cleanup, err := guest.NewServer(guest.Config{
+			Workspace:     t.TempDir(),
+			EnableProcess: true,
+		})
+		if err != nil {
+			t.Fatalf("guest.NewServer: %v", err)
+		}
+		t.Cleanup(cleanup)
+		router.Register(id, guestSvc)
+
+		callCtx, cancel := context.WithCancel(metadata.NewIncomingContext(context.Background(), metadata.Pairs(
+			"x-env-id", id,
+			"x-env-atespace", apiservice.DefaultAtespace,
+		)))
+		defer cancel()
+
+		var cancelOnGet atomic.Bool
+		wrappedCtrl := &interceptGetActorClient{
+			ControlClient: ctrl.Client(),
+			onGetActor: func(gctx context.Context, req *ateapipb.GetActorRequest, opts ...grpc.CallOption) (*ateapipb.Actor, error) {
+				if cancelOnGet.Load() {
+					_, _ = ctrl.Client().GetActor(gctx, req, opts...)
+					cancel()
+					<-gctx.Done()
+					return nil, status.FromContextError(gctx.Err()).Err()
+				}
+				return ctrl.Client().GetActor(gctx, req, opts...)
+			},
+		}
+		srv := apiservice.New(ate.NewControlClient(wrappedCtrl), routerAddr, "")
+		srv.ReactiveWake = true
+		srv.RouterPoolSize = 2
+		srv.WakeBudget = 5 * time.Second
+		t.Cleanup(srv.Close)
+
+		if _, err := srv.CreateEnvironment(context.Background(), &ateenvv1alpha.CreateEnvironmentRequest{Id: id}); err != nil {
+			t.Fatalf("CreateEnvironment: %v", err)
+		}
+		if err := srv.Wake(context.Background(), apiservice.DefaultAtespace, id); err != nil {
+			t.Fatalf("Wake: %v", err)
+		}
+		if !srv.IsAwakeCached(apiservice.DefaultAtespace + "/" + id) {
+			t.Fatal("expected environment to be cached awake")
+		}
+
+		ctrl.Crash(id, "worker OOM")
+		cancelOnGet.Store(true)
+		hitsBefore := routerHits.Load()
+		getsBefore := ctrl.Gets()
+
+		_, err = srv.SignalProcess(callCtx, &ateenvv1alpha.SignalProcessRequest{
+			ProcessId: "p-missing",
+			Signal:    ateenvv1alpha.Signal_SIGNAL_TERM,
+		})
+		if status.Code(err) != codes.Canceled {
+			t.Fatalf("SignalProcess code = %v (%v), want Canceled", status.Code(err), err)
+		}
+		if got := routerHits.Load() - hitsBefore; got != 1 {
+			t.Errorf("router hits = %d, want 1", got)
+		}
+		if got := ctrl.Gets() - getsBefore; got != 1 {
+			t.Errorf("GetActor calls = %d, want 1", got)
+		}
+		if srv.IsAwakeCached(apiservice.DefaultAtespace + "/" + id) {
+			t.Error("expected awake cache to be evicted on fast-path Unavailable")
+		}
+	})
 }
 
 // TestWF15ReactiveWakeCrashedIdempotentSkipsSecondProbe checks WF-15 across
 // all five idempotent fast-path calls (GetProcess, ResizeProcess, ReadFile,
 // StreamProcessOutput, and StartProcess with start-request-id): healthy calls
 // add zero GetActor reads, CRASHED fails at once with zero second router
-// probe, DELETING returns NotFound, and a transient GetActor failure on a
-// suspended actor still falls through to wake and retry per WF-11.
+// probe, DELETING or deleted returns NotFound, and a suspended actor (or a
+// transient GetActor failure) falls through to wake and retry per WF-11.
 func TestWF15ReactiveWakeCrashedIdempotentSkipsSecondProbe(t *testing.T) {
 	const routerBody = "actor ate-env/%s unavailable: not running"
 
@@ -344,14 +518,7 @@ func TestWF15ReactiveWakeCrashedIdempotentSkipsSecondProbe(t *testing.T) {
 		if _, err := ws.CloseAndRecv(); err != nil {
 			t.Fatalf("WriteFile close: %v", err)
 		}
-		proc, err := te.procClient.StartProcess(envCtx, &ateenvv1alpha.StartProcessRequest{
-			Command: []string{"sh", "-c", "printf 'out'"},
-		})
-		if err != nil {
-			t.Fatalf("StartProcess: %v", err)
-		}
-		_ = waitProcess(t, te.procClient, envCtx, proc.GetProcessId())
-		// Keep a live process (with a PTY on Linux) for ResizeProcess.
+		// Keep a live process (with a PTY on Linux) for ResizeProcess and StreamProcessOutput.
 		startReq := &ateenvv1alpha.StartProcessRequest{
 			Command: []string{"sleep", "60"},
 		}
@@ -524,6 +691,9 @@ func TestWF15ReactiveWakeCrashedIdempotentSkipsSecondProbe(t *testing.T) {
 			if got := te.control.Gets() - getsBefore; got != 1 {
 				t.Errorf("GetActor calls = %d, want 1", got)
 			}
+			if te.srv.IsAwakeCached(apiservice.DefaultAtespace + "/" + id) {
+				t.Error("expected awake cache to be evicted")
+			}
 		})
 
 		t.Run(op.name+"/deleting", func(t *testing.T) {
@@ -551,6 +721,75 @@ func TestWF15ReactiveWakeCrashedIdempotentSkipsSecondProbe(t *testing.T) {
 			}
 		})
 
+		t.Run(op.name+"/deleted_returns_not_found", func(t *testing.T) {
+			id := "wf15-gone-" + strings.ToLower(op.name)
+			te, envCtx, procID, routerHits := setupGuest(t, id)
+			if _, err := te.control.DeleteActor(context.Background(), &ateapipb.DeleteActorRequest{
+				Actor: &ateapipb.ObjectRef{Atespace: apiservice.DefaultAtespace, Name: id},
+			}); err != nil {
+				t.Fatalf("DeleteActor: %v", err)
+			}
+
+			getsBefore := te.control.Gets()
+			hitsBefore := routerHits.Load()
+			tr, err := op.invoke(te, envCtx, procID)
+			if status.Code(err) != codes.NotFound {
+				t.Fatalf("code = %v (%v), want NotFound", status.Code(err), err)
+			}
+			if tr != "" {
+				t.Errorf("trailer = %q, want empty", tr)
+			}
+			if got := routerHits.Load() - hitsBefore; got != 1 {
+				t.Errorf("router hits = %d, want 1", got)
+			}
+			if got := te.control.Gets() - getsBefore; got != 1 {
+				t.Errorf("GetActor calls = %d, want 1", got)
+			}
+			if te.srv.IsAwakeCached(apiservice.DefaultAtespace + "/" + id) {
+				t.Error("expected awake cache to be evicted")
+			}
+		})
+
+		t.Run(op.name+"/suspended_wakes_and_retries_per_wf11", func(t *testing.T) {
+			id := "wf15-susp-" + strings.ToLower(op.name)
+			te, envCtx, procID, routerHits := setupGuest(t, id)
+			te.control.SetState(id, ateapipb.ActorState_ACTOR_STATE_SUSPENDED)
+
+			// First router hit is the fast-path call (SUSPENDED -> 503); second hit
+			// is ensureAwake's probe, which wakes the actor for the retry.
+			origRunning := te.router.Running
+			var probeCount atomic.Int32
+			te.router.Running = func(actorID string) bool {
+				if probeCount.Add(1) >= 2 {
+					te.control.SetState(actorID, ateapipb.ActorState_ACTOR_STATE_RUNNING)
+				}
+				return origRunning(actorID)
+			}
+
+			hitsBefore := routerHits.Load()
+			getsBefore := te.control.Gets()
+			tr, err := op.invoke(te, envCtx, procID)
+			if op.name == "ResizeProcess" && runtime.GOOS != "linux" {
+				if status.Code(err) != codes.FailedPrecondition {
+					t.Fatalf("wake-and-retry non-linux %s = %v, want FailedPrecondition (non-PTY)", op.name, err)
+				}
+			} else if err != nil {
+				t.Fatalf("wake-and-retry %s: %v", op.name, err)
+			}
+			if tr != "" {
+				t.Errorf("trailer = %q, want empty", tr)
+			}
+			if got := routerHits.Load() - hitsBefore; got != 3 {
+				t.Errorf("router hits = %d, want 3 (fast-path, wake probe, retry)", got)
+			}
+			if got := te.control.Gets() - getsBefore; got != 1 {
+				t.Errorf("GetActor calls = %d, want 1 (fast-path state check)", got)
+			}
+			if !te.srv.IsAwakeCached(apiservice.DefaultAtespace + "/" + id) {
+				t.Error("expected awake cache to be repopulated after wake")
+			}
+		})
+
 		t.Run(op.name+"/transient_read_error_wakes_and_retries_per_wf11", func(t *testing.T) {
 			id := "wf15-retry-" + strings.ToLower(op.name)
 			te, envCtx, procID, routerHits := setupGuest(t, id)
@@ -568,6 +807,8 @@ func TestWF15ReactiveWakeCrashedIdempotentSkipsSecondProbe(t *testing.T) {
 				return origRunning(actorID)
 			}
 
+			hitsBefore := routerHits.Load()
+			getsBefore := te.control.Gets()
 			tr, err := op.invoke(te, envCtx, procID)
 			if op.name == "ResizeProcess" && runtime.GOOS != "linux" {
 				if status.Code(err) != codes.FailedPrecondition {
@@ -579,8 +820,11 @@ func TestWF15ReactiveWakeCrashedIdempotentSkipsSecondProbe(t *testing.T) {
 			if tr != "" {
 				t.Errorf("trailer = %q, want empty", tr)
 			}
-			if got := routerHits.Load(); got < 3 {
-				t.Errorf("router hits = %d, want >= 3 (fast-path, wake probe, retry)", got)
+			if got := routerHits.Load() - hitsBefore; got != 3 {
+				t.Errorf("router hits = %d, want 3 (fast-path, wake probe, retry)", got)
+			}
+			if got := te.control.Gets() - getsBefore; got != 1 {
+				t.Errorf("GetActor calls = %d, want 1 (fast-path state check)", got)
 			}
 			if !te.srv.IsAwakeCached(apiservice.DefaultAtespace + "/" + id) {
 				t.Error("expected awake cache to be repopulated after wake")

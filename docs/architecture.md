@@ -259,13 +259,17 @@ Key non-obvious points:
   running `ensureAwake` unless in `boundedAwakeCache` (`defaultAwakeCapacity`, `defaultAwakeTTL`,
   `-reactive-wake`). `atenet` wakes actors as `ensureAwake` polls `GetProcess("ate-env-wake-probe")`
   (`DefaultWakeBudget` 5m, `DefaultWakeRunningBudget` 20s `RUNNING`, `DefaultWakeStateReadCap` 5s).
-  On `-reactive-wake` `codes.Unavailable`, `boundedAwakeCache` evicts, and idempotent RPCs plus
-  `StartProcess` (`x-ate-env-guest-caps: start-request-id`, `StartProcessRequest.request_id`) retry
-  once (`SignalProcess` and old-guest `StartProcess` do not; `WriteProcessInput`, `WriteFile`, and
-  `Server.Wake` probe).
-- `ensureAwake` fails fast on unrecoverable states: `routertls.RejectedCertificate` or `CRASHED`
-  returns `codes.FailedPrecondition`, `DELETING` returns `codes.NotFound`, and sustained no-capacity
-  responses over a positive `WakeNoCapacityGrace` (`-wake-no-capacity-grace`) return
+  On `-reactive-wake` `codes.Unavailable`, `boundedAwakeCache` evicts and runs a bounded read-only
+  actor-state check (`fastPathUnavailableStateErr`, capped at `WakeStateReadCap` and `WakeBudget`)
+  before any wake probe (`WF-15`). `CRASHED` returns `codes.FailedPrecondition`
+  (`ate-env-start-failure: crashed`), and `DELETING` or `NotFound` returns `codes.NotFound`.
+  Otherwise idempotent RPCs plus `StartProcess` (`x-ate-env-guest-caps: start-request-id`,
+  `StartProcessRequest.request_id`) wake and retry once, while `SignalProcess` and old-guest
+  `StartProcess` return `Unavailable` (`WriteProcessInput`, `WriteFile`, and `Server.Wake` probe).
+- `ensureAwake` fails fast on unrecoverable states: `routertls.RejectedCertificate`, `CRASHED`, or a
+  transient state-read failure when the router error carries `"(got: ACTOR_STATE_CRASHED,"`
+  (`WF-17`) returns `codes.FailedPrecondition`. `DELETING` returns `codes.NotFound`, and sustained
+  no-capacity responses over a positive `WakeNoCapacityGrace` (`-wake-no-capacity-grace`) return
   `codes.ResourceExhausted`. Crash and no-capacity failures attach trailing metadata
   `StartFailureKey` (`ate-env-start-failure`: `"crashed"` or `"no-capacity"`).
 
@@ -296,8 +300,12 @@ Key non-obvious points:
   hostnames and the time waited), or after 60 seconds (1 second before the caller's deadline when
   that comes first) `DeadlineExceeded`. A guest that predates `NetworkService` gives
   `FailedPrecondition` at once. The policy stays written.
-- **Check**: `CheckEnvironmentEgress` forwards hostnames to `ResolveHosts` through `s.guestSession`,
-  which wakes the environment. It checks DNS only, and connections opened before a change stay open
+- **Check**: `CheckEnvironmentEgress` with empty `hostnames` returns `{}` after its existence check
+  without checking actor status or waking (`EG-34`). With non-empty `hostnames`, it inspects the
+  initial `GetActor` status and fails fast with `codes.FailedPrecondition` and
+  `ate-env-start-failure: crashed` when `CRASHED` without calling `s.guestSession` (`WF-16`).
+  Otherwise it forwards hostnames to `ResolveHosts` through `s.guestSession`, which wakes the
+  environment. It checks DNS only, and connections opened before a change stay open
   ([enforcement.md](./plans/egress-policy/enforcement.md)).
 
 ## State and persistence

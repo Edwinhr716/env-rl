@@ -48,6 +48,8 @@ const (
 	wf15OpSignalProcess
 	wf15OpStreamProcessOutput
 	wf15OpReadFile
+	wf15OpWriteProcessInput
+	wf15OpWriteFile
 )
 
 var wf15Ops = []wf15OpKind{
@@ -57,6 +59,8 @@ var wf15Ops = []wf15OpKind{
 	wf15OpSignalProcess,
 	wf15OpStreamProcessOutput,
 	wf15OpReadFile,
+	wf15OpWriteProcessInput,
+	wf15OpWriteFile,
 }
 
 func (k wf15OpKind) String() string {
@@ -73,6 +77,10 @@ func (k wf15OpKind) String() string {
 		return "StreamProcessOutput"
 	case wf15OpReadFile:
 		return "ReadFile"
+	case wf15OpWriteProcessInput:
+		return "WriteProcessInput"
+	case wf15OpWriteFile:
+		return "WriteFile"
 	default:
 		return "unknown"
 	}
@@ -224,14 +232,20 @@ func (s *wf15ClientStream) RecvMsg(m any) error {
 	if s.recvErr != nil {
 		return s.recvErr
 	}
-	if s.sent {
-		return io.EOF
-	}
-	s.sent = true
 	switch msg := m.(type) {
+	case *ateenvv1alpha.WriteProcessInputResponse, *ateenvv1alpha.WriteFileResponse:
+		return nil
 	case *ateenvv1alpha.ProcessOutput:
+		if s.sent {
+			return io.EOF
+		}
+		s.sent = true
 		proto.Merge(msg, &ateenvv1alpha.ProcessOutput{Output: &ateenvv1alpha.ProcessOutput_Stdout{Stdout: []byte("ok")}})
 	case *ateenvv1alpha.ReadFileResponse:
+		if s.sent {
+			return io.EOF
+		}
+		s.sent = true
 		proto.Merge(msg, &ateenvv1alpha.ReadFileResponse{Chunk: []byte("ok")})
 	}
 	return nil
@@ -269,13 +283,30 @@ type wf15ServerStream[Res any] struct {
 func (s *wf15ServerStream[Res]) Context() context.Context { return s.ctx }
 func (s *wf15ServerStream[Res]) Send(*Res) error          { return nil }
 
+type wf15ClientStreamingServer[Req, Res any] struct {
+	grpc.ServerStream
+	ctx   context.Context
+	first *Req
+	done  bool
+}
+
+func (s *wf15ClientStreamingServer[Req, Res]) Context() context.Context { return s.ctx }
+func (s *wf15ClientStreamingServer[Req, Res]) SendAndClose(*Res) error  { return nil }
+func (s *wf15ClientStreamingServer[Req, Res]) Recv() (*Req, error) {
+	if s.done {
+		return nil, io.EOF
+	}
+	s.done = true
+	return s.first, nil
+}
+
 type wf15SM struct {
 	bt   *testing.T
 	srv  *Server
 	ctrl *fakecontrol.Server
 	r    *wf15Router
 
-	exists          bool
+	existsInControl bool
 	state           ateapipb.ActorState
 	crashReason     string
 	modernGuest     bool
@@ -283,6 +314,35 @@ type wf15SM struct {
 	routerCrashText bool
 	transientDrop   bool
 	failGets        int
+
+	// Independent model of boundedAwakeCache for targetActor.
+	awakeUntil     time.Time
+	capUntil       time.Time
+	cachedStartCap bool
+}
+
+func (sm *wf15SM) modelAwake() bool {
+	return sm.srv.ReactiveWake && !sm.awakeUntil.IsZero() && !time.Now().After(sm.awakeUntil)
+}
+
+func (sm *wf15SM) modelHasStartCap() bool {
+	return sm.srv.ReactiveWake && sm.cachedStartCap && !sm.capUntil.IsZero() && !time.Now().After(sm.capUntil)
+}
+
+func (sm *wf15SM) clearCacheModel() {
+	sm.awakeUntil = time.Time{}
+	sm.capUntil = time.Time{}
+	sm.cachedStartCap = false
+}
+
+func (sm *wf15SM) markAwakeModel(now time.Time) {
+	if !sm.srv.ReactiveWake {
+		return
+	}
+	exp := now.Add(defaultAwakeTTL)
+	sm.awakeUntil = exp
+	sm.capUntil = exp
+	sm.cachedStartCap = sm.modernGuest
 }
 
 func newWF15SM(bt *testing.T, rt *rapid.T) *wf15SM {
@@ -318,7 +378,7 @@ func newWF15SM(bt *testing.T, rt *rapid.T) *wf15SM {
 
 func (sm *wf15SM) syncRouter() {
 	sm.r.mu.Lock()
-	sm.r.exists = sm.exists
+	sm.r.exists = sm.existsInControl
 	sm.r.state = sm.state
 	sm.r.modernGuest = sm.modernGuest
 	sm.r.wakeOnProbe = sm.wakeOnProbe
@@ -328,7 +388,7 @@ func (sm *wf15SM) syncRouter() {
 }
 
 func (sm *wf15SM) Create(rt *rapid.T) {
-	if sm.exists {
+	if sm.existsInControl {
 		rt.Skip("environment already exists")
 	}
 	modern := rapid.Bool().Draw(rt, "modern_guest")
@@ -343,15 +403,17 @@ func (sm *wf15SM) Create(rt *rapid.T) {
 		initState = ateapipb.ActorState_ACTOR_STATE_SUSPENDED
 		sm.ctrl.SetState(synctestEnvID, initState)
 	}
-	sm.exists = true
+	sm.existsInControl = true
 	sm.state = initState
 	sm.crashReason = ""
 	sm.modernGuest = modern
 	sm.wakeOnProbe = wakeOnProbe
 	sm.routerCrashText = false
 	sm.transientDrop = false
+	sm.clearCacheModel()
 	sm.syncRouter()
 	synctest.Wait()
+
 	targetActor := DefaultAtespace + "/" + synctestEnvID
 	if sm.srv.IsAwakeCached(targetActor) {
 		rt.Fatal("Create left environment cached awake")
@@ -362,18 +424,20 @@ func (sm *wf15SM) Create(rt *rapid.T) {
 }
 
 func (sm *wf15SM) Delete(rt *rapid.T) {
-	if !sm.exists {
+	if !sm.existsInControl {
 		rt.Skip("no environment")
 	}
 	if _, err := sm.srv.DeleteEnvironment(context.Background(), &ateenvv1alpha.DeleteEnvironmentRequest{Id: synctestEnvID}); err != nil {
 		rt.Fatalf("DeleteEnvironment: %v", err)
 	}
-	sm.exists = false
+	sm.existsInControl = false
 	sm.state = ateapipb.ActorState_ACTOR_STATE_UNSPECIFIED
 	sm.crashReason = ""
 	sm.transientDrop = false
+	sm.clearCacheModel()
 	sm.syncRouter()
 	synctest.Wait()
+
 	targetActor := DefaultAtespace + "/" + synctestEnvID
 	if sm.srv.IsAwakeCached(targetActor) {
 		rt.Fatal("Delete left environment cached awake")
@@ -383,8 +447,25 @@ func (sm *wf15SM) Delete(rt *rapid.T) {
 	}
 }
 
+func (sm *wf15SM) DeleteOutOfBand(rt *rapid.T) {
+	if !sm.existsInControl {
+		rt.Skip("no environment")
+	}
+	if _, err := sm.ctrl.DeleteActor(context.Background(), &ateapipb.DeleteActorRequest{
+		Actor: &ateapipb.ObjectRef{Atespace: DefaultAtespace, Name: synctestEnvID},
+	}); err != nil {
+		rt.Fatalf("out-of-band DeleteActor: %v", err)
+	}
+	sm.existsInControl = false
+	sm.state = ateapipb.ActorState_ACTOR_STATE_UNSPECIFIED
+	sm.crashReason = ""
+	sm.transientDrop = false
+	sm.syncRouter()
+	synctest.Wait()
+}
+
 func (sm *wf15SM) Crash(rt *rapid.T) {
-	if !sm.exists || sm.state == ateapipb.ActorState_ACTOR_STATE_CRASHED || sm.state == ateapipb.ActorState_ACTOR_STATE_DELETING {
+	if !sm.existsInControl || sm.state == ateapipb.ActorState_ACTOR_STATE_CRASHED || sm.state == ateapipb.ActorState_ACTOR_STATE_DELETING {
 		rt.Skip("environment not crashable")
 	}
 	reason := rapid.SampledFrom([]string{"", "OOMKilled", "worker node drained"}).Draw(rt, "crash_reason")
@@ -404,7 +485,7 @@ func (sm *wf15SM) Crash(rt *rapid.T) {
 }
 
 func (sm *wf15SM) MarkDeleting(rt *rapid.T) {
-	if !sm.exists || sm.state == ateapipb.ActorState_ACTOR_STATE_DELETING {
+	if !sm.existsInControl || sm.state == ateapipb.ActorState_ACTOR_STATE_DELETING {
 		rt.Skip("not transitioning to deleting")
 	}
 	sm.ctrl.SetState(synctestEnvID, ateapipb.ActorState_ACTOR_STATE_DELETING)
@@ -414,7 +495,7 @@ func (sm *wf15SM) MarkDeleting(rt *rapid.T) {
 }
 
 func (sm *wf15SM) SuspendOutOfBand(rt *rapid.T) {
-	if !sm.exists || sm.state != ateapipb.ActorState_ACTOR_STATE_RUNNING {
+	if !sm.existsInControl || sm.state != ateapipb.ActorState_ACTOR_STATE_RUNNING {
 		rt.Skip("not running")
 	}
 	wakeOnProbe := rapid.Bool().Draw(rt, "oob_wake_on_probe")
@@ -426,7 +507,7 @@ func (sm *wf15SM) SuspendOutOfBand(rt *rapid.T) {
 }
 
 func (sm *wf15SM) SuspendViaAPI(rt *rapid.T) {
-	if !sm.exists || sm.state == ateapipb.ActorState_ACTOR_STATE_CRASHED || sm.state == ateapipb.ActorState_ACTOR_STATE_DELETING {
+	if !sm.existsInControl || sm.state == ateapipb.ActorState_ACTOR_STATE_CRASHED || sm.state == ateapipb.ActorState_ACTOR_STATE_DELETING {
 		rt.Skip("cannot suspend")
 	}
 	wakeOnProbe := rapid.Bool().Draw(rt, "api_wake_on_probe")
@@ -435,14 +516,20 @@ func (sm *wf15SM) SuspendViaAPI(rt *rapid.T) {
 	}
 	sm.state = ateapipb.ActorState_ACTOR_STATE_SUSPENDED
 	sm.wakeOnProbe = wakeOnProbe
+	sm.clearCacheModel()
 	sm.syncRouter()
 	synctest.Wait()
+
+	targetActor := DefaultAtespace + "/" + synctestEnvID
+	if sm.srv.IsAwakeCached(targetActor) {
+		rt.Fatal("SuspendEnvironment left environment cached awake")
+	}
+	if sm.srv.hasGuestCap(targetActor, guestCapStartRequestID) {
+		rt.Fatal("SuspendEnvironment kept stale guest capability")
+	}
 }
 
 func (sm *wf15SM) InjectFaults(rt *rapid.T) {
-	if !sm.exists {
-		rt.Skip("no environment")
-	}
 	sm.transientDrop = rapid.Bool().Draw(rt, "transient_router_drop")
 	failCount := rapid.IntRange(0, 3).Draw(rt, "fail_gets")
 	sm.failGets = failCount
@@ -466,8 +553,9 @@ func (sm *wf15SM) AdvanceClock(rt *rapid.T) {
 }
 
 func (sm *wf15SM) GuestCall(rt *rapid.T) {
-	if !sm.exists {
-		rt.Skip("no environment")
+	targetActor := DefaultAtespace + "/" + synctestEnvID
+	if !sm.existsInControl && !sm.modelAwake() {
+		rt.Skip("no environment and not cached awake")
 	}
 	op := rapid.SampledFrom(wf15Ops).Draw(rt, "op")
 	streamFailOnOpen := rapid.Bool().Draw(rt, "stream_fail_on_open")
@@ -475,12 +563,20 @@ func (sm *wf15SM) GuestCall(rt *rapid.T) {
 	sm.r.streamFailOnOpen = streamFailOnOpen
 	sm.r.mu.Unlock()
 
-	targetActor := DefaultAtespace + "/" + synctestEnvID
-	wasCached := sm.srv.IsAwakeCached(targetActor)
-	hadStartCap := sm.srv.hasGuestCap(targetActor, guestCapStartRequestID)
-	fastPath := sm.srv.ReactiveWake && wasCached
-	isIdempotent := op != wf15OpSignalProcess && (op != wf15OpStartProcess || hadStartCap)
+	modelAwakeBefore := sm.modelAwake()
+	modelCapBefore := sm.modelHasStartCap()
+	if got := sm.srv.IsAwakeCached(targetActor); got != modelAwakeBefore {
+		rt.Fatalf("pre-call IsAwakeCached=%t != modelAwake=%t", got, modelAwakeBefore)
+	}
+	if got := sm.srv.hasGuestCap(targetActor, guestCapStartRequestID); got != modelCapBefore {
+		rt.Fatalf("pre-call hasGuestCap=%t != modelHasStartCap=%t", got, modelCapBefore)
+	}
 
+	forceWake := op == wf15OpWriteProcessInput || op == wf15OpWriteFile
+	effectiveFastPath := modelAwakeBefore && !forceWake
+	isIdempotent := op != wf15OpSignalProcess && (op != wf15OpStartProcess || modelCapBefore)
+
+	existsBefore := sm.existsInControl
 	stateBefore := sm.state
 	reasonBefore := sm.crashReason
 	wakeOnProbeBefore := sm.wakeOnProbe
@@ -513,8 +609,19 @@ func (sm *wf15SM) GuestCall(rt *rapid.T) {
 		err = sm.srv.StreamProcessOutput(&ateenvv1alpha.StreamProcessOutputRequest{ProcessId: "p-1"}, &wf15ServerStream[ateenvv1alpha.ProcessOutput]{ctx: ctx})
 	case wf15OpReadFile:
 		err = sm.srv.ReadFile(&ateenvv1alpha.ReadFileRequest{Path: "x"}, &wf15ServerStream[ateenvv1alpha.ReadFileResponse]{ctx: ctx})
+	case wf15OpWriteProcessInput:
+		err = sm.srv.WriteProcessInput(&wf15ClientStreamingServer[ateenvv1alpha.WriteProcessInputRequest, ateenvv1alpha.WriteProcessInputResponse]{
+			ctx:   ctx,
+			first: &ateenvv1alpha.WriteProcessInputRequest{ProcessId: "p-1", Data: []byte("in")},
+		})
+	case wf15OpWriteFile:
+		err = sm.srv.WriteFile(&wf15ClientStreamingServer[ateenvv1alpha.WriteFileRequest, ateenvv1alpha.WriteFileResponse]{
+			ctx:   ctx,
+			first: &ateenvv1alpha.WriteFileRequest{Path: "x", Mode: 0644, Chunk: []byte("in")},
+		})
 	}
-	elapsed := time.Since(start)
+	now := time.Now()
+	elapsed := now.Sub(start)
 	synctest.Wait()
 
 	getsDelta := sm.ctrl.Gets() - getsBefore
@@ -532,145 +639,250 @@ func (sm *wf15SM) GuestCall(rt *rapid.T) {
 	sm.r.mu.Unlock()
 	sm.failGets = max(0, failGetsBefore-getsDelta)
 
+	remFailGets := max(0, failGetsBefore-1)
+
 	switch {
-	case stateBefore == ateapipb.ActorState_ACTOR_STATE_RUNNING && !dropBefore:
-		// Healthy guest calls must succeed with zero GetActor calls and zero backoff.
+	// 1. Healthy calls (fast-path or cold/forced-wake).
+	case existsBefore && stateBefore == ateapipb.ActorState_ACTOR_STATE_RUNNING && !dropBefore:
 		if err != nil {
 			rt.Fatalf("%s on healthy env: %v", op, err)
 		}
-		if getsDelta != 0 {
-			rt.Fatalf("%s on healthy env issued %d GetActor calls, want 0", op, getsDelta)
+		if getsDelta != 0 || elapsed != 0 {
+			rt.Fatalf("%s on healthy env gets=%d elapsed=%s, want 0/0s", op, getsDelta, elapsed)
 		}
-		if elapsed != 0 {
-			rt.Fatalf("%s on healthy env took %s, want 0", op, elapsed)
-		}
-		if fastPath && (probesDelta != 0 || guestDelta != 1) {
-			rt.Fatalf("%s healthy fast-path: probes=%d guest=%d, want 0 and 1", op, probesDelta, guestDelta)
-		}
-		if !fastPath && (probesDelta != 1 || guestDelta != 1) {
-			rt.Fatalf("%s healthy cold: probes=%d guest=%d, want 1 and 1", op, probesDelta, guestDelta)
+		if effectiveFastPath {
+			if probesDelta != 0 || guestDelta != 1 || routerDelta != 1 {
+				rt.Fatalf("%s healthy fast-path probes=%d guest=%d router=%d, want 0/1/1", op, probesDelta, guestDelta, routerDelta)
+			}
+		} else {
+			if probesDelta != 1 || guestDelta != 1 || routerDelta != 2 {
+				rt.Fatalf("%s healthy cold/forced probes=%d guest=%d router=%d, want 1/1/2", op, probesDelta, guestDelta, routerDelta)
+			}
+			sm.markAwakeModel(now)
 		}
 
-	case stateBefore == ateapipb.ActorState_ACTOR_STATE_CRASHED && failGetsBefore == 0:
-		// WF-15 / WF-2: CRASHED with healthy control plane fails at once on the first attempt.
-		if code != codes.FailedPrecondition {
-			rt.Fatalf("%s on CRASHED (fastPath=%t) = %v, want FailedPrecondition", op, fastPath, err)
+	// 2. Fast-path Unavailable paths (effectiveFastPath == true).
+	case effectiveFastPath && !existsBefore && failGetsBefore == 0:
+		// BC1: out-of-band delete returns NotFound at once with zero second router probe.
+		if code != codes.NotFound || routerDelta != 1 || probesDelta != 0 || getsDelta != 1 || elapsed != 0 {
+			rt.Fatalf("%s fastPath deleted code=%v router=%d probes=%d gets=%d elapsed=%s, want NotFound/1/0/1/0s",
+				op, code, routerDelta, probesDelta, getsDelta, elapsed)
 		}
-		if trailer != StartFailureCrashed {
-			rt.Fatalf("%s on CRASHED trailer = %q, want %q", op, trailer, StartFailureCrashed)
+		sm.clearCacheModel()
+
+	case effectiveFastPath && existsBefore && stateBefore == ateapipb.ActorState_ACTOR_STATE_CRASHED && failGetsBefore == 0:
+		if code != codes.FailedPrecondition || trailer != StartFailureCrashed || elapsed != 0 || routerDelta != 1 || probesDelta != 0 || getsDelta != 1 {
+			rt.Fatalf("%s fastPath CRASHED = (%v, %q, %s, router=%d, probes=%d, gets=%d)",
+				op, err, trailer, elapsed, routerDelta, probesDelta, getsDelta)
 		}
 		if reasonBefore != "" && !strings.Contains(err.Error(), reasonBefore) {
-			rt.Fatalf("%s on CRASHED err %q missing crash reason %q", op, err, reasonBefore)
+			rt.Fatalf("%s fastPath CRASHED err %q missing crash reason %q", op, err, reasonBefore)
 		}
 		if reasonBefore == "" && !strings.Contains(err.Error(), "unavailable") && !strings.Contains(err.Error(), routerActorCrashedText) {
-			rt.Fatalf("%s on CRASHED empty reason err %q missing router fallback", op, err)
+			rt.Fatalf("%s fastPath CRASHED empty reason err %q missing router fallback", op, err)
 		}
-		if elapsed != 0 {
-			rt.Fatalf("%s on CRASHED took %s, want 0 backoff", op, elapsed)
-		}
-		if routerDelta != 1 {
-			rt.Fatalf("%s on CRASHED (fastPath=%t) routerCalls=%d, want 1 (no second router probe)", op, fastPath, routerDelta)
-		}
-		if fastPath && probesDelta != 0 {
-			rt.Fatalf("%s on CRASHED fast-path wakeProbes=%d, want 0", op, probesDelta)
-		}
-		if getsDelta != 1 {
-			rt.Fatalf("%s on CRASHED getsDelta=%d, want 1", op, getsDelta)
-		}
-		if sm.srv.IsAwakeCached(targetActor) {
-			rt.Fatalf("%s on CRASHED left environment cached awake", op)
-		}
+		sm.clearCacheModel()
 
-	case stateBefore == ateapipb.ActorState_ACTOR_STATE_DELETING && failGetsBefore == 0:
-		// WF-15 / WF-2: DELETING with healthy control plane fails at once with NotFound.
-		if code != codes.NotFound {
-			rt.Fatalf("%s on DELETING (fastPath=%t) = %v, want NotFound", op, fastPath, err)
+	case effectiveFastPath && existsBefore && stateBefore == ateapipb.ActorState_ACTOR_STATE_DELETING && failGetsBefore == 0:
+		if code != codes.NotFound || elapsed != 0 || routerDelta != 1 || probesDelta != 0 || getsDelta != 1 {
+			rt.Fatalf("%s fastPath DELETING = (%v, %s, router=%d, probes=%d, gets=%d)",
+				op, err, elapsed, routerDelta, probesDelta, getsDelta)
 		}
-		if trailer != "" {
-			rt.Fatalf("%s on DELETING trailer = %q, want empty", op, trailer)
-		}
-		if elapsed != 0 {
-			rt.Fatalf("%s on DELETING took %s, want 0 backoff", op, elapsed)
-		}
-		if routerDelta != 1 {
-			rt.Fatalf("%s on DELETING (fastPath=%t) routerCalls=%d, want 1", op, fastPath, routerDelta)
-		}
-		if fastPath && probesDelta != 0 {
-			rt.Fatalf("%s on DELETING fast-path wakeProbes=%d, want 0", op, probesDelta)
-		}
-		if sm.srv.IsAwakeCached(targetActor) {
-			rt.Fatalf("%s on DELETING left environment cached awake", op)
-		}
+		sm.clearCacheModel()
 
-	case fastPath && !isIdempotent && (dropBefore || stateBefore == ateapipb.ActorState_ACTOR_STATE_SUSPENDED) && failGetsBefore == 0:
-		// WF-15: non-idempotent fast-path Unavailable in non-terminal state returns Unavailable without replaying.
-		if code != codes.Unavailable || trailer != "" {
-			rt.Fatalf("%s non-idempotent fastPath = (%v, %q), want (Unavailable, empty)", op, err, trailer)
+	case effectiveFastPath && !isIdempotent:
+		// Non-idempotent fast-path Unavailable with transient GetActor error, RUNNING+drop, or SUSPENDED returns Unavailable without replaying.
+		if code != codes.Unavailable || routerDelta != 1 || probesDelta != 0 || getsDelta != 1 || elapsed != 0 {
+			rt.Fatalf("%s fastPath non-idempotent = (%v, router=%d, probes=%d, gets=%d, elapsed=%s), want Unavailable/1/0/1/0s",
+				op, err, routerDelta, probesDelta, getsDelta, elapsed)
 		}
-		if routerDelta != 1 || probesDelta != 0 || getsDelta != 1 || elapsed != 0 {
-			rt.Fatalf("%s non-idempotent fastPath router=%d probes=%d gets=%d elapsed=%s, want 1/0/1/0s",
-				op, routerDelta, probesDelta, getsDelta, elapsed)
-		}
-		if sm.srv.IsAwakeCached(targetActor) {
-			rt.Fatalf("%s non-idempotent fastPath left environment cached awake", op)
-		}
+		sm.clearCacheModel()
 
-	case fastPath && isIdempotent && stateBefore == ateapipb.ActorState_ACTOR_STATE_RUNNING && dropBefore && failGetsBefore == 0:
-		// WF-11 / WF-15: idempotent fast-path Unavailable on a running actor wakes and retries once.
-		if err != nil || trailer != "" {
-			rt.Fatalf("%s idempotent fastPath after transient drop = (%v, %q), want (nil, empty)", op, err, trailer)
+	case effectiveFastPath && isIdempotent && existsBefore && stateBefore == ateapipb.ActorState_ACTOR_STATE_RUNNING:
+		// dropBefore consumed on fast-path RPC; ensureAwake probes once and retries.
+		if err != nil || probesDelta != 1 || guestDelta != 2 || routerDelta != 3 || getsDelta != 1 || elapsed != 0 {
+			rt.Fatalf("%s fastPath idempotent RUNNING+drop = (%v, probes=%d, guest=%d, router=%d, gets=%d, elapsed=%s)",
+				op, err, probesDelta, guestDelta, routerDelta, getsDelta, elapsed)
 		}
-		if probesDelta != 1 || guestDelta != 2 {
-			rt.Fatalf("%s idempotent fastPath after drop: probes=%d guest=%d, want 1 and 2", op, probesDelta, guestDelta)
-		}
-		if !sm.srv.IsAwakeCached(targetActor) {
-			rt.Fatalf("%s idempotent fastPath after drop did not re-cache awake", op)
-		}
+		sm.markAwakeModel(now)
 
-	case fastPath && isIdempotent && stateBefore == ateapipb.ActorState_ACTOR_STATE_SUSPENDED && wakeOnProbeBefore && !dropBefore && failGetsBefore == 0:
-		// WF-11 / WF-15: idempotent fast-path Unavailable on a suspended actor wakes on probe and succeeds.
-		if err != nil || trailer != "" {
-			rt.Fatalf("%s idempotent fastPath on suspended actor = (%v, %q), want (nil, empty)", op, err, trailer)
+	case effectiveFastPath && isIdempotent && existsBefore && stateBefore == ateapipb.ActorState_ACTOR_STATE_SUSPENDED && wakeOnProbeBefore:
+		if err != nil || probesDelta != 2 || guestDelta != 2 || routerDelta != 4 || getsDelta != 2 || elapsed != wakeRetryInitialBackoff {
+			rt.Fatalf("%s fastPath idempotent SUSPENDED+wakeOnProbe = (%v, probes=%d, guest=%d, router=%d, gets=%d, elapsed=%s)",
+				op, err, probesDelta, guestDelta, routerDelta, getsDelta, elapsed)
 		}
-		if !sm.srv.IsAwakeCached(targetActor) {
-			rt.Fatalf("%s idempotent fastPath on suspended actor did not re-cache awake", op)
-		}
+		sm.markAwakeModel(now)
 
-	case fastPath && (dropBefore || stateBefore != ateapipb.ActorState_ACTOR_STATE_RUNNING) && !isIdempotent && failGetsBefore > 0:
-		// WF-15: non-idempotent fast-path Unavailable whose actor read fails returns original Unavailable without replaying.
-		if code != codes.Unavailable {
-			rt.Fatalf("%s non-idempotent fastPath + GetActor failure = %v, want Unavailable", op, err)
+	case effectiveFastPath && isIdempotent && existsBefore && stateBefore == ateapipb.ActorState_ACTOR_STATE_SUSPENDED && !wakeOnProbeBefore:
+		if code != codes.Unavailable || elapsed < sm.srv.WakeBudget || guestDelta != 1 {
+			rt.Fatalf("%s fastPath idempotent SUSPENDED !wakeOnProbe = (%v, elapsed=%s, guest=%d)",
+				op, err, elapsed, guestDelta)
 		}
-		if routerDelta != 1 || probesDelta != 0 || getsDelta != 1 {
-			rt.Fatalf("%s non-idempotent fastPath + GetActor failure: router=%d probes=%d gets=%d, want 1/0/1",
-				op, routerDelta, probesDelta, getsDelta)
-		}
-		if sm.srv.IsAwakeCached(targetActor) {
-			rt.Fatalf("%s non-idempotent fastPath left environment cached awake", op)
-		}
+		sm.clearCacheModel()
 
-	case fastPath && isIdempotent && stateBefore == ateapipb.ActorState_ACTOR_STATE_CRASHED && !dropBefore && crashTextBefore && failGetsBefore >= 2:
-		// WF-15 + WF-17: fast-path read fails transiently, falls through to wake, and WF-17 fails fast on first probe.
-		if code != codes.FailedPrecondition || trailer != StartFailureCrashed {
-			rt.Fatalf("%s WF-15+WF-17 = (%v, %q), want (FailedPrecondition, %q)", op, err, trailer, StartFailureCrashed)
+	case effectiveFastPath && isIdempotent && (!existsBefore || stateBefore == ateapipb.ActorState_ACTOR_STATE_DELETING):
+		// failGetsBefore >= 1: fastPathUnavailableStateErr hit transient error, ensureAwake drains remFailGets then sees NotFound.
+		if code != codes.NotFound || probesDelta != remFailGets+1 || getsDelta != failGetsBefore+1 || guestDelta != 1 {
+			rt.Fatalf("%s fastPath idempotent missing/DELETING = (%v, probes=%d, gets=%d, guest=%d)",
+				op, err, probesDelta, getsDelta, guestDelta)
 		}
-		if elapsed != 0 || probesDelta != 1 || routerDelta != 2 {
-			rt.Fatalf("%s WF-15+WF-17 elapsed=%s probes=%d router=%d, want 0s/1/2", op, elapsed, probesDelta, routerDelta)
+		sm.clearCacheModel()
+
+	case effectiveFastPath && isIdempotent && existsBefore && stateBefore == ateapipb.ActorState_ACTOR_STATE_CRASHED && remFailGets == 0:
+		// failGetsBefore == 1 consumed by fastPathUnavailableStateErr; probe 1 sees CRASHED via WF-2.
+		if code != codes.FailedPrecondition || trailer != StartFailureCrashed || elapsed != 0 || probesDelta != 1 || guestDelta != 1 || routerDelta != 2 || getsDelta != 2 {
+			rt.Fatalf("%s fastPath idempotent CRASHED remFailGets=0 = (%v, %q, %s, probes=%d, guest=%d, router=%d, gets=%d)",
+				op, err, trailer, elapsed, probesDelta, guestDelta, routerDelta, getsDelta)
 		}
+		if reasonBefore != "" && !strings.Contains(err.Error(), reasonBefore) {
+			rt.Fatalf("%s fastPath CRASHED err %q missing crash reason %q", op, err, reasonBefore)
+		}
+		sm.clearCacheModel()
+
+	case effectiveFastPath && isIdempotent && existsBefore && stateBefore == ateapipb.ActorState_ACTOR_STATE_CRASHED && remFailGets >= 1 && crashTextBefore:
+		// WF-15 + WF-17: fastPath read failed transiently, probe 1 fails fast on router ACTOR_STATE_CRASHED text.
+		if code != codes.FailedPrecondition || trailer != StartFailureCrashed || elapsed != 0 || probesDelta != 1 || guestDelta != 1 || routerDelta != 2 || getsDelta != 2 {
+			rt.Fatalf("%s fastPath WF-15+WF-17 = (%v, %q, %s, probes=%d, guest=%d, router=%d, gets=%d)",
+				op, err, trailer, elapsed, probesDelta, guestDelta, routerDelta, getsDelta)
+		}
+		if !strings.Contains(err.Error(), routerActorCrashedText) {
+			rt.Fatalf("%s WF-15+WF-17 err %q missing %q", op, err, routerActorCrashedText)
+		}
+		sm.clearCacheModel()
+
+	case effectiveFastPath && isIdempotent && existsBefore && stateBefore == ateapipb.ActorState_ACTOR_STATE_CRASHED && remFailGets >= 1 && !crashTextBefore:
+		if code != codes.FailedPrecondition || trailer != StartFailureCrashed || elapsed == 0 || probesDelta != remFailGets+1 || guestDelta != 1 || getsDelta != failGetsBefore+1 {
+			rt.Fatalf("%s fastPath idempotent CRASHED !crashText = (%v, %q, %s, probes=%d, guest=%d, gets=%d)",
+				op, err, trailer, elapsed, probesDelta, guestDelta, getsDelta)
+		}
+		if reasonBefore != "" && !strings.Contains(err.Error(), reasonBefore) {
+			rt.Fatalf("%s CRASHED err %q missing crash reason %q", op, err, reasonBefore)
+		}
+		sm.clearCacheModel()
+
+	// 3. Cold / forced-wake non-healthy paths (effectiveFastPath == false).
+	case !effectiveFastPath && existsBefore && stateBefore == ateapipb.ActorState_ACTOR_STATE_RUNNING && dropBefore:
+		if err != nil || probesDelta != 2 || guestDelta != 1 || routerDelta != 3 || getsDelta != 1 || elapsed != wakeRetryInitialBackoff {
+			rt.Fatalf("%s cold/forced RUNNING+drop = (%v, probes=%d, guest=%d, router=%d, gets=%d, elapsed=%s)",
+				op, err, probesDelta, guestDelta, routerDelta, getsDelta, elapsed)
+		}
+		sm.markAwakeModel(now)
+
+	case !effectiveFastPath && (!existsBefore || stateBefore == ateapipb.ActorState_ACTOR_STATE_DELETING):
+		if code != codes.NotFound || probesDelta != failGetsBefore+1 || guestDelta != 0 || getsDelta != failGetsBefore+1 {
+			rt.Fatalf("%s cold/forced missing/DELETING = (%v, probes=%d, guest=%d, gets=%d)",
+				op, err, probesDelta, guestDelta, getsDelta)
+		}
+		if (failGetsBefore == 0) != (elapsed == 0) {
+			rt.Fatalf("%s cold/forced missing/DELETING failGets=%d elapsed=%s", op, failGetsBefore, elapsed)
+		}
+		sm.clearCacheModel()
+
+	case !effectiveFastPath && existsBefore && stateBefore == ateapipb.ActorState_ACTOR_STATE_CRASHED && failGetsBefore == 0:
+		if code != codes.FailedPrecondition || trailer != StartFailureCrashed || elapsed != 0 || routerDelta != 1 || probesDelta != 1 || guestDelta != 0 || getsDelta != 1 {
+			rt.Fatalf("%s cold/forced CRASHED = (%v, %q, %s, router=%d, probes=%d, guest=%d, gets=%d)",
+				op, err, trailer, elapsed, routerDelta, probesDelta, guestDelta, getsDelta)
+		}
+		if reasonBefore != "" && !strings.Contains(err.Error(), reasonBefore) {
+			rt.Fatalf("%s cold/forced CRASHED err %q missing crash reason %q", op, err, reasonBefore)
+		}
+		if reasonBefore == "" && !strings.Contains(err.Error(), "unavailable") && !strings.Contains(err.Error(), routerActorCrashedText) {
+			rt.Fatalf("%s cold/forced CRASHED empty reason err %q missing router fallback", op, err)
+		}
+		sm.clearCacheModel()
+
+	case !effectiveFastPath && existsBefore && stateBefore == ateapipb.ActorState_ACTOR_STATE_CRASHED && failGetsBefore >= 1 && !dropBefore && crashTextBefore:
+		// Cold/forced WF-17: probe 1 carries ACTOR_STATE_CRASHED and state read fails transiently.
+		if code != codes.FailedPrecondition || trailer != StartFailureCrashed || elapsed != 0 || routerDelta != 1 || probesDelta != 1 || guestDelta != 0 || getsDelta != 1 {
+			rt.Fatalf("%s cold/forced WF-17 = (%v, %q, %s, router=%d, probes=%d, guest=%d, gets=%d)",
+				op, err, trailer, elapsed, routerDelta, probesDelta, guestDelta, getsDelta)
+		}
+		if !strings.Contains(err.Error(), routerActorCrashedText) {
+			rt.Fatalf("%s cold/forced WF-17 err %q missing %q", op, err, routerActorCrashedText)
+		}
+		sm.clearCacheModel()
+
+	case !effectiveFastPath && existsBefore && stateBefore == ateapipb.ActorState_ACTOR_STATE_CRASHED && failGetsBefore >= 1 && dropBefore && crashTextBefore:
+		// Probe 1 consumes transient drop (no crash text), probe 2 hits CRASHED or WF-17.
+		if code != codes.FailedPrecondition || trailer != StartFailureCrashed || elapsed != wakeRetryInitialBackoff || probesDelta != 2 || guestDelta != 0 || getsDelta != 2 {
+			rt.Fatalf("%s cold/forced CRASHED+drop+crashText = (%v, %q, %s, probes=%d, guest=%d, gets=%d)",
+				op, err, trailer, elapsed, probesDelta, guestDelta, getsDelta)
+		}
+		if failGetsBefore >= 2 && !strings.Contains(err.Error(), routerActorCrashedText) {
+			rt.Fatalf("%s cold/forced CRASHED+drop+WF-17 err %q missing %q", op, err, routerActorCrashedText)
+		}
+		sm.clearCacheModel()
+
+	case !effectiveFastPath && existsBefore && stateBefore == ateapipb.ActorState_ACTOR_STATE_CRASHED && failGetsBefore >= 1 && !crashTextBefore:
+		if code != codes.FailedPrecondition || trailer != StartFailureCrashed || elapsed == 0 || probesDelta != failGetsBefore+1 || guestDelta != 0 || getsDelta != failGetsBefore+1 {
+			rt.Fatalf("%s cold/forced CRASHED !crashText = (%v, %q, %s, probes=%d, guest=%d, gets=%d)",
+				op, err, trailer, elapsed, probesDelta, guestDelta, getsDelta)
+		}
+		if reasonBefore != "" && !strings.Contains(err.Error(), reasonBefore) {
+			rt.Fatalf("%s cold/forced CRASHED err %q missing crash reason %q", op, err, reasonBefore)
+		}
+		sm.clearCacheModel()
+
+	case !effectiveFastPath && existsBefore && stateBefore == ateapipb.ActorState_ACTOR_STATE_SUSPENDED && wakeOnProbeBefore:
+		wantProbes, wantGets, wantRouter, wantElapsed := 2, 1, 3, wakeRetryInitialBackoff
+		if dropBefore {
+			wantProbes, wantGets, wantRouter, wantElapsed = 3, 2, 4, 3*wakeRetryInitialBackoff
+		}
+		if err != nil || probesDelta != wantProbes || getsDelta != wantGets || guestDelta != 1 || routerDelta != wantRouter || elapsed != wantElapsed {
+			rt.Fatalf("%s cold/forced SUSPENDED+wakeOnProbe(drop=%t) = (%v, probes=%d/%d, gets=%d/%d, guest=%d, router=%d/%d, elapsed=%s/%s)",
+				op, dropBefore, err, probesDelta, wantProbes, getsDelta, wantGets, guestDelta, routerDelta, wantRouter, elapsed, wantElapsed)
+		}
+		sm.markAwakeModel(now)
+
+	case !effectiveFastPath && existsBefore && stateBefore == ateapipb.ActorState_ACTOR_STATE_SUSPENDED && !wakeOnProbeBefore:
+		if code != codes.Unavailable || elapsed < sm.srv.WakeBudget || guestDelta != 0 {
+			rt.Fatalf("%s cold/forced SUSPENDED !wakeOnProbe = (%v, elapsed=%s, guest=%d)",
+				op, err, elapsed, guestDelta)
+		}
+		sm.clearCacheModel()
+
+	default:
+		rt.Fatalf("unhandled GuestCall combination: op=%s effectiveFastPath=%t isIdempotent=%t exists=%t state=%s drop=%t failGets=%d wakeOnProbe=%t crashText=%t err=%v",
+			op, effectiveFastPath, isIdempotent, existsBefore, stateBefore, dropBefore, failGetsBefore, wakeOnProbeBefore, crashTextBefore, err)
+	}
+
+	// Universal post-call invariants.
+	if err == nil && trailer != "" {
+		rt.Fatalf("%s succeeded with non-empty trailer %q", op, trailer)
+	}
+	if code == codes.FailedPrecondition && trailer != StartFailureCrashed {
+		rt.Fatalf("%s returned FailedPrecondition with trailer %q, want %q", op, trailer, StartFailureCrashed)
+	}
+	if code != codes.FailedPrecondition && trailer != "" {
+		rt.Fatalf("%s returned %v with unexpected trailer %q", op, code, trailer)
+	}
+	if err != nil && sm.srv.IsAwakeCached(targetActor) {
+		rt.Fatalf("%s failed (%v) but left environment cached awake", op, err)
+	}
+	if got := sm.srv.IsAwakeCached(targetActor); got != sm.modelAwake() {
+		rt.Fatalf("%s post-call IsAwakeCached=%t != modelAwake=%t", op, got, sm.modelAwake())
+	}
+	if got := sm.srv.hasGuestCap(targetActor, guestCapStartRequestID); got != sm.modelHasStartCap() {
+		rt.Fatalf("%s post-call hasGuestCap=%t != modelHasStartCap=%t", op, got, sm.modelHasStartCap())
 	}
 }
 
 func (sm *wf15SM) Check(rt *rapid.T) {
-	if !sm.exists && sm.srv.IsAwakeCached(DefaultAtespace+"/"+synctestEnvID) {
-		rt.Fatal("deleted environment still cached awake")
+	targetActor := DefaultAtespace + "/" + synctestEnvID
+	if got := sm.srv.IsAwakeCached(targetActor); got != sm.modelAwake() {
+		rt.Fatalf("Check IsAwakeCached=%t != modelAwake=%t", got, sm.modelAwake())
+	}
+	if got := sm.srv.hasGuestCap(targetActor, guestCapStartRequestID); got != sm.modelHasStartCap() {
+		rt.Fatalf("Check hasGuestCap=%t != modelHasStartCap=%t", got, sm.modelHasStartCap())
 	}
 }
 
 // TestPropWF15ReactiveWakeCrashedStateMachine runs a rapid state machine inside
-// synctestrapid.Check covering WF-15 (with WF-11, WF-12, WF-13, WF-17) across
-// unary and streaming guest calls, reactive wake on/off, empty and non-empty
-// crash reasons, deleting, out-of-band suspend, delete/recreate under the same
-// ID, and transient router/control-plane faults.
+// synctestrapid.Check covering WF-15 (with WF-10, WF-11, WF-12, WF-13, WF-17)
+// across unary, server-streaming, and client-streaming guest calls, reactive
+// wake on/off, empty (nil and non-nil) and non-empty crash reasons, deleting,
+// out-of-band delete/suspend, delete/recreate under the same ID, and transient
+// router/control-plane faults.
 func TestPropWF15ReactiveWakeCrashedStateMachine(t *testing.T) {
 	prevOut := log.Writer()
 	log.SetOutput(io.Discard)

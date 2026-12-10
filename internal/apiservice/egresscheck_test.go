@@ -386,7 +386,6 @@ func TestWF16CheckEnvironmentEgressCrashedSkipsRouter(t *testing.T) {
 				routedBefore := routed.Load()
 				getsBefore := te.control.Gets()
 				resolveBefore := len(fake.calls())
-				_, wakeBefore := te.router.GuestRequests("/ateenv.v1alpha.ProcessService/GetProcess")
 
 				var trailer metadata.MD
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -414,14 +413,100 @@ func TestWF16CheckEnvironmentEgressCrashedSkipsRouter(t *testing.T) {
 				if got := len(fake.calls()) - resolveBefore; got != 0 {
 					t.Errorf("ResolveHosts calls = %d, want 0", got)
 				}
-				if _, total := te.router.GuestRequests("/ateenv.v1alpha.ProcessService/GetProcess"); total-wakeBefore != 0 {
-					t.Errorf("wake probes = %d, want 0", total-wakeBefore)
-				}
 				if reactive && te.srv.IsAwakeCached(apiservice.DefaultAtespace+"/"+id) {
 					t.Error("expected crashed environment to be evicted from awake cache")
 				}
 			})
 		}
+	}
+
+	for _, tc := range []struct {
+		name        string
+		transition  func(te *testEnv, id string)
+		wantCode    codes.Code
+		wantTrailer string
+		wantSubstr  string
+	}{
+		{
+			name: "mid_call_crashed",
+			transition: func(te *testEnv, id string) {
+				te.control.Crash(id, "crashed mid-call")
+			},
+			wantCode:    codes.FailedPrecondition,
+			wantTrailer: apiservice.StartFailureCrashed,
+			wantSubstr:  "crashed mid-call",
+		},
+		{
+			name: "mid_call_deleting",
+			transition: func(te *testEnv, id string) {
+				te.control.SetState(id, ateapipb.ActorState_ACTOR_STATE_DELETING)
+			},
+			wantCode: codes.NotFound,
+		},
+		{
+			name: "mid_call_deleted",
+			transition: func(te *testEnv, id string) {
+				_, _ = te.control.DeleteActor(context.Background(), &ateapipb.DeleteActorRequest{
+					Actor: &ateapipb.ObjectRef{Atespace: apiservice.DefaultAtespace, Name: id},
+				})
+			},
+			wantCode: codes.NotFound,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			te := newFullTestEnv(t)
+			te.srv.ReactiveWake = true
+			te.srv.WakeBudget = 5 * time.Second
+			fake := &fakeNetwork{}
+			id := "wf16-" + strings.ReplaceAll(tc.name, "_", "-")
+			registerNetworkGuest(t, te, id, fake)
+			if _, err := check(te, id, "pypi.org"); err != nil {
+				t.Fatalf("warm CheckEnvironmentEgress: %v", err)
+			}
+			if !te.srv.IsAwakeCached(apiservice.DefaultAtespace + "/" + id) {
+				t.Fatal("expected environment to be cached awake")
+			}
+
+			var routed atomic.Int32
+			te.router.Running = func(actorID string) bool {
+				if routed.Add(1) == 1 {
+					tc.transition(te, actorID)
+				}
+				return te.control.Status(actorID) == ateapipb.ActorState_ACTOR_STATE_RUNNING
+			}
+
+			getsBefore := te.control.Gets()
+			var trailer metadata.MD
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_, err := te.envClient.CheckEnvironmentEgress(ctx, &ateenvv1alpha.CheckEnvironmentEgressRequest{
+				Id:        id,
+				Hostnames: []string{"pypi.org"},
+			}, grpc.Trailer(&trailer))
+
+			if status.Code(err) != tc.wantCode {
+				t.Fatalf("code = %v (%v), want %v", status.Code(err), err, tc.wantCode)
+			}
+			gotTrailer := ""
+			if v := trailer.Get(apiservice.StartFailureKey); len(v) > 0 {
+				gotTrailer = v[0]
+			}
+			if gotTrailer != tc.wantTrailer {
+				t.Errorf("trailer %s = %q, want %q", apiservice.StartFailureKey, gotTrailer, tc.wantTrailer)
+			}
+			if tc.wantSubstr != "" && !strings.Contains(status.Convert(err).Message(), tc.wantSubstr) {
+				t.Errorf("message %q does not contain %q", err, tc.wantSubstr)
+			}
+			if got := routed.Load(); got != 1 {
+				t.Errorf("router hits = %d, want 1", got)
+			}
+			if got := te.control.Gets() - getsBefore; got != 2 {
+				t.Errorf("GetActor calls = %d, want 2 (initial read + fast-path check)", got)
+			}
+			if te.srv.IsAwakeCached(apiservice.DefaultAtespace + "/" + id) {
+				t.Error("expected awake cache to be evicted")
+			}
+		})
 	}
 }
 
