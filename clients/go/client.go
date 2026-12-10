@@ -183,6 +183,8 @@ func newConn(cc *grpc.ClientConn) *conn {
 	}
 }
 
+const maxClientRecvBytes = 32 << 20
+
 // NewClient returns a Client targeting endpoint.
 func NewClient(opts ClientOptions) (*Client, error) {
 	if opts.Endpoint == "" && opts.GRPCConn == nil {
@@ -247,7 +249,10 @@ func NewClient(opts ClientOptions) (*Client, error) {
 			// host of the endpoint as the server name.
 			transport = credentials.NewTLS(opts.TLSConfig)
 		}
-		dialOpts := []grpc.DialOption{grpc.WithTransportCredentials(transport)}
+		dialOpts := []grpc.DialOption{
+			grpc.WithTransportCredentials(transport),
+			grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxClientRecvBytes)),
+		}
 		if opts.AuthToken != "" {
 			dialOpts = append(dialOpts, grpc.WithPerRPCCredentials(bearerCredentials{token: opts.AuthToken}))
 		}
@@ -362,7 +367,8 @@ func (c *Client) Create(ctx context.Context, req *ateenvv1alpha.CreateEnvironmen
 }
 
 // Get returns the environment's current status and configuration (including
-// labels and expire_time when present) using the gRPC EnvironmentService.
+// crash_reason, labels, and expire_time when present) using the gRPC
+// EnvironmentService.
 func (c *Client) Get(ctx context.Context, atespace, id string) (*ateenvv1alpha.Environment, error) {
 	return c.get(ctx, c.pick(), atespace, id)
 }

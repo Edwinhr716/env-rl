@@ -1254,6 +1254,10 @@ func ActorToEnvironment(actor *ateapipb.Actor) *ateenvv1alpha.Environment {
 		templateName = tmpl.GetName()
 		templateAtespace = tmpl.GetAtespace()
 	}
+	crashReason := ""
+	if actor.GetStatus().GetState() == ateapipb.ActorState_ACTOR_STATE_CRASHED {
+		crashReason = actor.GetStatus().GetCrash().GetMessage()
+	}
 	return &ateenvv1alpha.Environment{
 		Id:       actor.GetMetadata().GetName(),
 		Atespace: actor.GetMetadata().GetAtespace(),
@@ -1265,6 +1269,7 @@ func ActorToEnvironment(actor *ateapipb.Actor) *ateenvv1alpha.Environment {
 		Node:           actorNode(actor.GetStatus()),
 		WorkerSelector: actor.GetWorkerSelector().GetMatchLabels(),
 		CreateTime:     actor.GetMetadata().GetCreateTime(),
+		CrashReason:    crashReason,
 	}
 }
 

@@ -23,6 +23,15 @@ user needs to know across them.
 - With `--enable-tracing`, the server span of each authenticated gRPC call
   carries the caller's principal as `enduser.id`: `token:static`,
   `mtls:<SPIFFE ID>` or `anonymous` (CA-37).
+- `Environment.crash_reason` (`proto/ateenv/v1alpha/env.proto`, field 10):
+  `GetEnvironment` and `ListEnvironments` return the control plane's
+  `status.crash.message` when the environment is `CRASHED`, and an empty string
+  in all other states. Both the Go client (`GetCrashReason()`) and Python
+  client (`EnvironmentInfo.crash_reason`) expose it and raise their default
+  gRPC max receive message size to 32 MiB so a full 1,000-item page of crashed
+  environments succeeds. `ate-env get` displays the crash reason in
+  human-readable output when crashed and includes `crash_reason` in `--json`
+  output (docs/plans/ate-env-api/acceptance-criteria.md, AE-20 to AE-22, #138).
 - Environment labels and `label_selector` behind `--environment-store=configmaps`:
   `CreateEnvironmentRequest.labels` attaches up to 32 immutable labels (1–63
   byte printable ASCII keys, <= 256 byte valid UTF-8 values), returned on

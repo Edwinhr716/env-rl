@@ -560,3 +560,95 @@ func TestImageStatusCommandFlags(t *testing.T) {
 		t.Error("--json not set")
 	}
 }
+
+type getStub struct {
+	ateenvv1alpha.UnimplementedEnvironmentServiceServer
+	envs map[string]*ateenvv1alpha.Environment
+}
+
+func (s *getStub) GetEnvironment(_ context.Context, req *ateenvv1alpha.GetEnvironmentRequest) (*ateenvv1alpha.GetEnvironmentResponse, error) {
+	return &ateenvv1alpha.GetEnvironmentResponse{Environment: s.envs[req.GetId()]}, nil
+}
+
+// TestAE22GetCrashReasonCommand checks AE-22: `ate-env get` displays the crash
+// reason in human-readable output when CRASHED, omits it when not crashed,
+// and always prints crash_reason in `--json` output (empty when uncrashed).
+func TestAE22GetCrashReasonCommand(t *testing.T) {
+	stub := &getStub{
+		envs: map[string]*ateenvv1alpha.Environment{
+			"crashed-msg": {
+				Id:          "crashed-msg",
+				Atespace:    "ate-env",
+				Template:    &ateenvv1alpha.Template{Atespace: "ate-env", Name: "default-template"},
+				Status:      ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_CRASHED,
+				CrashReason: "restore failed: snapshot missing",
+			},
+			"crashed-empty": {
+				Id:       "crashed-empty",
+				Atespace: "ate-env",
+				Template: &ateenvv1alpha.Template{Atespace: "ate-env", Name: "default-template"},
+				Status:   ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_CRASHED,
+			},
+			"running": {
+				Id:       "running",
+				Atespace: "ate-env",
+				Template: &ateenvv1alpha.Template{Atespace: "ate-env", Name: "default-template"},
+				Status:   ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING,
+			},
+		},
+	}
+	grpcServer := grpc.NewServer()
+	ateenvv1alpha.RegisterEnvironmentServiceServer(grpcServer, stub)
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go grpcServer.Serve(lis)
+	t.Cleanup(grpcServer.Stop)
+
+	out, err := runCLI(t, "get", "crashed-msg", "--api", lis.Addr().String())
+	if err != nil {
+		t.Fatalf("get crashed-msg: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "status: crashed\n") || !strings.Contains(out, "crash reason: restore failed: snapshot missing\n") {
+		t.Errorf("get crashed-msg output = %q", out)
+	}
+
+	out, err = runCLI(t, "get", "crashed-empty", "--api", lis.Addr().String())
+	if err != nil {
+		t.Fatalf("get crashed-empty: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "status: crashed\n") || !strings.Contains(out, "crash reason: \n") {
+		t.Errorf("get crashed-empty output = %q", out)
+	}
+
+	out, err = runCLI(t, "get", "running", "--api", lis.Addr().String())
+	if err != nil {
+		t.Fatalf("get running: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "status: running\n") || strings.Contains(out, "crash reason:") {
+		t.Errorf("get running output = %q, want crash reason omitted", out)
+	}
+
+	for _, tc := range []struct {
+		id         string
+		wantReason string
+	}{
+		{"crashed-msg", "restore failed: snapshot missing"},
+		{"crashed-empty", ""},
+		{"running", ""},
+	} {
+		jsonOut, err := runCLI(t, "get", tc.id, "--json", "--api", lis.Addr().String())
+		if err != nil {
+			t.Fatalf("get %s --json: %v\n%s", tc.id, err, jsonOut)
+		}
+		var decoded map[string]any
+		if err := json.Unmarshal([]byte(jsonOut), &decoded); err != nil {
+			t.Fatalf("get %s --json invalid JSON: %v\n%s", tc.id, err, jsonOut)
+		}
+		gotReason, present := decoded["crash_reason"]
+		if !present || gotReason != tc.wantReason {
+			t.Errorf("get %s --json crash_reason = (%v, present=%v), want (%q, true)", tc.id, gotReason, present, tc.wantReason)
+		}
+	}
+}

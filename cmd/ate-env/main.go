@@ -309,7 +309,7 @@ func newGetCommand() *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "get <id>",
-		Short: "Show an environment: template, status, node and worker selector",
+		Short: "Show an environment: template, status, crash reason, node and worker selector",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			client, err := auth.newClient(cmd, endpoint)
@@ -333,6 +333,9 @@ func newGetCommand() *cobra.Command {
 			fmt.Fprintf(out, "id: %s\natespace: %s\ntemplate: %s/%s\nstatus: %s\nnode: %s\n",
 				e.GetId(), e.GetAtespace(), e.GetTemplate().GetAtespace(), e.GetTemplate().GetName(),
 				strings.ToLower(strings.TrimPrefix(e.GetStatus().String(), "ENVIRONMENT_STATUS_")), e.GetNode())
+			if e.GetStatus() == ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_CRASHED {
+				fmt.Fprintf(out, "crash reason: %s\n", e.GetCrashReason())
+			}
 			if sel := e.GetWorkerSelector(); len(sel) > 0 {
 				keys := slices.Sorted(maps.Keys(sel))
 				items := make([]string, 0, len(keys))
