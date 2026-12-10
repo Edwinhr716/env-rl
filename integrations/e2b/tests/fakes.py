@@ -32,7 +32,7 @@ import re
 import struct
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -70,8 +70,8 @@ class FakeAteEnv:
     server_info_failures: int = 0
     # ListEnvironments requests: (atespace, page_size, page_token, statuses, label_selector).
     list_requests: list[tuple[str, int, str, list[int], dict[str, str]]] = field(default_factory=list)
-    # Allowed atespaces for ListEnvironments (None or empty allows all).
-    list_atespaces: list[str] | None = None
+    # Allowed atespaces for ListEnvironments (defaults to [DEFAULT_ATESPACE] like ate-env-api).
+    list_atespaces: list[str] | None = field(default_factory=lambda: [DEFAULT_ATESPACE])
     # One-shot ListEnvironments fault injection: (code, message).
     fail_next_list: tuple[grpc.StatusCode, str] | None = None
     suspends: list[tuple[str, int]] = field(default_factory=list)
@@ -123,6 +123,29 @@ class FakeAteEnv:
 
 
 _DNS_1123_LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+_VALID_STATUSES = frozenset(int(st) for st in EnvironmentStatus)
+
+
+def _validate_labels(field_name: str, labels: Mapping[str, str]) -> str | None:
+    """Mirrors internal/apiservice/labels.go:validateLabels."""
+    if len(labels) == 0:
+        return None
+    if len(labels) > 32:
+        return f"{field_name} has {len(labels)} labels; at most 32 are allowed"
+    for k in sorted(labels):
+        if len(k) == 0:
+            return f"{field_name} has an empty label key"
+        if len(k) > 63:
+            return f"{field_name} label {k[:63]!r}... key is {len(k)} bytes; at most 63 bytes are allowed"
+        if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in k):
+            return f"{field_name} label {k!r} key must be printable ASCII (0x20..0x7e)"
+        try:
+            raw = labels[k].encode("utf-8")
+        except UnicodeEncodeError:
+            return f"{field_name} label {k!r} value is not valid UTF-8"
+        if len(raw) > 256:
+            return f"{field_name} label {k!r} value is {len(raw)} bytes; at most 256 bytes are allowed"
+    return None
 
 
 class _Environments(env_pb2_grpc.EnvironmentServiceServicer):
@@ -151,6 +174,8 @@ class _Environments(env_pb2_grpc.EnvironmentServiceServicer):
             if request.HasField("egress_policy")
             else None
         )
+        if err := _validate_labels("labels", request.labels):
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, err)
         if request.labels and "labels" not in (s.features or ()):
             await context.abort(
                 grpc.StatusCode.FAILED_PRECONDITION,
@@ -201,6 +226,13 @@ class _Environments(env_pb2_grpc.EnvironmentServiceServicer):
             await context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT, f"page_size {request.page_size} is negative"
             )
+        for st in request.statuses:
+            if st not in _VALID_STATUSES:
+                await context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT, f"status {st} is not an EnvironmentStatus"
+                )
+        if err := _validate_labels("label_selector", request.label_selector):
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, err)
         size = 100 if request.page_size == 0 else min(request.page_size, 1000)
         keep = set(request.statuses)
 

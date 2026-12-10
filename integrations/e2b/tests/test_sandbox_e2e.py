@@ -297,10 +297,12 @@ def test_e2b49_update_network_reaches_dns() -> None:
         assert _lookup(sandbox, ALLOWED_HOST) == "nxdomain"
 
 
-def _collect_pages(paginator) -> tuple[list, int]:
+def _collect_pages(paginator, *, max_pages: int = 100) -> tuple[list, int]:
     items = []
     pages = 0
     while paginator.has_next:
+        if pages >= max_pages:
+            raise AssertionError(f"paginator exceeded {max_pages} pages")
         items.extend(paginator.next_items())
         pages += 1
     return items, pages

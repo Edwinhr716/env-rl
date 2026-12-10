@@ -237,7 +237,7 @@ def test_each_event_loop_gets_its_own_client(ate: Ate):
 
 @pytest.mark.asyncio
 async def test_group_m_metadata_and_list_for_async_sandbox(ate: Ate):
-    """E2B-66 to E2B-79 with AsyncSandbox."""
+    """E2B-66, E2B-67, E2B-70 to E2B-75, E2B-78, and E2B-79 with AsyncSandbox."""
     # create(metadata=...) + get_info stripping internal prefix + class form.
     s1 = await AsyncSandbox.create(sandbox_url=ate.url, metadata={"run": "r1", "stage": "eval"})
     s2 = await AsyncSandbox.create(sandbox_url=ate.url, metadata={"run": "r1", "stage": "train"})
@@ -259,8 +259,12 @@ async def test_group_m_metadata_and_list_for_async_sandbox(ate: Ate):
     assert pag.has_next is True and pag.next_token is None and ate.state.list_requests == []
 
     seen = []
-    while pag.has_next:
+    for _ in range(10):
+        if not pag.has_next:
+            break
         seen.extend(await pag.next_items())
+    else:
+        pytest.fail("paginator exceeded max pages")
     assert [info.sandbox_id for info in seen] == [s2.sandbox_id]
     assert seen[0].metadata == {"run": "r1", "stage": "train"}
     assert seen[0].state is SandboxState.PAUSED

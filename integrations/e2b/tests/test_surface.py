@@ -25,6 +25,8 @@ import ast
 import dataclasses
 import inspect
 import pathlib
+import subprocess
+import sys
 
 import e2b
 import pytest
@@ -298,3 +300,18 @@ def test_paginator_and_query_surface(monkeypatch):
     monkeypatch.setenv("SUBSTRATE_ENV_API", "127.0.0.1:7777")
     with pytest.raises(SandboxException, match=rf"SandboxQuery\.region='eu'.*{REFUSED_DOC}"):
         Sandbox.list(query=NewerQuery(region="eu"))
+
+    script = (
+        "import e2b, pytest\n"
+        "def extra_page(self, *args, **kwargs):\n"
+        "    raise AssertionError('SDK paginator method ran')\n"
+        "e2b.SandboxPaginator.extra_page = extra_page\n"
+        "e2b.AsyncSandboxPaginator.extra_page = extra_page\n"
+        "from ate_env_e2b import _methods\n"
+        "for cls, label in ((_methods._SandboxPaginator, 'SandboxPaginator'), "
+        "(_methods._AsyncSandboxPaginator, 'AsyncSandboxPaginator')):\n"
+        "    with pytest.raises(e2b.SandboxException, "
+        "match=rf'{label}\\.extra_page is not supported on ate-env; see integrations/e2b/README\\.md'):\n"
+        "        cls().extra_page()\n"
+    )
+    subprocess.run([sys.executable, "-c", script], check=True)

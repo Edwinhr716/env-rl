@@ -19,13 +19,14 @@ Group M of docs/plans/e2b-runtime-support/acceptance-criteria.md.
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import time
 from types import MappingProxyType
 
 import grpc
 import pytest
-from ate_env_rl import EnvironmentStatus
+from ate_env_rl import DEFAULT_ATESPACE, EnvironmentStatus
 from e2b import (
     AuthenticationException,
     InvalidArgumentException,
@@ -37,7 +38,6 @@ from e2b import (
 )
 
 from ate_env_e2b import Sandbox, _core, _metadata
-from ate_env_e2b._metadata import ACTIVE_STATUSES, PAUSED_STATUSES, RUNNING_STATUSES
 
 from .conftest import TOKEN, Ate
 
@@ -79,7 +79,8 @@ def test_e2b67_create_metadata_round_trips_through_get_info(ate: Ate):
 
 def test_e2b68_invalid_or_reserved_metadata_is_refused(ate: Ate):
     too_many = {f"k{i:02d}": "v" for i in range(32)}  # 31 max; 32nd slot reserved
-    max_allowed = {f"k{i:02d}": "v" for i in range(31)}
+    max_allowed = {**{f"k{i:02d}": "v" for i in range(29)}, "a b": "v", "utf8-max": "é" * 128}
+    assert len(max_allowed) == 31 and len(max_allowed["utf8-max"].encode("utf-8")) == 256
     bad_cases = [
         (["not", "a", "mapping"], "metadata"),
         ({123: "v"}, "123"),
@@ -92,7 +93,7 @@ def test_e2b68_invalid_or_reserved_metadata_is_refused(ate: Ate):
         ({"café": "v"}, "printable ASCII"),
         ({"a" * 64: "v"}, "63 bytes"),
         ({"k": "\ud800"}, "valid UTF-8"),
-        ({"k": "é" * 129}, "258 UTF-8 bytes"),
+        ({"k": "é" * 128 + "a"}, "257 UTF-8 bytes"),
         ({"ate-env.dev/e2b-timeout": "300"}, "ate-env.dev/e2b-"),
         ({"ate-env.dev/e2b-custom": "1"}, "ate-env.dev/e2b-"),
     ]
@@ -149,6 +150,7 @@ def test_e2b71_list_reads_configured_atespace_without_requiring_labels(ate: Ate,
     # and skips GetServerInfo when query is None or query.metadata is None / {}.
     ate.state.features = None
     _core._features.clear()
+    ate.state.list_atespaces = ["team-a"]
     monkeypatch.setenv("SUBSTRATE_ENV_ATESPACE", "team-a")
 
     ate.state.envs["raw-actor-1"] = {
@@ -208,27 +210,57 @@ def test_e2b74_list_filters_by_state_and_excludes_crashed_and_deleting(ate: Ate)
         ("env-1", EnvironmentStatus.RUNNING),
         ("env-2", EnvironmentStatus.RESUMING),
         ("env-3", EnvironmentStatus.UNSPECIFIED),
-        ("env-4", EnvironmentStatus.PAUSED),
+        ("env-4", EnvironmentStatus.SUSPENDING),
         ("env-5", EnvironmentStatus.SUSPENDED),
-        ("env-6", EnvironmentStatus.CRASHED),
-        ("env-7", EnvironmentStatus.DELETING),
+        ("env-6", EnvironmentStatus.PAUSING),
+        ("env-7", EnvironmentStatus.PAUSED),
+        ("env-8", EnvironmentStatus.CRASHED),
+        ("env-9", EnvironmentStatus.DELETING),
     ]:
         ate.state.envs[eid] = {"atespace": "ate-env", "template": "e2b-base", "status": int(st)}
 
-    running_ids = [i.sandbox_id for i in Sandbox.list(query=SandboxQuery(state=[SandboxState.RUNNING])).next_items()]
-    assert running_ids == ["env-1", "env-2", "env-3"]
-    assert ate.state.list_requests[-1][3] == [int(s) for s in RUNNING_STATUSES]
+    running_items = Sandbox.list(query=SandboxQuery(state=[SandboxState.RUNNING])).next_items()
+    assert [i.sandbox_id for i in running_items] == ["env-1", "env-2", "env-3"]
+    assert all(i.state is SandboxState.RUNNING for i in running_items)
+    assert ate.state.list_requests[-1][3] == [
+        int(EnvironmentStatus.RUNNING),
+        int(EnvironmentStatus.RESUMING),
+        int(EnvironmentStatus.UNSPECIFIED),
+    ]
 
     # String values matching SandboxState member values are accepted too.
-    paused_ids = [i.sandbox_id for i in Sandbox.list(query=SandboxQuery(state=["paused"])).next_items()]
-    assert paused_ids == ["env-4", "env-5"]
-    assert ate.state.list_requests[-1][3] == [int(s) for s in PAUSED_STATUSES]
+    paused_items = Sandbox.list(query=SandboxQuery(state=["paused"])).next_items()
+    assert [i.sandbox_id for i in paused_items] == ["env-4", "env-5", "env-6", "env-7"]
+    assert all(i.state is SandboxState.PAUSED for i in paused_items)
+    assert ate.state.list_requests[-1][3] == [
+        int(EnvironmentStatus.SUSPENDING),
+        int(EnvironmentStatus.SUSPENDED),
+        int(EnvironmentStatus.PAUSING),
+        int(EnvironmentStatus.PAUSED),
+    ]
 
     # Query None or state None / [] excludes CRASHED and DELETING.
     for q in (None, SandboxQuery(state=None), SandboxQuery(state=[])):
-        active_ids = [i.sandbox_id for i in Sandbox.list(query=q).next_items()]
-        assert active_ids == ["env-1", "env-2", "env-3", "env-4", "env-5"]
-        assert ate.state.list_requests[-1][3] == [int(s) for s in ACTIVE_STATUSES]
+        active_items = Sandbox.list(query=q).next_items()
+        assert [i.sandbox_id for i in active_items] == [
+            "env-1",
+            "env-2",
+            "env-3",
+            "env-4",
+            "env-5",
+            "env-6",
+            "env-7",
+        ]
+        assert [i.state for i in active_items] == [SandboxState.RUNNING] * 3 + [SandboxState.PAUSED] * 4
+        assert ate.state.list_requests[-1][3] == [
+            int(EnvironmentStatus.RUNNING),
+            int(EnvironmentStatus.RESUMING),
+            int(EnvironmentStatus.UNSPECIFIED),
+            int(EnvironmentStatus.SUSPENDING),
+            int(EnvironmentStatus.SUSPENDED),
+            int(EnvironmentStatus.PAUSING),
+            int(EnvironmentStatus.PAUSED),
+        ]
 
     # Short / empty page with non-empty next_page_token keeps has_next=True so callers keep paging.
     ate.state.envs.clear()
@@ -240,8 +272,12 @@ def test_e2b74_list_filters_by_state_and_excludes_crashed_and_deleting(ate: Ate)
         ate.state.envs[eid] = {"atespace": "ate-env", "template": "e2b-base", "status": int(st)}
     pag = Sandbox.list(query=SandboxQuery(state=[SandboxState.PAUSED]), limit=2)
     pages = []
-    while pag.has_next:
+    for _ in range(10):
+        if not pag.has_next:
+            break
         pages.append(pag.next_items())
+    else:
+        pytest.fail("paginator exceeded max pages")
     assert [len(p) for p in pages] == [0, 1]
     assert [item.sandbox_id for page in pages for item in page] == ["env-c"]
 
@@ -299,7 +335,7 @@ def test_e2b76_list_limit_and_next_token(ate: Ate):
     assert ate.state.list_requests[-1][1] == 2**31 - 1 and len(items) == 3
 
 
-def test_e2b77_list_per_call_opts_and_deadline(ate: Ate):
+def test_e2b77_list_per_call_opts_and_deadline(ate: Ate, monkeypatch):
     _create(ate, metadata={"run": "r1"})
     # Negative request_timeout raises InvalidArgumentException in the call that receives it.
     with pytest.raises(InvalidArgumentException, match="request_timeout"):
@@ -314,6 +350,33 @@ def test_e2b77_list_per_call_opts_and_deadline(ate: Ate):
     with pytest.raises(InvalidArgumentException, match="http_version"):
         p_override.next_items(http_version="3")
     assert len(p_override.next_items(http_version=None)) == 1
+
+    # Omitting request_timeout uses the default 60s (SHORT_TIMEOUT_S) deadline.
+    seen_timeouts: list[float] = []
+    real_timeout = asyncio.timeout
+
+    def _recording_timeout(delay: float | None):
+        if delay is not None and delay >= 10:
+            seen_timeouts.append(delay)
+            return real_timeout(0.05)
+        return real_timeout(delay)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(_core.asyncio, "timeout", _recording_timeout)
+        ate.state.delays["ListEnvironments"] = 0.5
+        with pytest.raises(
+            TimeoutException, match=r"the list of sandboxes did not end within 60s: listing sandboxes"
+        ):
+            Sandbox.list().next_items()
+        assert seen_timeouts == [60.0]
+    ate.state.delays.clear()
+
+    # next_items(request_timeout=None) falls back to the creation request_timeout.
+    ate.state.delays["ListEnvironments"] = 0.6
+    p_fallback = Sandbox.list(request_timeout=0.25)
+    with pytest.raises(TimeoutException, match=r"the list of sandboxes.*within 0\.25s"):
+        p_fallback.next_items(request_timeout=None)
+    ate.state.delays.clear()
 
     # One deadline covers GetServerInfo + ListEnvironments together.
     _core._features.clear()
@@ -364,7 +427,7 @@ def test_e2b78_list_failed_call_keeps_state_and_maps_errors(ate: Ate):
     ate.state.list_atespaces = ["only-allowed"]
     with pytest.raises(AuthenticationException, match="-list-environments-atespaces"):
         Sandbox.list().next_items()
-    ate.state.list_atespaces = None
+    ate.state.list_atespaces = [DEFAULT_ATESPACE]
 
     # Non-DNS-label token on metadata-filtered list -> InvalidArgumentException
     with pytest.raises(InvalidArgumentException):
