@@ -195,6 +195,8 @@ before Tunix moves a pin.
 5. The fault tiers in the run report (#141).
 6. The Substrate backend merged in Tunix, and the recipe published there. Tunix also warms the
    deny-all pool of the grading environment, with a second `LookaheadWarmer` or with `warm_image`.
+   The deny-all acquire needs a server that lists the feature `egress_policy`. With a second
+   `LookaheadWarmer`, the grades stay out of the demand of the first warmer.
 7. The cluster runs of TX-14 to TX-18 (#146).
 8. The asks of section 2.4 moved into the Harbor provider, one issue for each.
 
