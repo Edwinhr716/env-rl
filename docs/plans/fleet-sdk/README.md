@@ -4,7 +4,8 @@ Status: proposal, 2026-11-14, checked against `main` at `456353fd`. Row 10 (FL-1
 by #397, rows 32 and 31 (FL-5 to FL-9) by #395, rows 17 and 15 (FL-14 to FL-17) by #423, and row 35
 (FL-18, FL-19) by #396; the rest is open. The criteria are in
 [acceptance-criteria.md](./acceptance-criteria.md), group `FL`. Per-task egress policies (FL-20 to
-FL-35, #44, #48) have their own plan in [egress-policy.md](./egress-policy.md).
+FL-35, #44, #48) have their own plan in [egress-policy.md](./egress-policy.md). Environment time to
+live and renewal (FL-36 to FL-52, #132) have their own plan in [time-to-live.md](./time-to-live.md).
 
 ## 1. Scope
 
@@ -22,6 +23,7 @@ Go client parity plan defers it), so no row here has a Go counterpart.
 | 15       | Staged warm-up                                   | FL-16, FL-17   |
 | 35       | `teardown(verify=True)`                          | FL-18, FL-19   |
 | #44, #48 | Per-task egress policies                         | FL-20 to FL-35 |
+| #132     | Environment time to live and renewal             | FL-36 to FL-52 |
 
 This plan takes the client-only rows that #123 lists before GA (#10, #15, #17), the rows its
 suggested order names next (#32, #31, #29), and #35, which `ListEnvironments` (#392) unblocks. The
@@ -31,8 +33,9 @@ have no criterion here: for #10, snapshot storage needs snapshot RPCs that `ate-
 have yet, and the name-length check stays open in #123; for #17, `warm_image(wait=False)` already
 exists on `SandboxFleet` and `AsyncSandboxFleet`, so only `wait_pools_ready` is left.
 
-Out of scope: the server rows of #123 (#22, #23, #26), and labels and a time to live on an
-environment (#391).
+Out of scope: the server rows of #123 (#22, #23, #26), and fleet-side labeling and reap by label
+(#137, planned in #148 on top of server labels from issue #29 / #144). Fleet time to live builds on
+the server time to live (#36) in [time-to-live.md](./time-to-live.md).
 
 ## 2. What the code does today
 
