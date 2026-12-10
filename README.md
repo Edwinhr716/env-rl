@@ -470,7 +470,9 @@ read-only actor-state check before any wake probe. `CRASHED` fails at once with 
 (`ate-env-start-failure: crashed`), and `DELETING` or a deleted actor fails at once with `NotFound`.
 Otherwise, idempotent calls and `StartProcess` (to a guest with `start-request-id`) wake and
 retry, while `SignalProcess` and `StartProcess` to an older guest return `Unavailable` without
-replaying.
+replaying. If the control plane is slow or hangs, that state check can add up to
+`--wake-state-read-cap` (default 5s, or `--wake-budget` when smaller) before a fast-path
+`Unavailable` proceeds to wake or returns `Unavailable`.
 
 Two start failures also end the wait at once, because waiting cannot fix them, and mark the call's
 trailing metadata with `ate-env-start-failure`, so a client can retry the work on a fresh

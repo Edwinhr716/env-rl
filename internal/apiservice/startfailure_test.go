@@ -205,15 +205,16 @@ func TestOtherUnavailableAnswersDoNotCountAsNoCapacity(t *testing.T) {
 // FailedPrecondition and the crashed trailer without backing off; non-matching
 // router text backs off per WF-5, and non-transient NotFound returns NotFound.
 func TestWF17RouterCrashedTextFailsFastOnTransientReadError(t *testing.T) {
-	const crashedBody = "actor ate-env/%s is not running (got: ACTOR_STATE_CRASHED, want: ACTOR_STATE_RUNNING)"
+	const crashedBody = "actor ate-env/%s unavailable: AssignWorker prerequisite not met for Actor: ate-env/%s (got: ACTOR_STATE_CRASHED, want ACTOR_STATE_SUSPENDED)"
 
 	for _, readCode := range []codes.Code{codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted} {
 		t.Run("unary_"+readCode.String(), func(t *testing.T) {
 			te := newFullTestEnv(t)
+			te.srv.WakeBudget = 2 * time.Second
 			var probes atomic.Int32
 			te.router.NotRunningBody = func(id string) string {
 				probes.Add(1)
-				return strings.Replace(crashedBody, "%s", id, 1)
+				return strings.ReplaceAll(crashedBody, "%s", id)
 			}
 			envCtx := registerGuest(t, te, "wf17-unary")
 			te.control.SetState("wf17-unary", ateapipb.ActorState_ACTOR_STATE_SUSPENDED)
@@ -245,10 +246,11 @@ func TestWF17RouterCrashedTextFailsFastOnTransientReadError(t *testing.T) {
 
 		t.Run("stream_"+readCode.String(), func(t *testing.T) {
 			te := newFullTestEnv(t)
+			te.srv.WakeBudget = 2 * time.Second
 			var probes atomic.Int32
 			te.router.NotRunningBody = func(id string) string {
 				probes.Add(1)
-				return strings.Replace(crashedBody, "%s", id, 1)
+				return strings.ReplaceAll(crashedBody, "%s", id)
 			}
 			envCtx := registerGuest(t, te, "wf17-stream")
 			te.control.SetState("wf17-stream", ateapipb.ActorState_ACTOR_STATE_SUSPENDED)
@@ -283,6 +285,7 @@ func TestWF17RouterCrashedTextFailsFastOnTransientReadError(t *testing.T) {
 
 	t.Run("non_matching_router_text_retries_per_wf5", func(t *testing.T) {
 		te := newFullTestEnv(t)
+		te.srv.WakeBudget = 2 * time.Second
 		var probes atomic.Int32
 		te.router.NotRunningBody = func(id string) string {
 			if probes.Add(1) == 1 {
@@ -313,6 +316,7 @@ func TestWF17RouterCrashedTextFailsFastOnTransientReadError(t *testing.T) {
 
 	t.Run("near_miss_router_text_retries_per_wf5", func(t *testing.T) {
 		te := newFullTestEnv(t)
+		te.srv.WakeBudget = 2 * time.Second
 		var probes atomic.Int32
 		te.router.NotRunningBody = func(id string) string {
 			if probes.Add(1) == 1 {
@@ -343,10 +347,11 @@ func TestWF17RouterCrashedTextFailsFastOnTransientReadError(t *testing.T) {
 
 	t.Run("permission_denied_read_propagates", func(t *testing.T) {
 		te := newFullTestEnv(t)
+		te.srv.WakeBudget = 2 * time.Second
 		var probes atomic.Int32
 		te.router.NotRunningBody = func(id string) string {
 			probes.Add(1)
-			return strings.Replace(crashedBody, "%s", id, 1)
+			return strings.ReplaceAll(crashedBody, "%s", id)
 		}
 		envCtx := registerGuest(t, te, "wf17-perm")
 		te.control.SetState("wf17-perm", ateapipb.ActorState_ACTOR_STATE_SUSPENDED)
@@ -371,10 +376,11 @@ func TestWF17RouterCrashedTextFailsFastOnTransientReadError(t *testing.T) {
 
 	t.Run("not_found_read_returns_not_found", func(t *testing.T) {
 		te := newFullTestEnv(t)
+		te.srv.WakeBudget = 2 * time.Second
 		var probes atomic.Int32
 		te.router.NotRunningBody = func(id string) string {
 			probes.Add(1)
-			return strings.Replace(crashedBody, "%s", id, 1)
+			return strings.ReplaceAll(crashedBody, "%s", id)
 		}
 		envCtx := registerGuest(t, te, "wf17-notfound")
 		if _, err := te.control.DeleteActor(context.Background(), &ateapipb.DeleteActorRequest{

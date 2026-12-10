@@ -349,15 +349,9 @@ func (c *hangingGetActorClient) GetActor(ctx context.Context, req *ateapipb.GetA
 	return c.onGetActor(ctx, req, opts...)
 }
 
-// TestFastPathUnavailableStateErrCappedByWakeBudget checks BC3: when
-// WakeBudget is shorter than WakeStateReadCap, fastPathUnavailableStateErr
-// cuts a hanging GetActor read at WakeBudget instead of WakeStateReadCap.
-func TestFastPathUnavailableStateErrCappedByWakeBudget(t *testing.T) {
+func assertFastPathStateReadBound(t *testing.T, budget, readCap, wantBound time.Duration, boundName string) {
+	t.Helper()
 	synctest.Test(t, func(t *testing.T) {
-		const (
-			budget  = 500 * time.Millisecond
-			readCap = 5 * time.Second
-		)
 		start := time.Now()
 		var gotDeadline time.Duration
 		ctrlClient := &hangingGetActorClient{
@@ -378,11 +372,25 @@ func TestFastPathUnavailableStateErrCappedByWakeBudget(t *testing.T) {
 		if err != nil {
 			t.Fatalf("fastPathUnavailableStateErr = %v, want nil on timeout with live caller ctx", err)
 		}
-		if gotDeadline != budget {
-			t.Fatalf("GetActor deadline = %s, want WakeBudget %s", gotDeadline, budget)
+		if gotDeadline != wantBound {
+			t.Fatalf("GetActor deadline = %s, want %s %s", gotDeadline, boundName, wantBound)
 		}
-		if elapsed != budget {
-			t.Fatalf("elapsed = %s, want WakeBudget %s", elapsed, budget)
+		if elapsed != wantBound {
+			t.Fatalf("elapsed = %s, want %s %s", elapsed, boundName, wantBound)
 		}
 	})
+}
+
+// TestFastPathUnavailableStateErrCappedByWakeBudget checks BC3: when
+// WakeBudget is shorter than WakeStateReadCap, fastPathUnavailableStateErr
+// cuts a hanging GetActor read at WakeBudget instead of WakeStateReadCap.
+func TestFastPathUnavailableStateErrCappedByWakeBudget(t *testing.T) {
+	assertFastPathStateReadBound(t, 500*time.Millisecond, 5*time.Second, 500*time.Millisecond, "WakeBudget")
+}
+
+// TestFastPathUnavailableStateErrCappedByStateReadCap checks that when
+// WakeStateReadCap is shorter than WakeBudget, fastPathUnavailableStateErr
+// cuts a hanging GetActor read at WakeStateReadCap instead of WakeBudget.
+func TestFastPathUnavailableStateErrCappedByStateReadCap(t *testing.T) {
+	assertFastPathStateReadBound(t, 5*time.Second, 500*time.Millisecond, 500*time.Millisecond, "WakeStateReadCap")
 }

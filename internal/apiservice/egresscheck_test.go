@@ -510,43 +510,130 @@ func TestWF16CheckEnvironmentEgressCrashedSkipsRouter(t *testing.T) {
 	}
 }
 
-// TestWF16CheckEnvironmentEgressEmptyHostnamesKeepsEG34 checks WF-16 and
-// EG-34: an empty hostnames list on a CRASHED environment still returns {}
-// with no error, no crashed trailer, and zero router calls.
-func TestWF16CheckEnvironmentEgressEmptyHostnamesKeepsEG34(t *testing.T) {
-	te := newFullTestEnv(t)
-	fake := &fakeNetwork{}
-	registerNetworkGuest(t, te, "wf16-empty", fake)
-	var routed atomic.Int32
-	te.router.Running = func(actorID string) bool {
-		routed.Add(1)
-		return te.control.Status(actorID) == ateapipb.ActorState_ACTOR_STATE_RUNNING
-	}
-	te.control.Crash("wf16-empty", "oom")
+// TestWF16CheckEnvironmentEgressDeletingSkipsRouter checks that
+// CheckEnvironmentEgress with non-empty hostnames on a DELETING actor fails at
+// once with NotFound and no StartFailure trailer, sending zero router probes
+// and no second actor read (and evicting the awake cache when ReactiveWake is
+// enabled).
+func TestWF16CheckEnvironmentEgressDeletingSkipsRouter(t *testing.T) {
+	for _, reactive := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reactive=%t", reactive), func(t *testing.T) {
+			te := newFullTestEnv(t)
+			te.srv.ReactiveWake = reactive
+			te.srv.WakeBudget = 5 * time.Second
+			fake := &fakeNetwork{}
+			id := fmt.Sprintf("wf16-del-%t", reactive)
+			registerNetworkGuest(t, te, id, fake)
 
-	for _, hosts := range [][]string{nil, {}} {
-		getsBefore := te.control.Gets()
-		var trailer metadata.MD
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		got, err := te.envClient.CheckEnvironmentEgress(ctx, &ateenvv1alpha.CheckEnvironmentEgressRequest{
-			Id:        "wf16-empty",
-			Hostnames: hosts,
-		}, grpc.Trailer(&trailer))
-		cancel()
-		if err != nil || len(got.GetResults()) != 0 {
-			t.Fatalf("hosts=%v: got (%v, %v), want empty response with nil error", hosts, got, err)
-		}
-		if v := trailer.Get(apiservice.StartFailureKey); len(v) != 0 {
-			t.Errorf("hosts=%v: trailer %s = %v, want empty", hosts, apiservice.StartFailureKey, v)
-		}
-		if got := te.control.Gets() - getsBefore; got != 1 {
-			t.Errorf("hosts=%v: GetActor calls = %d, want 1", hosts, got)
-		}
+			var routed atomic.Int32
+			te.router.Running = func(actorID string) bool {
+				routed.Add(1)
+				return te.control.Status(actorID) == ateapipb.ActorState_ACTOR_STATE_RUNNING
+			}
+
+			if reactive {
+				if _, err := check(te, id, "pypi.org"); err != nil {
+					t.Fatalf("warm CheckEnvironmentEgress: %v", err)
+				}
+				if !te.srv.IsAwakeCached(apiservice.DefaultAtespace + "/" + id) {
+					t.Fatal("expected environment to be cached awake before deleting")
+				}
+			}
+
+			te.control.SetState(id, ateapipb.ActorState_ACTOR_STATE_DELETING)
+
+			routedBefore := routed.Load()
+			getsBefore := te.control.Gets()
+			resolveBefore := len(fake.calls())
+
+			var trailer metadata.MD
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_, err := te.envClient.CheckEnvironmentEgress(ctx, &ateenvv1alpha.CheckEnvironmentEgressRequest{
+				Id:        id,
+				Hostnames: []string{"pypi.org"},
+			}, grpc.Trailer(&trailer))
+
+			if status.Code(err) != codes.NotFound {
+				t.Fatalf("code = %v (%v), want NotFound", status.Code(err), err)
+			}
+			if got := trailer.Get(apiservice.StartFailureKey); len(got) != 0 {
+				t.Errorf("trailer %s = %v, want empty", apiservice.StartFailureKey, got)
+			}
+			if got := routed.Load() - routedBefore; got != 0 {
+				t.Errorf("router saw %d calls, want 0", got)
+			}
+			if got := te.control.Gets() - getsBefore; got != 1 {
+				t.Errorf("GetActor calls = %d, want 1", got)
+			}
+			if got := len(fake.calls()) - resolveBefore; got != 0 {
+				t.Errorf("ResolveHosts calls = %d, want 0", got)
+			}
+			if reactive && te.srv.IsAwakeCached(apiservice.DefaultAtespace+"/"+id) {
+				t.Error("expected deleting environment to be evicted from awake cache")
+			}
+		})
 	}
-	if routed.Load() != 0 {
-		t.Errorf("router saw %d calls, want 0", routed.Load())
-	}
-	if len(fake.calls()) != 0 {
-		t.Errorf("ResolveHosts calls = %v, want 0", fake.calls())
+}
+
+// TestWF16CheckEnvironmentEgressEmptyHostnamesKeepsEG34 checks WF-16 and
+// EG-34: an empty hostnames list on a CRASHED or DELETING environment still
+// returns {} with no error, no crashed trailer, and zero router calls.
+func TestWF16CheckEnvironmentEgressEmptyHostnamesKeepsEG34(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		setup func(te *testEnv, id string)
+	}{
+		{
+			name: "crashed",
+			setup: func(te *testEnv, id string) {
+				te.control.Crash(id, "oom")
+			},
+		},
+		{
+			name: "deleting",
+			setup: func(te *testEnv, id string) {
+				te.control.SetState(id, ateapipb.ActorState_ACTOR_STATE_DELETING)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			te := newFullTestEnv(t)
+			fake := &fakeNetwork{}
+			id := "wf16-empty-" + tc.name
+			registerNetworkGuest(t, te, id, fake)
+			var routed atomic.Int32
+			te.router.Running = func(actorID string) bool {
+				routed.Add(1)
+				return te.control.Status(actorID) == ateapipb.ActorState_ACTOR_STATE_RUNNING
+			}
+			tc.setup(te, id)
+
+			for _, hosts := range [][]string{nil, {}} {
+				getsBefore := te.control.Gets()
+				var trailer metadata.MD
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				got, err := te.envClient.CheckEnvironmentEgress(ctx, &ateenvv1alpha.CheckEnvironmentEgressRequest{
+					Id:        id,
+					Hostnames: hosts,
+				}, grpc.Trailer(&trailer))
+				cancel()
+				if err != nil || len(got.GetResults()) != 0 {
+					t.Fatalf("hosts=%v: got (%v, %v), want empty response with nil error", hosts, got, err)
+				}
+				if v := trailer.Get(apiservice.StartFailureKey); len(v) != 0 {
+					t.Errorf("hosts=%v: trailer %s = %v, want empty", hosts, apiservice.StartFailureKey, v)
+				}
+				if got := te.control.Gets() - getsBefore; got != 1 {
+					t.Errorf("hosts=%v: GetActor calls = %d, want 1", hosts, got)
+				}
+			}
+			if routed.Load() != 0 {
+				t.Errorf("router saw %d calls, want 0", routed.Load())
+			}
+			if len(fake.calls()) != 0 {
+				t.Errorf("ResolveHosts calls = %v, want 0", fake.calls())
+			}
+		})
 	}
 }

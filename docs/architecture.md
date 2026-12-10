@@ -302,10 +302,10 @@ Key non-obvious points:
   `FailedPrecondition` at once. The policy stays written.
 - **Check**: `CheckEnvironmentEgress` with empty `hostnames` returns `{}` after its existence check
   without checking actor status or waking (`EG-34`). With non-empty `hostnames`, it inspects the
-  initial `GetActor` status and fails fast with `codes.FailedPrecondition` and
-  `ate-env-start-failure: crashed` when `CRASHED` without calling `s.guestSession` (`WF-16`).
-  Otherwise it forwards hostnames to `ResolveHosts` through `s.guestSession`, which wakes the
-  environment. It checks DNS only, and connections opened before a change stay open
+  initial `GetActor` status and fails fast without calling `s.guestSession` when `CRASHED`
+  (`codes.FailedPrecondition` and `ate-env-start-failure: crashed`, `WF-16`) or `DELETING`
+  (`codes.NotFound`). Otherwise it forwards hostnames to `ResolveHosts` through `s.guestSession`,
+  which wakes the environment. It checks DNS only, and connections opened before a change stay open
   ([enforcement.md](./plans/egress-policy/enforcement.md)).
 
 ## State and persistence

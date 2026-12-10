@@ -107,8 +107,11 @@ func routerNoCapacity(err error) bool {
 // message when resuming an actor that is already in ACTOR_STATE_CRASHED.
 const routerActorCrashedText = "(got: ACTOR_STATE_CRASHED,"
 
-// routerActorCrashed reports whether err is the router saying that the
-// actor is already in ACTOR_STATE_CRASHED.
+// routerActorCrashed reports whether err carries routerActorCrashedText.
+// Matching this text is not proof of router origin: a guest that returns
+// Unavailable with the same substring while the follow-up actor state read
+// fails transiently also matches (the shipped guest never emits it; only that
+// call fails and nothing is deleted).
 func routerActorCrashed(err error) bool {
 	return err != nil && strings.Contains(err.Error(), routerActorCrashedText)
 }

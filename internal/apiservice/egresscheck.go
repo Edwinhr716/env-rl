@@ -36,9 +36,9 @@ const maxCheckHostnames = 256
 // guest's ResolveHosts (EG-33). It checks the request before it reads the
 // actor or wakes the environment, so a bad request does not resume it, and
 // answers an empty list without checking the actor status or waking (EG-34).
-// For a non-empty list on a CRASHED actor, it fails at once with
-// FailedPrecondition and the StartFailureCrashed trailer without calling
-// guestSession (WF-16).
+// For a non-empty list on a CRASHED or DELETING actor, it fails at once
+// without calling guestSession (FailedPrecondition with the
+// StartFailureCrashed trailer for CRASHED, NotFound for DELETING; WF-16).
 func (s *Server) CheckEnvironmentEgress(ctx context.Context, req *ateenvv1alpha.CheckEnvironmentEgressRequest) (*ateenvv1alpha.CheckEnvironmentEgressResponse, error) {
 	id := req.GetId()
 	if id == "" {
@@ -64,11 +64,17 @@ func (s *Server) CheckEnvironmentEgress(ctx context.Context, req *ateenvv1alpha.
 		return &ateenvv1alpha.CheckEnvironmentEgressResponse{}, nil
 	}
 	targetActor := atespace + "/" + id
-	if st := actor.GetStatus(); st.GetState() == ateapipb.ActorState_ACTOR_STATE_CRASHED {
+	switch st := actor.GetStatus(); st.GetState() {
+	case ateapipb.ActorState_ACTOR_STATE_CRASHED:
 		if s.ReactiveWake && s.awakeEnvs != nil {
 			s.awakeEnvs.Remove(targetActor)
 		}
 		return nil, s.crashedError(ctx, atespace, id, "crashed", st, nil)
+	case ateapipb.ActorState_ACTOR_STATE_DELETING:
+		if s.ReactiveWake && s.awakeEnvs != nil {
+			s.awakeEnvs.Remove(targetActor)
+		}
+		return nil, status.Errorf(codes.NotFound, "environment %s/%s is being deleted", atespace, id)
 	}
 
 	guestReq := &ateenvv1alpha.ResolveHostsRequest{Hostnames: hosts}

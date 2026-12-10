@@ -110,7 +110,7 @@ func (r *wf15Router) snapshotCounters() (routerCalls, wakeProbes, guestCalls int
 
 func (r *wf15Router) unavailableErrLocked() error {
 	if r.state == ateapipb.ActorState_ACTOR_STATE_CRASHED && r.routerCrashText {
-		return status.Error(codes.Unavailable, "503: actor ate-env/env-1 is not running "+routerActorCrashedText+" want: ACTOR_STATE_RUNNING)")
+		return status.Error(codes.Unavailable, "503: actor ate-env/env-1 unavailable: AssignWorker prerequisite not met for Actor: ate-env/env-1 "+routerActorCrashedText+" want ACTOR_STATE_SUSPENDED)")
 	}
 	return status.Error(codes.Unavailable, "503: actor ate-env/env-1 unavailable")
 }

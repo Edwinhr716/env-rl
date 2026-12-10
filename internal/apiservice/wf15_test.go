@@ -56,7 +56,7 @@ func (c *interceptGetActorClient) GetActor(ctx context.Context, req *ateapipb.Ge
 // DELETING, or deleted (NotFound), and returns the original Unavailable without
 // replaying on other states or transient actor-read failures.
 func TestWF15ReactiveWakeCrashedNonIdempotentReturnsFailedPrecondition(t *testing.T) {
-	const routerBody = "actor ate-env/%s unavailable: (got: ACTOR_STATE_CRASHED, want: ACTOR_STATE_RUNNING)"
+	const routerBody = "actor ate-env/%s unavailable: AssignWorker prerequisite not met for Actor: ate-env/%s (got: ACTOR_STATE_CRASHED, want ACTOR_STATE_SUSPENDED)"
 
 	setupEnv := func(t *testing.T, id string, modern bool) (*testEnv, context.Context, *atomic.Int32) {
 		t.Helper()
@@ -72,7 +72,7 @@ func TestWF15ReactiveWakeCrashedNonIdempotentReturnsFailedPrecondition(t *testin
 			return te.control.Status(actorID) == ateapipb.ActorState_ACTOR_STATE_RUNNING
 		}
 		te.router.NotRunningBody = func(actorID string) string {
-			return strings.Replace(routerBody, "%s", actorID, 1)
+			return strings.ReplaceAll(routerBody, "%s", actorID)
 		}
 
 		if _, err := te.envClient.CreateEnvironment(context.Background(), &ateenvv1alpha.CreateEnvironmentRequest{Id: id}); err != nil {
@@ -390,7 +390,7 @@ func TestWF15ReactiveWakeCrashedNonIdempotentReturnsFailedPrecondition(t *testin
 			return ctrl.Status(actorID) == ateapipb.ActorState_ACTOR_STATE_RUNNING
 		}
 		router.NotRunningBody = func(actorID string) string {
-			return strings.Replace(routerBody, "%s", actorID, 1)
+			return strings.ReplaceAll(routerBody, "%s", actorID)
 		}
 		routerAddr, stopRouter := router.Serve()
 		t.Cleanup(stopRouter)
@@ -487,7 +487,7 @@ func TestWF15ReactiveWakeCrashedIdempotentSkipsSecondProbe(t *testing.T) {
 			return te.control.Status(actorID) == ateapipb.ActorState_ACTOR_STATE_RUNNING
 		}
 		te.router.NotRunningBody = func(actorID string) string {
-			return strings.Replace(routerBody, "%s", actorID, 1)
+			return strings.ReplaceAll(routerBody, "%s", actorID)
 		}
 
 		if _, err := te.envClient.CreateEnvironment(context.Background(), &ateenvv1alpha.CreateEnvironmentRequest{Id: id}); err != nil {

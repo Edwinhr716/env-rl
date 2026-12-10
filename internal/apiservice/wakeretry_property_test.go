@@ -220,7 +220,7 @@ func checkAwaitWake(_ *testing.T, rt *rapid.T) {
 			perr = status.Error(codes.Unavailable, "503: "+routerNoCapacityText)
 		case step.answer <= 5:
 			a.unavailable, a.routerCrashed = true, true
-			perr = status.Error(codes.Unavailable, "503: actor ns/env is not running "+routerActorCrashedText+" want: ACTOR_STATE_RUNNING)")
+			perr = status.Error(codes.Unavailable, "503: actor ns/env unavailable: AssignWorker prerequisite not met for Actor: ns/env "+routerActorCrashedText+" want ACTOR_STATE_SUSPENDED)")
 		default:
 			a.unavailable = true
 			perr = status.Error(codes.Unavailable, "503: upstream connect error")
