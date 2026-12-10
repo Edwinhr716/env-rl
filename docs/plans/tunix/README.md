@@ -1,7 +1,8 @@
 # Plan: Tunix integration
 
-Status: draft, checked 2026-12-08 against `env-rl` `main` at `c454024` and `google/tunix` `main` at
-`60bf6fc`. The criteria are in [acceptance-criteria.md](./acceptance-criteria.md); issue #146.
+Status: draft, checked against `env-rl` `main` at `ba5a1f2`, and against `google/tunix` `main` at
+`60bf6fc` on 2026-12-08. The criteria are in [acceptance-criteria.md](./acceptance-criteria.md);
+issue #146.
 
 ## 1. Goal
 
@@ -16,7 +17,9 @@ adapter code therefore lives in Tunix, and this repository owns the SDK surface 
 plan records that surface, so that a change here does not break Tunix without a failing criterion.
 
 Currently, Tunix `main` supports agent-sandbox only. The Substrate backend is a pending change to
-the DeepSWE example. Section 2 describes that change, and it is updated when the change merges.
+the DeepSWE examples, and it is not public yet. This means that the Substrate side of section 2 (the
+"On Substrate" column, the SDK calls and the configuration keys) cannot be checked against Tunix
+`main`. It is checked again, and corrected, when the change lands.
 
 ## 2. Integration points
 
@@ -25,24 +28,26 @@ call here.
 
 ### 2.1 Sandbox utilities
 
-The [sandbox utilities](https://github.com/google/tunix/blob/main/examples/deepswe/sandbox_utils.py)
+The
+[sandbox utilities](https://github.com/google/tunix/blob/60bf6fc812e516bce78f51b0ee28a1d9e8d7f680/examples/deepswe/sandbox_utils.py)
 hold one fleet per process. They build it, warm it, hand it to the environment class and tear it
 down.
 
-| What the utilities do      | On agent-sandbox                                                            | On Substrate                                                                                     |
-| -------------------------- | --------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| Select the backend         | `use_agent_sandbox`                                                         | `sandbox_backend`, next to `use_agent_sandbox`. A false `use_agent_sandbox` keeps the fleet off. |
-| Build the fleet            | A fleet from a cluster config and a pod template, in a Kubernetes namespace | `SandboxFleet` from `FleetConfig`, with the endpoint, the atespace and an optional base template |
-| Name the task images       | An optional prefix rewrite of the image name                                | A tag-to-digest map, since an environment takes an image pinned by digest only                   |
-| Warm before step 0         | Warm pools that the processes of a run share                                | `PreflightWarmer`, which puts each task image on the nodes. A pool lives in one process.         |
-| Warm ahead of the rollouts | A lookahead over the dataset iterator that resizes the warm pools           | `LookaheadWarmer`, behind the same dataset iterator                                              |
-| Patch R2E-Gym at start-up  | Routes R2E-Gym's sandbox backend to the fleet handle                        | A second patch, so that R2E-Gym runs without a Docker or a Kubernetes client                     |
-| Tear down                  | The fleet teardown, and a reap by run id                                    | The fleet teardown at exit and on `SIGTERM`                                                      |
+| What the utilities do      | On agent-sandbox                                                            | On Substrate                                                                                                                                       |
+| -------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Select the backend         | `use_agent_sandbox`                                                         | `sandbox_backend`, next to `use_agent_sandbox`. A false `use_agent_sandbox` keeps the fleet off.                                                   |
+| Build the fleet            | A fleet from a cluster config and a pod template, in a Kubernetes namespace | `SandboxFleet` from `FleetConfig`: `endpoint`, `tenancy` (the atespace) and `template` (an optional base template)                                 |
+| Name the task images       | An optional prefix rewrite of the image name                                | A tag-to-digest map written before the run (section 2.5), since an environment takes an image pinned by digest only                                |
+| Warm before step 0         | Warm pools that the processes of a run share                                | `PreflightWarmer`, which puts each task image on the nodes. A pool lives in one process.                                                           |
+| Warm ahead of the rollouts | A lookahead over the dataset iterator that resizes the warm pools           | `LookaheadWarmer`, behind the same dataset iterator                                                                                                |
+| Patch R2E-Gym at start-up  | Routes R2E-Gym's sandbox backend to the fleet handle                        | A second patch, so that R2E-Gym runs without a Docker or a Kubernetes client                                                                       |
+| Tear down                  | The fleet teardown, and a reap by run id                                    | `SandboxFleet.teardown`, from Tunix's own handlers at exit and on `SIGTERM`. Tunix does not set `FleetConfig.exit_hooks`, which is off by default. |
 
 ### 2.2 Environment class
 
-The [environment class](https://github.com/google/tunix/blob/main/examples/deepswe/swe_env.py) runs
-one episode: it acquires a sandbox, runs the agent's tool calls, grades and releases.
+The
+[environment class](https://github.com/google/tunix/blob/60bf6fc812e516bce78f51b0ee28a1d9e8d7f680/examples/deepswe/swe_env.py)
+runs one episode: it acquires a sandbox, runs the agent's tool calls, grades and releases.
 
 | What the class does                          | SDK call on Substrate                                                   |
 | -------------------------------------------- | ----------------------------------------------------------------------- |
@@ -57,21 +62,22 @@ one episode: it acquires a sandbox, runs the agent's tool calls, grades and rele
 ### 2.3 OpenHands workspace
 
 The
-[distributed DeepSWE example](https://github.com/google/tunix/tree/main/tunix/experimental/examples/deepswe_dist)
-runs its agent through OpenHands. It has its own copy of the sandbox utilities, and the fleet side
-is the same as in section 2.1. On Substrate, it builds the workspace of an episode on the fleet
-handle, with [`integrations/openhands`](../../../integrations/openhands/README.md). The
+[distributed DeepSWE example](https://github.com/google/tunix/tree/60bf6fc812e516bce78f51b0ee28a1d9e8d7f680/tunix/experimental/examples/deepswe_dist)
+runs its agent through OpenHands. It has its own copy of the sandbox utilities. On Substrate, it
+builds the fleet as in section 2.1, and builds the workspace of an episode on the fleet handle, with
+[`integrations/openhands`](../../../integrations/openhands/README.md). The
 [OpenHands plan](../openhands/README.md) owns the workspace, the layer and the template. This
-section lists only what the example needs beyond sections 2.1 and 2.2.
+section lists what the example needs beyond sections 2.1 and 2.2, and where it differs from them.
 
-| What the example needs                             | Where it comes from                                                                                                       |
-| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| A workspace on the sandbox that the fleet acquired | `make_handle_workspace`. The workspace binds the sandbox, and the fleet still acquires and releases it.                   |
-| The agent-server in every sandbox                  | A runtime layer, mounted next to the task image. The operator builds and pushes it, since the project publishes no image. |
-| A base template that carries the layer             | Registered by the operator, with the agent-server as a sidecar and its session key. The example has to name it.           |
-| A path from the rollout worker to the agent-server | The port proxy of `ate-env-api`. The workspace sends the session key of the template.                                     |
-| Task images that can run the layer                 | Each task image needs glibc 2.31 or newer.                                                                                |
-| A clean grade                                      | `fresh_eval_env` of the R2E-Gym adapter, as in section 2.2                                                                |
+| What the example needs                             | Where it comes from                                                                                                                                                                                                                                                                                                                                                                  |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| A workspace on the sandbox that the fleet acquired | `make_handle_workspace`. The workspace binds the sandbox, and the fleet still acquires and releases it.                                                                                                                                                                                                                                                                              |
+| The agent-server in every sandbox                  | A runtime layer, mounted next to the task image. The operator builds and pushes it, since the project publishes no image.                                                                                                                                                                                                                                                            |
+| A base template that carries the layer             | Registered by the operator, with the agent-server as a sidecar and its session key. The example has to name it.                                                                                                                                                                                                                                                                      |
+| A path from the rollout worker to the agent-server | The port proxy of `ate-env-api`. The workspace sends the session key of the template.                                                                                                                                                                                                                                                                                                |
+| Task images that can run the layer                 | Each task image needs glibc 2.31 or newer.                                                                                                                                                                                                                                                                                                                                           |
+| A clean grade                                      | `fresh_eval_env` of the R2E-Gym adapter, as in section 2.2                                                                                                                                                                                                                                                                                                                           |
+| No second container in the sandbox                 | On agent-sandbox, the example passes a container name to `make_fleet_repo_env` and defers the setup on the handle, in order to reach a second container of the pod. `make_fleet_repo_env` here takes no container. On Substrate, the example does neither: with the OpenHands scaffold it builds no R2E-Gym environment for the rollout, and the grade runs in a second environment. |
 
 ### 2.4 Harbor provider and tools
 
@@ -80,18 +86,19 @@ of [`integrations/harbor`](../../../integrations/harbor/README.md). The
 [Harbor plan](../harbor/README.md) owns the provider. This section lists only what a training run
 needs from it.
 
-| What a training run needs                          | What the provider does today                                                                                  |
-| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| Tools on `PATH` in any task image                  | The `tool_paths` setting with a runtime layer (HB-18)                                                         |
-| Tasks that forbid network access                   | Maps the task's network mode to an egress policy (HB-31 to HB-40)                                             |
-| A lost sandbox reported as an infrastructure fault | Passes the client's transport error through unchanged (#139)                                                  |
-| A timed-out command told apart from a killed one   | Returns exit code 137 at the deadline (HB-15)                                                                 |
-| A bound on the output of one command               | Returns the whole output of a command, without a cap                                                          |
-| Task images without a registry lookup per trial    | Uses a digest reference as is. Resolves a tag once per process, and needs `docker` for it (HB-9).             |
-| No environment left after a cancelled start        | Deletes the environment when a start fails or is cancelled (HB-2). A second cancel can interrupt that delete. |
+| What a training run needs                          | What the provider does today                                                                      |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Tools on `PATH` in any task image                  | The `tool_paths` setting with a runtime layer (HB-18)                                             |
+| Tasks that forbid network access                   | Maps the task's network mode to an egress policy (HB-31 to HB-40)                                 |
+| A lost sandbox reported as an infrastructure fault | Passes the client's transport error through unchanged (#139)                                      |
+| A timed-out command told apart from a killed one   | Returns exit code 137 at the deadline (HB-15)                                                     |
+| A bound on the output of one command               | Returns the whole output of a command, without a cap                                              |
+| Task images without a registry lookup per trial    | Uses a digest reference as is. Resolves a tag once per process, and needs `docker` for it (HB-9). |
+| No environment left after a cancelled start        | Deletes the environment when a start fails or is cancelled (HB-2)                                 |
 
-The first two rows are met, and the last one in part. Each of the others is a candidate for an issue
-and an `HB-` row.
+The first two rows and the last one are met. Each of the other four is a candidate for an issue and
+an `HB-` row. The rows on the exit code and on the output come from reading the provider, not from a
+run.
 
 ### 2.5 Configuration and recipe
 
@@ -109,10 +116,15 @@ substrate_config:
   base_template: <template> # optional on R2E-Gym, required on OpenHands
 ```
 
+The keys `endpoint`, `atespace` and `base_template` set the `FleetConfig` fields `endpoint`,
+`tenancy` and `template`.
+
 A run on Substrate takes three steps:
 
-1. Resolve the task images to digests. A prepare script lists the images of the dataset, and the SDK
-   resolves them into the tag-to-digest map.
+1. Resolve the task images to digests. A prepare script in Tunix lists the images of the dataset.
+   The [`resolve_images.sh`](../../../integrations/uni-agent/scripts/resolve_images.sh) script of
+   the uni-agent integration resolves them into the tag-to-digest map. The Python client has no
+   resolver. One in a shared place is open work (#146).
 2. Export the API token in the launching shell. The launcher forwards it to the orchestrator and the
    rollout workers only.
 3. Launch as before. The orchestrator warms the nodes before step 0, and each rollout worker then
@@ -140,44 +152,49 @@ only points at it.
 
 ## 4. What it does not cover, and why
 
-| Item                                                | Decision                                                                                                    |
-| --------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| An `integrations/tunix` package                     | Not planned. Tunix has no provider entry point, and the R2E-Gym adapter is already in the Python client.    |
-| What Tunix does with a lost rollout                 | Left to Tunix. The SDK raises the error, and the recipe retries the rollout or leaves it out of the update. |
-| The process that runs the reap after a worker dies  | Left to Tunix. The SDK gives the call and a command-line entry point (#137).                                |
-| The provider behavior that Harbor tasks need        | Owned by the Harbor plan. This plan lists the asks in section 2.4.                                          |
-| The OpenHands workspace, its layer and its template | Owned by the OpenHands plan. This plan lists what Tunix needs in section 2.3.                               |
-| Task setup repeated in every rollout                | Not planned here. It needs a snapshot after task setup, which is on the roadmap.                            |
-| Sandboxes on the TPU hosts                          | Not planned. The recipe runs its sandboxes on a CPU node pool.                                              |
+| Item                                                | Decision                                                                                                                 |
+| --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------ |
+| An `integrations/tunix` package                     | Not planned. Tunix has no provider entry point, and the R2E-Gym adapter is already in the Python client.                 |
+| What Tunix does with a lost rollout                 | Left to Tunix. The SDK will raise the error (#139), and the recipe will retry the rollout or leave it out of the update. |
+| The process that runs the reap after a worker dies  | Left to Tunix. The SDK will give the call and a command-line entry point (#137).                                         |
+| The provider behavior that Harbor tasks need        | Owned by the Harbor plan. This plan lists the asks in section 2.4.                                                       |
+| The OpenHands workspace, its layer and its template | Owned by the OpenHands plan. This plan lists what Tunix needs in section 2.3.                                            |
+| Task setup repeated in every rollout                | Not planned here. It needs a snapshot after task setup, which is on the roadmap.                                         |
+| Sandboxes on the TPU hosts                          | Not planned. The recipe runs its sandboxes on a CPU node pool.                                                           |
 
 ## 5. Drift check for a new Tunix commit
 
-Tunix pins this SDK at a commit, and patches the R2E-Gym version it pins. A change on either side
-can break the example without a failing test here. Run this before each change to the SDK calls of
-section 2, and before Tunix moves its pin.
+Once the Substrate backend lands, Tunix will pin this SDK at a commit, as it pins agent-sandbox and
+R2E-Gym today. Tunix also patches the R2E-Gym version it pins. A change on either side can break the
+example without a failing test here. Run this before each change to the SDK calls of section 2, and
+before Tunix moves a pin.
 
-1. Note the Tunix commit, the SDK commit that its image build installs, and its R2E-Gym pin.
-2. Diff the files of section 2 against the last checked commit, in both examples. Look for a new SDK
-   import, a new keyword argument on a fleet call, and a change to either R2E-Gym patch.
-3. Run the SDK's R2E-Gym adapter tests with the R2E-Gym version that Tunix pins.
-4. Run one DeepSWE episode on a cluster, without a training step, and compare the reward with the
-   reference reward for the same instance and patch.
-5. Record the result in the drift log below, and open an issue for each break.
+1. Note the Tunix commit, its R2E-Gym pin, and the SDK commit that its image build installs.
+2. Diff both examples against the last checked commit:
+   `git diff <last>..<new> -- examples/deepswe tunix/experimental/examples/deepswe_dist`. Look for a
+   new SDK import, a new keyword argument on a fleet or adapter call, and a change to either R2E-Gym
+   patch.
+3. Run one DeepSWE episode on a cluster for each instance of `OH-4` (`django__django-11099` and
+   `sympy__sympy-20590`), without a training step. The gold patch gives reward 1.0, and the empty
+   patch gives 0.0. This is the only check of the R2E-Gym pin, since the adapter tests run against a
+   stand-in for R2E-Gym.
+4. Record the result in the drift log below, and open an issue for each break.
 
-| Date       | Tunix ref        | SDK pin in Tunix         | Result                                      | Action    |
-| ---------- | ---------------- | ------------------------ | ------------------------------------------- | --------- |
-| 2026-12-07 | `main` `60bf6fc` | none, agent-sandbox only | The Substrate backend is not on `main` yet. | This plan |
+| Date       | Tunix ref        | R2E-Gym pin | SDK pin in Tunix         | Result                                      | Action    |
+| ---------- | ---------------- | ----------- | ------------------------ | ------------------------------------------- | --------- |
+| 2026-12-08 | `main` `60bf6fc` | `0d94c4e`   | none, agent-sandbox only | The Substrate backend is not on `main` yet. | This plan |
 
 ## 6. Order of the open work
 
 1. The criteria of this plan, in their own pull request.
-2. The time to live on the fleet (#132), then labels (#29) and the reap by label (#137).
-3. The infrastructure error in the R2E-Gym adapter (#139), then the crash reason (#138) and the
+2. The tests of TX-28 and TX-29, for the keyword arguments that Tunix passes (#146).
+3. The time to live on the fleet (#132), then labels (#29) and the reap by label (#137).
+4. The infrastructure error in the R2E-Gym adapter (#139), then the crash reason (#138) and the
    liveness check (#140).
-4. The fault tiers in the run report (#141).
-5. The Substrate backend merged in Tunix, and the recipe published there.
-6. The cluster runs of TX-14 to TX-18 (#146).
-7. The asks of section 2.4 moved into the Harbor provider, one issue for each.
+5. The fault tiers in the run report (#141).
+6. The Substrate backend merged in Tunix, and the recipe published there.
+7. The cluster runs of TX-14 to TX-18 (#146).
+8. The asks of section 2.4 moved into the Harbor provider, one issue for each.
 
 The default egress policy is on `main`. What is left is the operator's policy file on the cluster,
 and the run of TX-17.

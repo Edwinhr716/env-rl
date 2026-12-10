@@ -228,7 +228,7 @@ def test_star_import_works_without_r2egym(monkeypatch):
 
 
 def test_bind_without_kubernetes_and_no_op_teardown(fake_r2egym):
-    """TX-2: the environment binds the handle without a Kubernetes client, and close() deletes nothing."""
+    """TX-2, TX-20: the environment binds the handle without a Kubernetes client, and close() deletes nothing."""
     handle = _Handle()
     env = adapter.make_fleet_repo_env(handle)
     rt = env.runtime
@@ -344,7 +344,7 @@ def test_copy_stages_a_tar_and_extracts_into_the_destination(fake_r2egym, tmp_pa
 
 
 def test_copy_archives_members_as_root(fake_r2egym, tmp_path):
-    """TX-5: the members of the archive are owned by root."""
+    """TX-23: the members of the archive are owned by root."""
     # F-AC4-1: a sandbox root cannot chown to the host uid, thus tar must
     # neither carry the host owner nor try to restore it.
     handle = _Handle()
@@ -362,7 +362,7 @@ def test_copy_archives_members_as_root(fake_r2egym, tmp_path):
 
 
 def test_failed_copy_surfaces_the_tar_error(fake_r2egym, tmp_path):
-    """TX-5: a failed copy surfaces the error of the extract."""
+    """TX-24: a failed copy surfaces the error of the extract."""
     # The tar error must reach the caller, not a strict-mode exception that
     # carries stdout only.
     handle = _Handle()
@@ -377,7 +377,7 @@ def test_failed_copy_surfaces_the_tar_error(fake_r2egym, tmp_path):
 
 
 def test_copy_timeout_says_so_and_removes_the_staged_tar(fake_r2egym, tmp_path):
-    """TX-5: a copy that times out says so and removes the staged archive."""
+    """TX-25: a copy that times out says so and removes the staged archive."""
     # A timeout kills the shell before its own rm -f runs. The error must name
     # the timeout, not "exit None", and a separate exec must remove the tar.
     handle = _Handle()
@@ -403,7 +403,7 @@ def test_copy_timeout_says_so_and_removes_the_staged_tar(fake_r2egym, tmp_path):
 
 
 def test_bind_failure_raises(fake_r2egym):
-    """TX-2: a failed bind raises."""
+    """TX-22: a failed bind raises."""
     handle = _Handle(sandbox_id="")  # an empty id cannot be what the hook bound
     handle.sandbox_id = None
     with pytest.raises(RuntimeError, match="failed to bind"):
@@ -411,7 +411,7 @@ def test_bind_failure_raises(fake_r2egym):
 
 
 def test_requires_the_dataset_row(fake_r2egym):
-    """TX-2: a handle whose task has no dataset row raises."""
+    """TX-21: a handle whose task has no dataset row raises."""
     with pytest.raises(
         RuntimeError,
         match=(
@@ -561,7 +561,7 @@ def test_reset_rebinds_and_detects_a_failed_rebind(fake_r2egym):
 
 
 def test_fresh_eval_env_rejects_an_async_fleet(fake_r2egym):
-    """TX-9: fresh_eval_env raises TypeError for an async fleet."""
+    """TX-26: fresh_eval_env raises TypeError for an async fleet."""
     from ate_env_rl import AsyncSandboxFleet
 
     fleet = AsyncSandboxFleet.__new__(AsyncSandboxFleet)  # no client: nothing may be called
@@ -571,7 +571,7 @@ def test_fresh_eval_env_rejects_an_async_fleet(fake_r2egym):
 
 
 def test_fresh_eval_env_validates_before_it_acquires(fake_r2egym):
-    """TX-9: fresh_eval_env checks the dataset row before the acquire."""
+    """TX-27: fresh_eval_env checks the dataset row before the acquire."""
     fleet = SimpleNamespace(acquire=MagicMock(), release=MagicMock())
     with pytest.raises(RuntimeError, match=r"metadata\['ds'\]"):
         with adapter.fresh_eval_env(fleet, _Handle(with_ds=False)):
@@ -581,7 +581,7 @@ def test_fresh_eval_env_validates_before_it_acquires(fake_r2egym):
 
 
 def test_fresh_eval_env_without_r2egym_acquires_nothing(monkeypatch):
-    """TX-9: fresh_eval_env without R2E-Gym acquires nothing."""
+    """TX-27: fresh_eval_env without R2E-Gym acquires nothing."""
     adapter._CLASSES = None
     monkeypatch.setitem(sys.modules, "r2egym", None)
     fleet = SimpleNamespace(acquire=MagicMock(), release=MagicMock())
