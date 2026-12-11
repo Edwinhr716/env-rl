@@ -1034,6 +1034,21 @@ sandbox claims with policy decoding (`AsyncSandboxFleet.acquire_batch`), and
 grading candidates with `ate_env_rl.adapters` (`SweBenchAdapter`). The VeRL
 example in [`examples/verl_swebench`](../../examples/verl_swebench) uses both.
 
+The R2E-Gym adapter (`ate_env_rl.adapters.r2egym`) propagates SDK infrastructure faults instead
+of turning them into agent observations:
+
+- **Propagated faults:** `InfrastructureError` (`SandboxStartError`, `SandboxUnavailableError`,
+  `SandboxProtocolError`, `CommandStartError`) propagates from `env.step()`, commands, file copies,
+  setup, and `compute_reward()`, keeping its `retryable` flag (`compute_reward()` returns no
+  reward). Non-`InfrastructureError` handle exceptions also propagate without latching.
+- **Per-episode latch (`TX-13`):** `SandboxStartError` with `reason == "crashed"` or any
+  `retryable == False` `InfrastructureError` blocks further calls on that environment. Trainers
+  retry retryable lost-sandbox faults on a fresh sandbox and classify per-call `CommandStartError`
+  and `SandboxProtocolError` separately rather than masking them as sandbox loss.
+- **Clearing the latch:** Acquire a new handle, or rebind a new `sandbox_id` through `reset()`.
+- **Live sandbox outcomes (`TX-3`):** In-guest non-zero exits and command timeouts stay R2E-Gym
+  `(output, exit code)` results.
+
 ### Observability
 
 Three layers, all off the hot path when disabled. The base install has

@@ -1,18 +1,19 @@
 # Tunix integration: acceptance criteria
 
-Status: describes `main` at `3d004b3`, and `google/tunix` `main` at `60bf6fc` as checked on
-2026-12-08. The plan is in [README.md](./README.md). `TX-1` to `TX-10` and `TX-20` to `TX-27` are
-met on `main`. `TX-11` to `TX-13` are open and tracked in #139. `TX-28` to `TX-31` are open and
-tracked in #146. `TX-14` to `TX-19` need a cluster and the Substrate backend in Tunix, and are
-tracked in #146. The tests of the open rows do not exist yet. The pull request that meets a row adds
-its tests and marks it met.
+Status: describes `main` at `3d004b3` plus the lost-sandbox change (#139, #195), and `google/tunix`
+`main` at `60bf6fc` as checked on 2026-12-08. The plan is in [README.md](./README.md). `TX-1` to
+`TX-13`, `TX-20` to `TX-27`, and `TX-32` to `TX-34` are met. `TX-28` to `TX-31` are open and tracked
+in #146. `TX-14` to `TX-19` need a cluster and the Substrate backend in Tunix, and are tracked in
+#146. The tests of the open rows do not exist yet. The pull request that meets a row adds its tests
+and marks it met.
 
 Status values: **met** (on `main`, with the tests named), **open** (planned, no pull request),
 **ongoing** (a recurring task with no end state).
 
-Ids run `TX-1` to `TX-19` in document order. `TX-20` to `TX-31` came with the reviews: each sits at
-the end of the section of its group, so that the earlier ids did not change. The letter in a section
-title names the group (A, F, V, X) and is not part of the id. The unit tests are in
+Ids run `TX-1` to `TX-19` in document order. `TX-20` to `TX-31` came with the reviews, and `TX-32`
+to `TX-34` came with the lost-sandbox work (#139): each sits at the end of the section of its group,
+so that the earlier ids did not change. The letter in a section title names the group (A, F, V, X)
+and is not part of the id. The unit tests are in
 [`clients/python/tests/test_r2egym.py`](../../../clients/python/tests/test_r2egym.py) and run
 against a fake R2E-Gym, without a cluster.
 
@@ -25,7 +26,7 @@ These rows describe the adapter as it is on `main`.
 | ----- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | TX-1  | The adapter module imports, also with a star import, when R2E-Gym is not installed. The first call that needs R2E-Gym raises `RuntimeError` and names the install.                                                                                   | met         | `test_star_import_works_without_r2egym`, `test_guard_without_r2egym`, `test_adapters_exposes_r2egym_without_openhands`                                               |
 | TX-2  | `make_fleet_repo_env(handle)` returns R2E-Gym's environment bound to the environment that the handle holds, without a Docker or a Kubernetes client.                                                                                                 | met         | `test_bind_without_kubernetes_and_no_op_teardown`                                                                                                                    |
-| TX-3  | A command that exits non-zero, or that times out, returns as R2E-Gym's `(output, exit code)` result. It does not raise.                                                                                                                              | met         | `test_run_maps_exit_codes_timeouts_and_errors`                                                                                                                       |
+| TX-3  | A command that exits non-zero, or that times out, returns as R2E-Gym's `(output, exit code)` result. It does not raise.                                                                                                                              | met         | `test_run_maps_exit_codes_and_timeouts`                                                                                                                              |
 | TX-4  | Each command runs with R2E-Gym's `PATH` and with `docker_kwargs["environment"]`, given as a mapping or as a list of `KEY=VALUE` strings. An invalid value raises before any command reaches the environment.                                         | met         | `test_run_uses_the_r2e_path_and_docker_environment`, `test_docker_environment_can_be_a_list_of_key_value_strings`, `test_invalid_docker_environment_runs_no_command` |
 | TX-5  | A copy into the environment arrives as a tar archive, extracted into the destination.                                                                                                                                                                | met         | `test_copy_stages_a_tar_and_extracts_into_the_destination`, `test_copy_extracts_with_real_tar_and_mkdir`                                                             |
 | TX-6  | `r2egym_command_files()` returns the four tool files of the `r2egym` scaffold from the installed package. `make_fleet_repo_env(handle, command_files=...)` copies them into the environment.                                                         | met         | `test_command_files_come_from_the_package_directory`, `test_command_files_are_copied_in`                                                                             |
@@ -48,15 +49,20 @@ These rows describe the adapter as it is on `main`.
 
 ## Lost sandbox (F)
 
-Currently, the adapter catches every error of a command and returns it as output with exit code
-`-1`. The agent then reads a lost sandbox as a tool result, and the episode ends with reward 0.
-These rows change that, and `TX-11` changes the test of `TX-3`.
+Commands, `env.step()`, file copies, setup, and `compute_reward()` propagate the SDK's typed
+`InfrastructureError` instead of turning it into a synthetic failure result, so the agent and
+trainer distinguish an infrastructure fault from a tool failure. Non-`InfrastructureError`
+exceptions from the handle propagate unchanged without latching, and in-guest non-zero exits and
+command timeouts stay `(output, exit code)` results (`TX-3`).
 
-| ID    | Criterion                                                                                                                                                                                                   | Status      | Tests                                                                                                          |
-| ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- | -------------------------------------------------------------------------------------------------------------- |
-| TX-11 | A command on a lost sandbox raises the SDK's typed infrastructure error, with its retryable flag. It does not return as output. `TX-3` still holds for a command that fails or times out in a live sandbox. | open (#139) | `test_tx11_lost_sandbox_raises_infrastructure_error`, `test_tx11_failed_command_in_a_live_sandbox_is_a_result` |
-| TX-12 | `compute_reward()` on a lost sandbox raises the same error and returns no reward.                                                                                                                           | open (#139) | `test_tx12_compute_reward_on_a_lost_sandbox_raises`                                                            |
-| TX-13 | After a call raised an infrastructure error whose `retryable` is false, the adapter sends no further call to that environment. A later command or grade raises the same error, without a call.              | open (#139) | `test_tx13_no_second_call_to_a_crashed_environment`                                                            |
+| ID    | Criterion                                                                                                                                                                                                                                                                                                                                                                  | Status | Tests                                                                                                                                                                                                                                        |
+| ----- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| TX-11 | A command on a lost sandbox raises the SDK's typed infrastructure error, with its retryable flag. It does not return as output. `TX-3` still holds for a command that fails or times out in a live sandbox.                                                                                                                                                                | met    | `test_tx11_lost_sandbox_raises_infrastructure_error`, `test_tx11_failed_command_in_a_live_sandbox_is_a_result`, `test_tx11_step_and_setup_propagate_infrastructure_errors`, `test_tx11_non_infrastructure_error_propagates_without_latching` |
+| TX-12 | `compute_reward()` on a lost sandbox raises the same error and returns no reward.                                                                                                                                                                                                                                                                                          | met    | `test_tx12_compute_reward_on_a_lost_sandbox_raises`                                                                                                                                                                                          |
+| TX-13 | After a call raises a crashed-environment error (`SandboxStartError` with `reason == "crashed"`, whose `retryable` is `True` for a fresh sandbox) or any non-retryable `InfrastructureError` (`retryable == False`), the adapter sends no further call to that environment. A later command, file copy, or `compute_reward()` raises the same error without making a call. | met    | `test_tx13_no_second_call_to_a_crashed_environment`, `test_tx13_reset_to_new_sandbox_clears_latch_and_traceback_stays_bounded`                                                                                                               |
+| TX-32 | Copying a file into a lost sandbox (`_copy_to_container_kubernetes`) raises the SDK's typed `InfrastructureError` (`SandboxStartError` or `SandboxUnavailableError`) instead of wrapping it as a generic runtime error. Timeout cleanup suppresses non-infrastructure cleanup errors and does not mask an `InfrastructureError`.                                           | met    | `test_tx32_copy_on_a_lost_sandbox_raises_infrastructure_error`                                                                                                                                                                               |
+| TX-33 | Across generated error types, `retryable` flags, crash reasons, exit codes, and timeouts on commands, `compute_reward()`, and file copies, every `InfrastructureError` raises out with its `retryable` flag and sends zero further calls after crashed or non-retryable faults. In-guest non-zero exits and command timeouts stay `(output, exit code)` results (`TX-3`).  | met    | `test_tx33_prop_error_classification_invariants` (Hypothesis)                                                                                                                                                                                |
+| TX-34 | `clients/python/README.md` documents the infrastructure errors raised by the R2E-Gym adapter on a lost sandbox and notes that in-guest command failures and timeouts stay results.                                                                                                                                                                                         | met    | docs: `clients/python/README.md`                                                                                                                                                                                                             |
 
 ## Live (V)
 
@@ -97,6 +103,7 @@ owning plan.
 | Labels on an environment, and the label filter on the list call | `EM-4`, `EM-5`, and the label parts of `EM-1`, `EM-3` and `EM-8`                                          | met                                                         |
 | A reap and verify by label                                      | New fleet rows, from #137. Their criteria are in review (#148).                                           | not written                                                 |
 | The crash reason, and the fail-fast on a crashed environment    | `AE-20` to `AE-22`, `WF-15` to `WF-17`                                                                    | open. `AE-20` to `AE-22` are in review (#160).              |
+| Fleet deletes instead of recycling a lost sandbox               | `FL-58`                                                                                                   | open (issue #139)                                           |
 | A liveness check                                                | New API and fleet rows, from #140                                                                         | not written                                                 |
 | Fault tiers in the run report                                   | New telemetry rows, from #141                                                                             | not written                                                 |
 
