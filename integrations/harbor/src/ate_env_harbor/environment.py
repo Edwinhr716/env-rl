@@ -140,17 +140,18 @@ _PUBLIC_PHASE_ERROR = (
 # check (k8s content.IsDNS1123Subdomain) sets no per-label length limit.
 _DNS_LABEL = re.compile(r"[a-z0-9]([-a-z0-9]*[a-z0-9])?")
 # Guest missing-file NotFoundError format from guest/filesystem/service.go.
-_GUEST_MISSING_FILE_RE = re.compile(r'^file "(?:[^"\\]|\\.)*" not found$')
+_GUEST_MISSING_FILE_RE = re.compile(r'^file "(?:[^"\\]|\\.)*" not found\Z')
 # Guest ReadFile and WriteFile filesystem INTERNAL formats from guest/filesystem/service.go.
 _GUEST_FS_INTERNAL_RE = re.compile(
     r'^failed to (?:open file|read file|create parent directories for|'
     r'create file|seek in file|write to file|close file) '
     r'"(?:[^"\\]|\\.)*": '
 )
-# Guest Tracker.Start process-start INTERNAL formats from guest/process/tracker.go.
-_GUEST_PROCESS_START_INTERNAL_RE = re.compile(
-    r"^(?:creating stdout log|creating stderr log|allocating pty|opening stdin pipe|starting process): "
-)
+# Guest Tracker.Start command-start INTERNAL format from guest/process/tracker.go.
+# Only cmd.Start() ("starting process: ...") is a caller command-start failure; the
+# other Tracker.Start errors (log creation, PTY allocation, stdin pipe) are guest
+# OS/resource faults and map through guest_infra_error to SandboxUnavailableError.
+_GUEST_PROCESS_START_INTERNAL_RE = re.compile(r"^starting process: ")
 # Minimum interval between best-effort env.info() polls during _wait_ready.
 _STATE_CHECK_INTERVAL = 5.0
 # Bound on one control-plane env.info() lookup during readiness wait and suspend error confirmation.
@@ -531,15 +532,27 @@ class AteEnvEnvironment(BaseEnvironment):
 
     async def _create(self, client: Client, image: str, egress_policy: EgressPolicy | None) -> Env:
         template = self._class_template() or self._template
+
+        async def do_create(template_name: str) -> Env:
+            try:
+                return await client.create(
+                    self._env_id,
+                    atespace=self._atespace,
+                    template_name=template_name,
+                    rootfs_image=image,
+                    worker_selector=self._worker_selector or None,
+                    egress_policy=egress_policy,
+                )
+            except RpcError as exc:
+                if exc.code in _RETRY_CODES:
+                    status = f"grpc {exc.code.name}" if exc.code else "grpc RpcError"
+                    raise SandboxUnavailableError(
+                        str(exc), sandbox_id=self._env_id, status=status
+                    ) from exc
+                raise
+
         try:
-            env = await client.create(
-                self._env_id,
-                atespace=self._atespace,
-                template_name=template,
-                rootfs_image=image,
-                worker_selector=self._worker_selector or None,
-                egress_policy=egress_policy,
-            )
+            env = await do_create(template)
         except FailedPreconditionError as e:
             if template == self._template or not (
                 "base actor template" in str(e) and "not found" in str(e)
@@ -557,14 +570,7 @@ class AteEnvEnvironment(BaseEnvironment):
                 hint,
             )
             template = self._template
-            env = await client.create(
-                self._env_id,
-                atespace=self._atespace,
-                template_name=template,
-                rootfs_image=image,
-                worker_selector=self._worker_selector or None,
-                egress_policy=egress_policy,
-            )
+            env = await do_create(template)
         self._template_used = template
         self._image_ref = image
         return env
@@ -980,7 +986,7 @@ class AteEnvEnvironment(BaseEnvironment):
         ``ProcessExitedError`` stays excluded from lost-sandbox mapping, a guest
         missing-file ``NotFoundError`` or guest ReadFile/WriteFile ``INTERNAL``
         filesystem error stays unmapped without running the lost-sandbox
-        heuristic, and a guest ``Tracker.Start`` ``INTERNAL`` process-start
+        heuristic, and a guest ``Tracker.Start`` ``starting process: `` ``INTERNAL``
         failure maps to non-retryable ``CommandStartError``.
         """
         if isinstance(exc, ProcessExitedError):
@@ -1157,12 +1163,15 @@ class AteEnvEnvironment(BaseEnvironment):
                 handle,
                 self._tooled(f"{unpack}; rc=$?; rm -f {shlex.quote(archive)}; exit $rc"),
             )
-        except BaseException:
+        except BaseException as exc:
             # The shell command removes the archive itself; when the call
             # does not come back (a transport error, a cancellation), remove
             # it from here so a failed upload leaves nothing in scratch_dir.
-            with contextlib.suppress(Exception):
-                await handle.shell(self._tooled(f"rm -f {shlex.quote(archive)}"))
+            # Skip cleanup when the sandbox is confirmed crashed, unstartable,
+            # or missing so no extra RPC goes to a dead actor.
+            if not _skip_scratch_cleanup(exc):
+                with contextlib.suppress(Exception):
+                    await handle.shell(self._tooled(f"rm -f {shlex.quote(archive)}"))
             raise
         if result.exit_code != 0:
             raise RuntimeError(
@@ -1186,12 +1195,25 @@ class AteEnvEnvironment(BaseEnvironment):
                 f"packing {source_dir} failed ({result.exit_code}): "
                 f"{result.stderr.strip() or result.stdout.strip()}"
             )
+        remove_archive = True
         try:
             data = await self._read_file_bytes(handle, archive)
+        except BaseException as exc:
+            if _skip_scratch_cleanup(exc):
+                remove_archive = False
+            raise
         finally:
-            with contextlib.suppress(EnvError):
-                await handle.shell(self._tooled(f"rm -f {shlex.quote(archive)}"))
+            if remove_archive:
+                with contextlib.suppress(Exception):
+                    await handle.shell(self._tooled(f"rm -f {shlex.quote(archive)}"))
         extract_dir_from_bytes(data, target_dir)
+
+
+def _skip_scratch_cleanup(exc: BaseException) -> bool:
+    """True when the sandbox is confirmed crashed, unstartable, or missing."""
+    return isinstance(exc, SandboxStartError) or (
+        isinstance(exc, SandboxUnavailableError) and isinstance(exc.__cause__, NotFoundError)
+    )
 
 
 def pack_dir_as_root(source_dir: Path | str) -> bytes:

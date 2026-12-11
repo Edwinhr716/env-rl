@@ -1056,6 +1056,38 @@ async def test_tool_paths_profile_can_be_disabled(fake, make_env, tmp_path):
             False,
             None,
         ),
+        (
+            grpc.StatusCode.INTERNAL,
+            "creating stdout log: no space left on device",
+            (),
+            SandboxUnavailableError,
+            True,
+            None,
+        ),
+        (
+            grpc.StatusCode.INTERNAL,
+            "creating stderr log: read-only file system",
+            (),
+            SandboxUnavailableError,
+            True,
+            None,
+        ),
+        (
+            grpc.StatusCode.INTERNAL,
+            "allocating pty: too many open files",
+            (),
+            SandboxUnavailableError,
+            True,
+            None,
+        ),
+        (
+            grpc.StatusCode.INTERNAL,
+            "opening stdin pipe: too many open files",
+            (),
+            SandboxUnavailableError,
+            True,
+            None,
+        ),
         (grpc.StatusCode.ABORTED, "aborted", (), SandboxUnavailableError, True, None),
         (
             grpc.StatusCode.FAILED_PRECONDITION,
@@ -1301,9 +1333,89 @@ async def test_hb49_guest_fs_internal_stays_rpc_error_while_transport_internal_m
         await env.stop(delete=True)
 
 
+@pytest.mark.parametrize("op", ["upload_dir", "download_dir"])
+@pytest.mark.parametrize(
+    ("make_exc", "expected_cls", "expected_reason"),
+    [
+        (lambda env_id: SandboxStartError("actor crashed", reason="crashed"), SandboxStartError, "crashed"),
+        (lambda env_id: NotFoundError(f'environment "{env_id}" not found'), SandboxUnavailableError, None),
+    ],
+)
+async def test_hb49_dir_ops_skip_cleanup_on_crashed_and_suppress_cleanup_errors(
+    make_env, tmp_path, op, make_exc, expected_cls, expected_reason
+):
+    """HB-49: upload_dir/download_dir skip rm -f on crashed or missing sandboxes."""
+    env = make_env()
+    env._image_user = "root"
+    env._exec_shell = "bash"
+    src_dir = tmp_path / "srcdir"
+    src_dir.mkdir()
+    (src_dir / "a.txt").write_text("a")
+
+    def handle_call(call_kind: str, arg: str):
+        if op == "upload_dir":
+            if call_kind == "write_file":
+                return None
+            if call_kind == "shell":
+                raise make_exc(env.env_id)
+        else:
+            if call_kind == "shell":
+                return ShellResult(stdout="", stderr="", exit_code=0, timed_out=False)
+            if call_kind == "read_file_bytes":
+                raise make_exc(env.env_id)
+        raise AssertionError(f"unexpected call {call_kind}: {arg}")
+
+    stub = _StubEnv(handle_call)
+    env._env = stub  # type: ignore[assignment]
+
+    with pytest.raises(expected_cls) as exc_info:
+        if op == "upload_dir":
+            await env.upload_dir(src_dir, "/work/dst")
+        else:
+            await env.download_dir("/work/src", tmp_path / "out")
+
+    err = exc_info.value
+    assert type(err) is expected_cls
+    assert err.retryable is True
+    assert err.sandbox_id == env.env_id
+    if expected_reason is not None:
+        assert isinstance(err, SandboxStartError)
+        assert err.reason == expected_reason
+    # Zero extra cleanup rm -f calls after unpack/read fails on a dead sandbox.
+    assert len(stub.calls) == 2
+    assert not any(c.startswith("rm -f ") for c in stub.calls)
+
+
+async def test_hb49_download_dir_suppresses_runtime_error_during_cleanup(make_env, tmp_path):
+    """HB-49: download_dir cleanup RuntimeError on a dropped stream does not mask the read error."""
+    env = make_env()
+    env._image_user = "root"
+    env._exec_shell = "bash"
+
+    def handle_call(call_kind: str, arg: str):
+        if call_kind == "shell" and arg.startswith("rm -f "):
+            raise RuntimeError("ate_env_rl: output stream ended before the process exited")
+        if call_kind == "shell":
+            return ShellResult(stdout="", stderr="", exit_code=0, timed_out=False)
+        if call_kind == "read_file_bytes":
+            raise RpcError("stream reset", grpc.StatusCode.UNAVAILABLE)
+        raise AssertionError(f"unexpected call {call_kind}: {arg}")
+
+    stub = _StubEnv(handle_call)
+    env._env = stub  # type: ignore[assignment]
+
+    with pytest.raises(SandboxUnavailableError) as exc_info:
+        await env.download_dir("/work/src", tmp_path / "out")
+
+    assert exc_info.value.retryable is True
+    assert exc_info.value.sandbox_id == env.env_id
+    assert any(c.startswith("rm -f ") for c in stub.calls)
+
+
 @pytest.mark.parametrize(
     ("mode", "expected_cls", "expected_reason"),
     [
+        ("create_unavailable", SandboxUnavailableError, None),
         ("crashed_trailer", SandboxStartError, "crashed"),
         ("crashed_state", SandboxStartError, "crashed"),
         ("deleted_after_create", SandboxUnavailableError, None),
@@ -1317,7 +1429,9 @@ async def test_hb50_start_raises_infrastructure_error_on_lost_sandbox(
 ):
     """HB-50: start raises SandboxStartError or SandboxUnavailableError (not raw NotFoundError/RpcError) on lost sandbox."""
     kwargs = {}
-    if mode == "crashed_trailer":
+    if mode == "create_unavailable":
+        fake.state.create_code = grpc.StatusCode.UNAVAILABLE
+    elif mode == "crashed_trailer":
         fake.state.create_status = CRASHED
     elif mode == "crashed_state":
         fake.state.create_status = CRASHED
@@ -1344,6 +1458,62 @@ async def test_hb50_start_raises_infrastructure_error_on_lost_sandbox(
         assert err.reason == expected_reason
     assert fake.state.deletes == [env.env_id]
     assert fake.state.envs == {}
+
+
+async def test_hb50_create_maps_retryable_rpc_errors_and_keeps_others(fake, make_env):
+    """HB-50: _create maps retryable transport RpcErrors to SandboxUnavailableError and keeps auth/precondition errors."""
+    for code in (
+        grpc.StatusCode.UNAVAILABLE,
+        grpc.StatusCode.DEADLINE_EXCEEDED,
+        grpc.StatusCode.UNKNOWN,
+        grpc.StatusCode.INTERNAL,
+        grpc.StatusCode.ABORTED,
+        grpc.StatusCode.CANCELLED,
+    ):
+        fake.state.create_code = code
+        env = make_env()
+        with pytest.raises(SandboxUnavailableError) as exc_info:
+            await env.start(force_build=False)
+        err = exc_info.value
+        assert err.retryable is True
+        assert err.sandbox_id == env.env_id
+        assert err.status == f"grpc {code.name}"
+
+    # Fallback create after missing class template also maps retryable transport RpcErrors.
+    class _FallbackUnavailableClient:
+        def __init__(self) -> None:
+            self.templates: list[str] = []
+
+        async def create(self, env_id, **kwargs):
+            self.templates.append(kwargs["template_name"])
+            if len(self.templates) == 1:
+                raise FailedPreconditionError(
+                    f'base actor template "{kwargs["template_name"]}" not found in atespace "ate-env"'
+                )
+            raise RpcError("create unavailable on fallback", grpc.StatusCode.UNAVAILABLE)
+
+    fallback_env = make_env()
+    fallback_client = _FallbackUnavailableClient()
+    with pytest.raises(SandboxUnavailableError) as fb_exc:
+        await fallback_env._create(fallback_client, ALPINE, None)  # type: ignore[arg-type]
+    assert fb_exc.value.retryable is True
+    assert fb_exc.value.sandbox_id == fallback_env.env_id
+    assert fb_exc.value.status == "grpc UNAVAILABLE"
+    assert fallback_client.templates == ["harbor-c1-m512", "default-template"]
+
+    # Non-retryable create errors stay unchanged (HB-21).
+    fake.state.create_code = grpc.StatusCode.UNAUTHENTICATED
+    unauth_env = make_env()
+    with pytest.raises(RpcError) as unauth_exc:
+        await unauth_env.start(force_build=False)
+    assert type(unauth_exc.value) is RpcError
+    assert unauth_exc.value.code == grpc.StatusCode.UNAUTHENTICATED
+
+    fake.state.create_code = grpc.StatusCode.FAILED_PRECONDITION
+    precond_env = make_env()
+    with pytest.raises(FailedPreconditionError) as precond_exc:
+        await precond_env.start(force_build=False)
+    assert type(precond_exc.value) is FailedPreconditionError
 
 
 async def test_hb50_start_deadline_while_running_keeps_timeout_error(fake, make_env):
@@ -1993,12 +2163,12 @@ def test_hb53_prop_error_classification_invariants(tmp_path_factory, op, outcome
         assert err.reason == "crashed"
         assert err.retryable is True
         assert err.sandbox_id == provider.env_id
-        # Primary command/file call was attempted exactly once (plus optional scratch rm -f).
-        primary = [c for c in stub.calls if not c.startswith("rm -f ")]
+        # Primary command/file call was attempted exactly once with zero cleanup rm -f RPCs.
+        assert not any(c.startswith("rm -f ") for c in stub.calls)
         if op == "upload_file":
-            assert [c for c in primary if c.startswith("write:")] == ["write:/work/out.txt"]
+            assert [c for c in stub.calls if c.startswith("write:")] == ["write:/work/out.txt"]
         else:
-            assert len(primary) == 1
+            assert len(stub.calls) == 1
     elif kind == "not_found_env":
         assert isinstance(err, SandboxUnavailableError)
         assert err.retryable is True
@@ -2033,8 +2203,13 @@ def test_hb53_prop_error_classification_invariants(tmp_path_factory, op, outcome
         assert isinstance(err, CommandStartError)
         assert err.retryable is False
     elif kind == "guest_proc_start_internal":
-        assert type(err) is CommandStartError
-        assert err.retryable is False
+        if detail == "starting process":
+            assert type(err) is CommandStartError
+            assert err.retryable is False
+        else:
+            assert type(err) is SandboxUnavailableError
+            assert err.retryable is True
+            assert err.sandbox_id == provider.env_id
 
 
 def test_hb49_guest_filesystem_regexes_match_service_go():
@@ -2051,6 +2226,9 @@ def test_hb49_guest_filesystem_regexes_match_service_go():
     for fmt in not_found_fmts:
         sample = fmt.replace("%q", '"/testbed/actor/file.py"')
         assert _GUEST_MISSING_FILE_RE.match(sample), f"unmatched NotFound format: {fmt!r}"
+        assert not _GUEST_MISSING_FILE_RE.match(sample + "\n"), (
+            f"trailing newline should not match NotFound format: {fmt!r}"
+        )
 
     internal_fmts = re.findall(r'status\.Errorf\(codes\.Internal,\s*"([^"]+)"', src)
     assert internal_fmts, "expected codes.Internal formats in guest/filesystem/service.go"
@@ -2059,7 +2237,7 @@ def test_hb49_guest_filesystem_regexes_match_service_go():
         assert _GUEST_FS_INTERNAL_RE.match(sample), f"unmatched Internal format: {fmt!r}"
 
 
-def test_hb48_guest_process_start_regex_matches_tracker_go():
+def test_hb48_guest_process_start_regex_matches_tracker_go(make_env):
     """HB-48: pin _GUEST_PROCESS_START_INTERNAL_RE to Tracker.Start in guest/process/tracker.go."""
     from ate_env_harbor.environment import _GUEST_PROCESS_START_INTERNAL_RE
 
@@ -2078,6 +2256,18 @@ def test_hb48_guest_process_start_regex_matches_tracker_go():
         "opening stdin pipe",
         "starting process",
     ]
+    env = make_env()
     for prefix in start_fmts:
-        sample = f"{prefix}: chdir /missing: no such file or directory"
-        assert _GUEST_PROCESS_START_INTERNAL_RE.match(sample), f"unmatched Tracker.Start prefix: {prefix!r}"
+        sample = f"{prefix}: no space left on device"
+        mapped = env._map_env_error(RpcError(sample, grpc.StatusCode.INTERNAL))
+        if prefix == "starting process":
+            assert _GUEST_PROCESS_START_INTERNAL_RE.match(sample), f"unmatched prefix: {prefix!r}"
+            assert type(mapped) is CommandStartError
+            assert mapped.retryable is False
+        else:
+            assert not _GUEST_PROCESS_START_INTERNAL_RE.match(sample), (
+                f"guest resource fault prefix should not match CommandStartError: {prefix!r}"
+            )
+            assert type(mapped) is SandboxUnavailableError
+            assert mapped.retryable is True
+            assert mapped.sandbox_id == env.env_id
