@@ -153,7 +153,9 @@ spans carry its own `run`, `env` and `instance`.
   `ate_env_fleet_task_latency_seconds`, `ate_env_fleet_run_latency_seconds`,
   `ate_env_fleet_claims_total`, `ate_env_fleet_tasks_total`,
   `ate_env_fleet_release_failures_total`, `ate_env_fleet_faults_total`,
-  `ate_env_fleet_warm_replicas`, `ate_env_client_faults_total`,
+  `ate_env_fleet_ttl_late_renewals_total`,
+  `ate_env_fleet_ttl_lost_environments_total`, `ate_env_fleet_warm_replicas`,
+  `ate_env_client_faults_total`,
   `ate_env_client_{acquire,exec,suspend,warm_claim,release}_seconds`, the
   claim sub-phases `ate_env_client_{slot_wait,wire_claim,ready_to_first_command}_seconds`,
   `ate_env_client_ttfi_seconds` (time to first instruction: the ask for a
@@ -188,7 +190,7 @@ Labels carry a bounded vocabulary only:
 | `tier`, `category` | the 13 closed fault-tier pairs (`tier1_before_episode`, `tier2_policy`, `tier3_during_episode`) |
 | `operation` | the 14 classified `ate_env_client.<op>` span suffixes (`acquire`, `create_environment`, `get_environment`, `suspend_environment`, `set_environment_time_to_live`, `fork_environment`, `set_environment_egress_policy`, `get_environment_egress_policy`, `check_environment_egress`, `exec`, `read_file`, `write_file`, `shell`, `start_process`) |
 | `method`, `code` | registered gRPC full method names and status codes |
-| `atespace`, `state`, `outcome`, `exit_class` | as documented in [metrics.md](metrics.md) |
+| `atespace`, `state`, `outcome`, `exit_class` | as documented in [metrics.md](metrics.md); on `ate_env_fleet_ttl_lost_environments_total`, `state` is `held` or `pooled` |
 
 An environment id, actor id, run id, command line, file path or image tag never
 becomes a metric label or a span name. They go in span attributes, where a
@@ -244,7 +246,8 @@ fleet.report.write(os.environ["REPORT_DIR"])   # <strategy>_<n>tasks_<YYYYMMDD-H
     "target_rate": 0.02,
     "meets_target": true,
     "categories": []
-  }
+  },
+  "ttl": {"late_renewals": 0, "lost_held": 0, "lost_pooled": 0}
 }
 ```
 
