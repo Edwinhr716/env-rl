@@ -170,9 +170,9 @@ def validate_target_rate(target_rate: Any) -> float:
     if (
         isinstance(target_rate, bool)
         or not isinstance(target_rate, (int, float))
-        or not math.isfinite(target_rate)
         or target_rate <= 0.0
         or target_rate > 1.0
+        or not math.isfinite(target_rate)
     ):
         raise ValueError(
             f"target_rate must be a finite float in (0.0, 1.0], got {target_rate!r}"
@@ -313,10 +313,18 @@ def format_fault_detail(exc: BaseException, tier: str) -> str | None:
     name = _single_line(type(exc).__name__) or "BaseException"
     parts: list[str] = []
 
-    if isinstance(exc, SandboxStartError) and exc.reason in _ALLOWED_START_REASONS:
+    if (
+        isinstance(exc, SandboxStartError)
+        and isinstance(exc.reason, str)
+        and exc.reason in _ALLOWED_START_REASONS
+    ):
         parts.append(f"reason={exc.reason}")
 
-    if isinstance(exc, InfrastructureError) and exc.status in _ALLOWED_STATUS_VALUES:
+    if (
+        isinstance(exc, InfrastructureError)
+        and isinstance(exc.status, str)
+        and exc.status in _ALLOWED_STATUS_VALUES
+    ):
         parts.append(f"status={exc.status}")
 
     code_name = _rpc_code_name(exc)

@@ -1647,6 +1647,7 @@ def test_tier2_omits_example_err_and_tier13_uses_structured_fields_ac23():
     assert t3_wake == "SandboxStartError(status=grpc RpcError)"
     assert secret not in t3_wake
 
+    from ate_env_rl.errors import InfrastructureError
     from ate_env_rl.faults import format_fault_detail
 
     assert (
@@ -1656,6 +1657,25 @@ def test_tier2_omits_example_err_and_tier13_uses_structured_fields_ac23():
         )
         == "SandboxUnavailableError(status=grpc UNAVAILABLE)"
     )
+
+    # Non-string / unhashable reason and status values are ignored without raising TypeError.
+    bad_status_exc = InfrastructureError("m", status=["bad"])  # type: ignore[arg-type]
+    bad_reason_exc = SandboxStartError("m", reason=["bad"], status={"bad": 1})  # type: ignore[arg-type]
+    assert format_fault_detail(bad_status_exc, "tier3_during_episode") == "InfrastructureError"
+    assert format_fault_detail(bad_reason_exc, "tier3_during_episode") == "SandboxStartError"
+
+    obs = Observer(ObservabilityConfig(enable_metrics=False))
+    with obs.run("naive") as non_str_rep:
+        obs.task_done("mock", "fam", "error", 0.1, exc=bad_status_exc, phase="during_episode")
+        obs.task_done("mock", "fam", "error", 0.1, exc=bad_reason_exc, phase="during_episode")
+    non_str_cats = {
+        (c["tier"], c["category"]): c["example_err"]
+        for c in non_str_rep.to_dict()["fault_classification"]["categories"]
+    }
+    assert non_str_cats == {
+        ("tier3_during_episode", "other"): "InfrastructureError",
+        ("tier3_during_episode", "wake_resume_failure"): "SandboxStartError",
+    }
 
 
 async def test_release_errors_excluded_from_fault_tiers_ac23(monkeypatch):
@@ -1853,7 +1873,19 @@ def test_infra_fault_rate_and_target_boundary_ac24():
     assert fleet.report.to_dict()["fault_classification"]["target_rate"] == 0.05
 
     # Invalid target_rate values raise ValueError on both RunReport and ObservabilityConfig.
-    for bad in (0.0, -0.01, 1.0001, float("nan"), float("inf"), float("-inf"), True, False, "0.02"):
+    for bad in (
+        0.0,
+        -0.01,
+        1.0001,
+        10**400,
+        -(10**400),
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+        False,
+        "0.02",
+    ):
         with pytest.raises(ValueError):
             RunReport("naive", target_rate=bad)  # type: ignore[arg-type]
         with pytest.raises(ValidationError):
