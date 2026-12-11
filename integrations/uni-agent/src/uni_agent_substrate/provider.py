@@ -46,15 +46,29 @@ import logging
 import os
 import posixpath
 import random
+import re
 import shlex
 import time
 import uuid
 import weakref
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from ate_env_rl import Client, Env
-from ate_env_rl.errors import EnvError, FailedPreconditionError, NotFoundError, RpcError
+from ate_env_rl.errors import (
+    START_FAILURE_CRASHED,
+    EnvError,
+    FailedPreconditionError,
+    InfrastructureError,
+    InvalidArgumentError,
+    NotFoundError,
+    PermissionDeniedError,
+    ProcessExitedError,
+    RpcError,
+    SandboxStartError,
+    SandboxUnavailableError,
+)
+from ate_env_rl.runtime.substrate_env_client import guest_infra_error
 from ate_env_rl.types import EnvironmentStatus, Signal
 from uni_agent.sandbox.base import ExecResult, Sandbox, SandboxConfig
 from uni_agent.sandbox.registry import register_sandbox
@@ -124,6 +138,52 @@ def resolve_image(image: str, digests: dict[str, str]) -> str:
 _POOL_FULL_MARKER = "no worker has room"
 _SLOW_WAKE_MARKER = "did not answer within the wake budget"
 _BUSY_MARKER = "another operation is in progress"
+# Guest missing-file NotFoundError format from guest/filesystem/service.go.
+_MISSING_FILE_NOT_FOUND_RE = re.compile(r'^file "(?:[^"\\]|\\.)*" not found\Z')
+# Guest ReadFile and WriteFile filesystem INTERNAL formats from guest/filesystem/service.go.
+_GUEST_FS_INTERNAL_RE = re.compile(
+    r'^failed to (?:open file|read file|create parent directories for|'
+    r'create file|seek in file|write to file|close file) '
+    r'"(?:[^"\\]|\\.)*": '
+)
+# Guest Tracker.Start command-start failure formats from guest/process/tracker.go and service.go.
+_GUEST_PROCESS_START_INTERNAL_RE = re.compile(r"^starting process: ")
+_GUEST_PROCESS_CAP_RE = re.compile(r"^maximum concurrent processes limit reached \(")
+# Guest ReadFile and WriteFile permission/argument formats from guest/filesystem/service.go.
+_GUEST_FS_PERMISSION_DENIED_RE = re.compile(
+    r'^(?:access denied: path "(?:[^"\\]|\\.)*" is outside sandbox root directory '
+    r'"(?:[^"\\]|\\.)*"\Z|permission denied (?:reading|opening) "(?:[^"\\]|\\.)*")'
+)
+_GUEST_FS_INVALID_ARG_RE = re.compile(
+    r"^(?:file path cannot be empty|seek_offset cannot be negative|no file data received)\Z"
+)
+_CREATE_RETRYABLE_CODE_NAMES = frozenset(
+    {"NOT_FOUND", "UNAVAILABLE", "DEADLINE_EXCEEDED", "INTERNAL", "ABORTED"}
+)
+
+
+def _is_missing_file_not_found(exc: NotFoundError) -> bool:
+    """True when ``exc`` matches ``guest/filesystem/service.go`` missing-file ``NotFound``."""
+    return _MISSING_FILE_NOT_FOUND_RE.match(str(exc)) is not None
+
+
+def _raise_mapped_create_error(exc: EnvError, env_id: str) -> NoReturn:
+    """Classify a control-plane ``client.create`` failure without guest heuristics."""
+    if isinstance(exc, InfrastructureError):
+        if exc.sandbox_id is None:
+            exc.sandbox_id = env_id
+        raise exc
+    if isinstance(
+        exc, (NotFoundError, InvalidArgumentError, PermissionDeniedError, FailedPreconditionError)
+    ):
+        raise SandboxStartError(str(exc), sandbox_id=env_id, retryable=False) from exc
+    if isinstance(exc, RpcError):
+        code_name = getattr(exc.code, "name", None)
+        status = f"grpc {code_name}" if code_name else None
+        if code_name in _CREATE_RETRYABLE_CODE_NAMES:
+            raise SandboxUnavailableError(str(exc), sandbox_id=env_id, status=status) from exc
+        raise SandboxStartError(str(exc), sandbox_id=env_id, status=status, retryable=False) from exc
+    raise SandboxStartError(str(exc), sandbox_id=env_id, retryable=False) from exc
 
 
 def _is_pool_full(exc: BaseException) -> bool:
@@ -427,9 +487,16 @@ class AteEnvSandbox(Sandbox):
                 if self._env is None:
                     env_id = f"{self.actor_prefix}-{uuid.uuid4().hex[:12]}"
                     await self._registry("track", env_id, self.start_wait_s + 600.0)  # before create: never untracked
-                    self._env = await client.create(
-                        env_id, atespace=self.atespace, template_name=self.template, rootfs_image=rootfs
-                    )
+                    try:
+                        self._env = await client.create(
+                            env_id, atespace=self.atespace, template_name=self.template, rootfs_image=rootfs
+                        )
+                    except EnvError as exc:
+                        _raise_mapped_create_error(exc, env_id)
+                    except TimeoutError as exc:
+                        raise SandboxUnavailableError(
+                            f"environment {env_id} create timed out: {exc}", sandbox_id=env_id
+                        ) from exc
                     self.env_id = env_id
                 try:
                     # First command wakes the environment (cold images pay the template derivation and pull).
@@ -439,9 +506,19 @@ class AteEnvSandbox(Sandbox):
                             f"environment {self.env_id} did not become ready: exit {res.exit_code} {res.stderr[-300:]}"
                         )
                 except BaseException as exc:
-                    retryable = isinstance(exc, Exception) and _is_capacity_error(exc)
+                    retryable = (
+                        isinstance(exc, Exception)
+                        and _is_capacity_error(exc)
+                        and getattr(exc, "reason", None) != START_FAILURE_CRASHED
+                    )
                     if not retryable or time.monotonic() >= deadline:
+                        failed_env_id = self.env_id or ""
                         await self.stop()
+                        if isinstance(exc, TimeoutError):
+                            raise SandboxUnavailableError(
+                                f"environment {failed_env_id} readiness probe timed out: {exc}",
+                                sandbox_id=failed_env_id,
+                            ) from exc
                         raise
                     if _is_pool_full(exc):
                         await self.stop()  # unplaced: a fresh create queues for the next free booking
@@ -506,7 +583,83 @@ class AteEnvSandbox(Sandbox):
             raise RuntimeError("ate_env sandbox is not started")
         return self._env
 
+    def _raise_mapped_guest_error(
+        self,
+        exc: EnvError,
+        *,
+        file_op: bool = False,
+        allow_missing_file: bool = False,
+        allow_process_start_passthrough: bool = False,
+    ) -> NoReturn:
+        """Classify a guest-call ``EnvError`` while preserving live-guest rejections.
+
+        Precedence: ``ProcessExitedError``, guest missing-file ``NotFoundError``
+        (when ``allow_missing_file`` is True), guest filesystem ``INTERNAL`` /
+        ``PermissionDeniedError`` / ``InvalidArgumentError`` path rejections (when
+        ``file_op`` is True), guest process-start ``INTERNAL`` (``starting
+        process: ``) and process-cap ``RESOURCE_EXHAUSTED`` (when
+        ``allow_process_start_passthrough`` is True on command calls), and
+        finally ``guest_infra_error``.
+        """
+        if isinstance(exc, ProcessExitedError):
+            raise exc
+        if allow_missing_file and isinstance(exc, NotFoundError) and _is_missing_file_not_found(exc):
+            raise exc
+        code_name = getattr(exc.code, "name", "") if isinstance(exc, RpcError) else ""
+        if file_op:
+            if code_name == "INTERNAL" and _GUEST_FS_INTERNAL_RE.match(str(exc)):
+                raise exc
+            if isinstance(exc, PermissionDeniedError) and _GUEST_FS_PERMISSION_DENIED_RE.match(str(exc)):
+                raise exc
+            if isinstance(exc, InvalidArgumentError) and _GUEST_FS_INVALID_ARG_RE.match(str(exc)):
+                raise exc
+        elif allow_process_start_passthrough:
+            if code_name == "INTERNAL" and _GUEST_PROCESS_START_INTERNAL_RE.match(str(exc)):
+                raise exc
+            if code_name == "RESOURCE_EXHAUSTED" and _GUEST_PROCESS_CAP_RE.match(str(exc)):
+                raise exc
+        mapped = guest_infra_error(exc, self.env_id or "")
+        if mapped is exc:
+            raise exc
+        raise mapped from exc
+
     # ----- data plane -----
+
+    async def exec(
+        self,
+        argv: list[str],
+        *,
+        timeout: float | None = None,
+        workdir: str | None = None,
+        env: dict[str, str] | None = None,
+    ) -> ExecResult:
+        """Run ``argv`` once while letting ``InfrastructureError`` escape directly.
+
+        Overrides :meth:`uni_agent.sandbox.base.Sandbox.exec` (pinned uni-agent
+        revision ``174b040``): the base implementation catches ``Exception``,
+        converts ``TimeoutError`` to ``exit_code=-1``, and otherwise gates
+        re-raising on ``await self.is_alive()``, which would turn a crashed or
+        dead guest behind a ``RUNNING`` actor into ``exit_code=127``. Letting
+        ``InfrastructureError`` bypass ``is_alive()`` preserves lost-sandbox and
+        protocol faults while keeping base timeout and live-sandbox fallback
+        semantics for non-infrastructure errors.
+        """
+        try:
+            return await self._exec(
+                argv,
+                timeout=timeout,
+                workdir=workdir,
+                env=env,
+                allow_process_start_passthrough=True,
+            )
+        except InfrastructureError:
+            raise
+        except Exception as exc:
+            if isinstance(exc, TimeoutError):
+                return ExecResult(exit_code=-1, stdout="", stderr=f"exec timed out after {timeout}s: {exc}")
+            if not await self.is_alive():
+                raise
+            return ExecResult(exit_code=127, stdout="", stderr=str(exc))
 
     async def _exec(
         self,
@@ -515,6 +668,7 @@ class AteEnvSandbox(Sandbox):
         timeout: float | None = None,
         workdir: str | None = None,
         env: dict[str, str] | None = None,
+        allow_process_start_passthrough: bool = False,
     ) -> ExecResult:
         limit = float(timeout) if timeout else self.runtime_timeout
         for attempt in range(1, _START_RETRIES + 1):
@@ -523,10 +677,18 @@ class AteEnvSandbox(Sandbox):
                 break
             except RpcError as exc:
                 if attempt == _START_RETRIES or not _is_transient_route_error(exc):
-                    raise
+                    self._raise_mapped_guest_error(
+                        exc,
+                        allow_process_start_passthrough=allow_process_start_passthrough,
+                    )
                 logger.warning("ate_env start_process for %s did not get through (%s); retrying in %ds",
                                self.env_id, str(exc)[:160], 5 * attempt)
                 await asyncio.sleep(5.0 * attempt)
+            except EnvError as exc:
+                self._raise_mapped_guest_error(
+                    exc,
+                    allow_process_start_passthrough=allow_process_start_passthrough,
+                )
         deadline = time.monotonic() + limit + 5.0
         out, err = bytearray(), bytearray()
         exit_info = None
@@ -556,23 +718,31 @@ class AteEnvSandbox(Sandbox):
             except RpcError as exc:
                 retries += 1
                 if retries > _STREAM_RETRIES:
-                    raise
+                    self._raise_mapped_guest_error(exc)
                 logger.warning("ate_env output stream for %s interrupted (%s); re-attaching", self.env_id, exc)
                 await asyncio.sleep(min(2.0 * retries, 10.0))
+            except EnvError as exc:
+                self._raise_mapped_guest_error(exc)
         code = exit_info.exit_code
         if code == 137 and time.monotonic() >= deadline - 5.0 - 1.0:
             raise TimeoutError(f"command killed at its {limit:g}s timeout: {argv[:3]}")
         return ExecResult(exit_code=code, stdout=_text(out), stderr=_text(err))
 
     async def read_file(self, path: str) -> bytes:
-        return await self._require_env().read_file_bytes(path)
+        try:
+            return await self._require_env().read_file_bytes(path)
+        except EnvError as exc:
+            self._raise_mapped_guest_error(exc, file_op=True, allow_missing_file=True)
 
     async def write_file(self, path: str, content: bytes | str) -> None:
         data = content.encode("utf-8") if isinstance(content, str) else bytes(content)
         parent = posixpath.dirname(path)
         if parent and parent != "/":
             await self._exec(["mkdir", "-p", parent], timeout=30)   # awaited: write_file must not race the mkdir
-        await self._require_env().write_file(path, data)
+        try:
+            await self._require_env().write_file(path, data)
+        except EnvError as exc:
+            self._raise_mapped_guest_error(exc, file_op=True)
 
     async def upload_file(self, local_file: Path | str, remote_file: str) -> None:
         await self.write_file(remote_file, Path(local_file).read_bytes())
