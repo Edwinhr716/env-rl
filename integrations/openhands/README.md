@@ -180,8 +180,8 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
 | `image` | the base template's image (`debian:bookworm-slim` in section 3) | task image, `repo@sha256:…` | none (fixed in the SandboxTemplate) |
 | `atespace` | `ate-env` | atespace of the environment; the port proxy must list it in `--port-proxy-atespaces` | `namespace` |
 | `template_atespace` | the server default | atespace of `template` | none |
-| `api_url` | `127.0.0.1:7777` | ate-env-api, host:port or URL | `host` in `direct` mode |
-| `proxy_url` | `api_url` | port proxy base URL, when it differs | none |
+| `api_url` | `127.0.0.1:7777` | ate-env-api, host:port or URL; `https://` means TLS (see below) | `host` in `direct` mode |
+| `proxy_url` | `api_url` | port proxy base URL, when it differs; `https://` means TLS | none |
 | `api_token` | none | ate-env-api's bearer token: on gRPC calls, and in `X-Env-Authorization` on proxy requests, which ate-env-api removes before it forwards them | none |
 | `ws_capability_ttl` | `86400` | with `api_token`: seconds the port capability in `host` stays valid, at most `604500` (seven days less five minutes) | none |
 | `env_id` | generated | attach to this environment instead of creating one | none |
@@ -210,8 +210,48 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
   `pause()` and `resume()` keep the HTTP client open, thus a conversation that stays open across
   them can still send messages after `resume()`. The environment then does not stay suspended (see
   [Limits](#limits)).
+- TLS: `https://` in `api_url` means TLS for gRPC, and for the port proxy unless `proxy_url` is set;
+  `https://` in `proxy_url` means TLS for the port proxy. Both read `SUBSTRATE_ENV_TLS_CA_FILE`,
+  `SUBSTRATE_ENV_TLS_SERVER_NAME` and `SUBSTRATE_ENV_TLS_CLIENT_CERT`, as `ate_env_rl.Client` does,
+  thus the two endpoints share one CA and one name. The health wait, `alive` and the SDK's REST
+  client use them. Without the variables, an `https://` proxy URL verifies against Python's default
+  system roots instead of `httpx`'s `certifi` bundle, matching gRPC and the event WebSocket. Each new
+  client (`alive`, each health-wait poll, and the REST client after `reset_client()` or
+  `model_copy()`) reads the TLS files again. An open REST client keeps the certificates it opened
+  with until `reset_client()`, and the shared gRPC client (cached per `(api_url, api_token,
+  SUBSTRATE_ENV_TLS_*)`) keeps the files it opened with until `_runtime.close_all()` or process
+  exit. Each gRPC call looks up the shared client for the current `SUBSTRATE_ENV_TLS_*` values, so
+  changing them to an invalid configuration (or setting one on a plaintext `api_url`) while a
+  workspace is open causes later calls such as `cleanup()` to fail rather than reusing the old
+  channel. The SDK's event WebSocket does not read the variables (see [Limits](#limits)), so for a
+  `RemoteConversation` reach ate-env-api under a name its certificate holds. Over a port-forward to
+  a podcert deployment, write the servicedns trust bundle to `ca.pem` as in the
+  [top-level README](../../README.md), then:
+
+  ```bash
+  echo "127.0.0.1 ate-env-api.ate-env.svc" | sudo tee -a /etc/hosts
+  kubectl port-forward -n ate-env svc/ate-env-api 7777:7777 &
+  export SUBSTRATE_ENV_TLS_CA_FILE=$PWD/ca.pem
+  # For the event WebSocket: the system roots plus the cluster CA.
+  cat /etc/ssl/certs/ca-certificates.crt ca.pem > roots-and-cluster.pem
+  export SSL_CERT_FILE=$PWD/roots-and-cluster.pem
+  ```
+
+  ```python
+  AteEnvWorkspace(template="oh-agent-server", image=TASK_IMAGE,
+                  api_url="https://ate-env-api.ate-env.svc:7777",
+                  api_token=API_TOKEN, api_key=SESSION_KEY)
+  ```
+
+  `SUBSTRATE_ENV_TLS_SERVER_NAME=ate-env-api.ate-env.svc` with `https://127.0.0.1:7777` also works
+  for gRPC and REST, but a `RemoteConversation` then fails to open its event WebSocket. The
+  constructor fails with `ValueError` before the create on a TLS file that does not load, on one of
+  the variables with a plaintext `api_url` or `proxy_url`, and on `SUBSTRATE_ENV_TLS_CLIENT_CERT`
+  with `api_token` (ate-env-api refuses a request with both). A TLS handshake that a retry cannot
+  fix stops the health wait at once with `ConnectionError`.
 - `port_url(port)` is the proxy URL of another port in the same environment. A request to it from
-  outside the SDK adds `proxy_headers()` (empty without `api_token`).
+  outside the SDK adds `proxy_headers()` (empty without `api_token`), and over `https://` passes
+  `ate_env_rl.tls_context_from_env(ws.port_url(port))` as its TLS context.
 - `get_secrets()` returns `LookupSecret` references that the agent-server answers itself: each names
   `http://127.0.0.1:<server_port>/api/settings/secrets/<name>` and carries the session key only.
   Thus a lookup never goes through the port proxy, and `api_token` never enters the sandbox. The
@@ -528,6 +568,14 @@ changes to this package. They do not test those changes.
   messages. The capability needs an
   ate-env-api whose port proxy checks port capabilities; an older one answers the event WebSocket
   401.
+- Over TLS, the SDK opens the event WebSocket with `websockets.connect(ws_url)` and no TLS argument
+  (openhands-sdk 1.55.0), thus with Python's default context. It trusts the system roots, or the
+  bundle in `SSL_CERT_FILE`, and checks the URL's host. `SSL_CERT_FILE` applies to the whole
+  process, so point it at the system roots plus the cluster CA. A Python built by Nix reads
+  `NIX_SSL_CERT_FILE` before `SSL_CERT_FILE`, so set both there. `SUBSTRATE_ENV_TLS_SERVER_NAME` and
+  the client certificate do not reach the WebSocket. Without `api_token`, the WebSocket also has no
+  port capability, thus a `RemoteConversation` needs `api_token`, and with it no client
+  certificate.
 - With a live `RemoteConversation`, `pause()` does not keep the environment suspended: the suspend
   breaks the event WebSocket, the SDK reconnects after about a second, and the proxy wakes the
   environment for that request. Thus a paused environment with a live conversation is a running
