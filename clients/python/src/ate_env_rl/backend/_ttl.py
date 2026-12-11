@@ -74,6 +74,21 @@ def _running_on_loop(loop: asyncio.AbstractEventLoop) -> bool:
     return _current_running_loop() is loop
 
 
+def _safe_cancel_task(task: asyncio.Task[Any]) -> None:
+    if task.done():
+        return
+    if task.get_loop().is_closed():
+        return
+    try:
+        task.cancel()
+    except RuntimeError:
+        pass
+
+
+def _is_loop_shutting_down(loop: asyncio.AbstractEventLoop) -> bool:
+    return loop.is_closed() or bool(getattr(loop, "_executor_shutdown_called", False))
+
+
 def _validate_state(state: str) -> Literal["held", "pooled"]:
     if state not in ("held", "pooled"):
         raise ValueError(f"TTL state must be 'held' or 'pooled', got {state!r}")
@@ -156,6 +171,7 @@ class _TtlRenewalController:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._active_close_event: threading.Event | None = None
         self._active_close_runner: LoopRunner | None = None
+        self._injected_active_closes: int = 0
 
         # Leaf lock guarding cross-thread pending _call_on_loop / teardown futures
         # (keyed by target loop so closing one runner never resolves a replacement loop's futures).
@@ -219,8 +235,21 @@ class _TtlRenewalController:
         with self._runner_init_lock:
             with self._pending_calls_lock:
                 self._external_closing = False
-                if self._active_close_event is None:
+                if self._active_close_event is None and self._injected_active_closes == 0:
                     self._closing = False
+
+    def _enter_injected_close(self) -> None:
+        with self._runner_init_lock:
+            self._injected_active_closes += 1
+            with self._pending_calls_lock:
+                self._closing = True
+
+    def _exit_injected_close(self) -> None:
+        with self._runner_init_lock:
+            self._injected_active_closes = max(0, self._injected_active_closes - 1)
+            with self._pending_calls_lock:
+                if self._injected_active_closes == 0 and self._active_close_event is None:
+                    self._closing = self._external_closing
 
     def _ensure_owned_runner(self) -> LoopRunner | None:
         with self._runner_init_lock:
@@ -239,10 +268,45 @@ class _TtlRenewalController:
         self._fleet_backoff_until = 0.0
 
     def _is_fleet_backoff_active(self) -> bool:
+        threshold = min(self._max_inflight, len(self._entries))
         return (
-            len(self._failing_ids) >= 2
-            and self._fleet_consecutive_failures >= min(self._max_inflight, len(self._entries))
+            threshold >= 2
+            and len(self._failing_ids) >= threshold
+            and self._fleet_consecutive_failures >= threshold
         )
+
+    def _pick_outage_probe_on_loop(self) -> _RenewalEntry | None:
+        """Select one ready entry to probe while fleet outage backoff is active.
+
+        Prefers entries with the fewest consecutive failures (breaking ties by
+        earliest expiration deadline, next due time, and actor id) so permanently
+        broken actors cannot monopolize the single probe slot and starve healthy
+        environments after a transient outage.
+        """
+        valid: list[tuple[float, float, str, int]] = []
+        best_idx = -1
+        best_key: tuple[int, float, float, str] | None = None
+        best_entry: _RenewalEntry | None = None
+        for item in self._ready_heap:
+            deadline, due_at, aid, gen = item
+            entry = self._entries.get(aid)
+            if entry is None or entry.in_flight or entry.schedule_gen != gen:
+                continue
+            idx = len(valid)
+            valid.append(item)
+            key = (entry.consecutive_failures, deadline, due_at, aid)
+            if best_key is None or key < best_key:
+                best_key = key
+                best_idx = idx
+                best_entry = entry
+        if best_entry is None:
+            self._ready_heap.clear()
+            return None
+        valid[best_idx] = valid[-1]
+        valid.pop()
+        heapq.heapify(valid)
+        self._ready_heap = valid
+        return best_entry
 
     def _reset_failure_log_if_clear(self) -> None:
         if not self._failing_ids:
@@ -303,7 +367,7 @@ class _TtlRenewalController:
         self._pending_restart_timer = None
         if (
             self._loop is not loop
-            or loop.is_closed()
+            or _is_loop_shutting_down(loop)
             or not self._entries
             or self._closing
             or (self._task is not None and not self._task.done())
@@ -339,7 +403,7 @@ class _TtlRenewalController:
         if self._task is not task:
             return
         loop = task.get_loop()
-        if loop.is_closed() or not self._entries or self._closing:
+        if _is_loop_shutting_down(loop) or not self._entries or self._closing:
             self._task = None
             self._wake = None
             return
@@ -397,17 +461,28 @@ class _TtlRenewalController:
                 fleet_backoff_active = self._is_fleet_backoff_active()
                 effective_max_inflight = 1 if fleet_backoff_active else self._max_inflight
                 if not (fleet_backoff_active and now < self._fleet_backoff_until):
-                    while self._ready_heap and len(inflight) < effective_max_inflight:
-                        _deadline, _due_at, aid, gen = heapq.heappop(self._ready_heap)
-                        entry = self._entries.get(aid)
-                        if entry is None or entry.in_flight or entry.schedule_gen != gen:
-                            continue
-                        entry.in_flight = True
-                        t = loop.create_task(
-                            self._renew_one(client, entry, inflight, wake),
-                            name=f"ate-ttl-renew-{entry.actor_id}",
-                        )
-                        inflight[t] = entry
+                    if fleet_backoff_active:
+                        if len(inflight) < effective_max_inflight:
+                            entry = self._pick_outage_probe_on_loop()
+                            if entry is not None:
+                                entry.in_flight = True
+                                t = loop.create_task(
+                                    self._renew_one(client, entry, inflight, wake),
+                                    name=f"ate-ttl-renew-{entry.actor_id}",
+                                )
+                                inflight[t] = entry
+                    else:
+                        while self._ready_heap and len(inflight) < effective_max_inflight:
+                            _deadline, _due_at, aid, gen = heapq.heappop(self._ready_heap)
+                            entry = self._entries.get(aid)
+                            if entry is None or entry.in_flight or entry.schedule_gen != gen:
+                                continue
+                            entry.in_flight = True
+                            t = loop.create_task(
+                                self._renew_one(client, entry, inflight, wake),
+                                name=f"ate-ttl-renew-{entry.actor_id}",
+                            )
+                            inflight[t] = entry
 
                 if not self._entries:
                     break
@@ -927,12 +1002,7 @@ class _TtlRenewalController:
         self._cancelled_tasks.add(task)
         self._task = None
         self._wake = None
-        loop = self._loop
-        if loop is not None and not loop.is_closed():
-            try:
-                task.cancel()
-            except RuntimeError:
-                pass
+        _safe_cancel_task(task)
         return task
 
     def _remove_for_delete_on_loop(
@@ -1191,12 +1261,9 @@ class _TtlRenewalController:
             return
         self._cancel_restart_timer()
         old_task = self._task
-        if old_task is not None and not self._loop.is_closed():
+        if old_task is not None:
             self._cancelled_tasks.add(old_task)
-            try:
-                old_task.cancel()
-            except Exception:
-                pass
+            _safe_cancel_task(old_task)
         if self._entries and not self._closing:
             logger.error(
                 "TTL renewal event loop closed with %d environment(s) remaining, restarting renewal task on new loop",
@@ -1234,8 +1301,11 @@ class _TtlRenewalController:
         self._task = None
         self._wake = None
         if cancel_task and task is not None:
-            self._cancelled_tasks.add(task)
-            task.cancel()
+            if not task.get_loop().is_closed():
+                self._cancelled_tasks.add(task)
+                _safe_cancel_task(task)
+            else:
+                self._cancelled_tasks.discard(task)
         return task
 
     def _stop_runner_in_helper_thread(
@@ -1299,7 +1369,7 @@ class _TtlRenewalController:
                 self._active_close_event = None
                 self._active_close_runner = None
             with self._pending_calls_lock:
-                if self._active_close_event is None:
+                if self._active_close_event is None and self._injected_active_closes == 0:
                     self._closing = self._external_closing
         close_event.set()
 
@@ -1311,12 +1381,14 @@ class _TtlRenewalController:
         loop_stopped: bool = True,
         target_loop: asyncio.AbstractEventLoop | None = None,
     ) -> None:
-        self._reset_state_on_loop(cancel_task=cancel_task)
-        if clear_client:
-            self._client = None
-        self._resolve_pending_calls_on_close(
-            loop_stopped=loop_stopped, target_loop=target_loop
-        )
+        try:
+            self._reset_state_on_loop(cancel_task=cancel_task)
+            if clear_client:
+                self._client = None
+        finally:
+            self._resolve_pending_calls_on_close(
+                loop_stopped=loop_stopped, target_loop=target_loop
+            )
 
     async def close_async(self) -> None:
         """Stop renewal, clear tracked state, and shut down any owned runner/client.
@@ -1348,7 +1420,6 @@ class _TtlRenewalController:
                 finally:
                     self._stop_runner_in_helper_thread(runner, close_event)
             else:
-                helper_started = False
                 try:
                     coro = self._shutdown_on_loop(close_client=True)
                     try:
@@ -1361,39 +1432,31 @@ class _TtlRenewalController:
                     else:
                         await asyncio.wrap_future(cf_fut)
                 finally:
-                    try:
-                        await asyncio.to_thread(runner.stop)
-                    except BaseException:
-                        helper_started = True
-                        self._stop_runner_in_helper_thread(runner, close_event)
-                        raise
-                    finally:
-                        if not helper_started:
-                            try:
-                                self._resolve_pending_calls_on_close(
-                                    loop_stopped=True, target_loop=loop
-                                )
-                            finally:
-                                self._finish_owned_close(close_event)
+                    self._stop_runner_in_helper_thread(runner, close_event)
+                    await asyncio.to_thread(close_event.wait)
             return
 
-        loop = self._loop
-        if loop is None or loop.is_closed():
-            self._close_reset(cancel_task=False, target_loop=loop)
-            return
-        if _running_on_loop(loop):
-            await self._shutdown_on_loop(close_client=False)
-        elif loop.is_running():
-            coro = self._shutdown_on_loop(close_client=False)
-            try:
-                cf_fut = _run_coroutine_threadsafe(coro, loop)
-            except RuntimeError:
-                coro.close()
-                self._close_reset(cancel_task=True, target_loop=loop)
+        self._enter_injected_close()
+        try:
+            loop = self._loop
+            if loop is None or loop.is_closed():
+                self._close_reset(cancel_task=False, target_loop=loop)
                 return
-            await asyncio.wrap_future(cf_fut)
-        else:
-            self._close_reset(cancel_task=True, target_loop=loop)
+            if _running_on_loop(loop):
+                await self._shutdown_on_loop(close_client=False)
+            elif loop.is_running():
+                coro = self._shutdown_on_loop(close_client=False)
+                try:
+                    cf_fut = _run_coroutine_threadsafe(coro, loop)
+                except RuntimeError:
+                    coro.close()
+                    self._close_reset(cancel_task=True, target_loop=loop)
+                    return
+                await asyncio.wrap_future(cf_fut)
+            else:
+                self._close_reset(cancel_task=True, target_loop=loop)
+        finally:
+            self._exit_injected_close()
 
     def close_sync(self) -> None:
         """Synchronously stop renewal, clear tracked state, and shut down owned resources.
@@ -1473,36 +1536,40 @@ class _TtlRenewalController:
                         self._finish_owned_close(close_event)
             return
 
-        loop = self._loop
-        if loop is None or loop.is_closed():
-            self._close_reset(cancel_task=False, target_loop=loop)
-            return
-        if _running_on_loop(loop):
-            self._close_reset(cancel_task=True, loop_stopped=False, target_loop=loop)
-        elif loop.is_running():
-            coro = self._shutdown_on_loop(close_client=False)
-            try:
-                cf_fut = _run_coroutine_threadsafe(coro, loop)
-            except RuntimeError:
-                coro.close()
-                self._close_reset(cancel_task=True, target_loop=loop)
+        self._enter_injected_close()
+        try:
+            loop = self._loop
+            if loop is None or loop.is_closed():
+                self._close_reset(cancel_task=False, target_loop=loop)
                 return
-            try:
-                cf_fut.result(timeout=5.0)
-            except (concurrent.futures.TimeoutError, concurrent.futures.CancelledError) as exc:
-                logger.warning(
-                    "Timed out or cancelled waiting for injected loop TTL shutdown (%s); scheduling reset on loop",
-                    type(exc).__name__,
-                )
+            if _running_on_loop(loop):
+                self._close_reset(cancel_task=True, loop_stopped=False, target_loop=loop)
+            elif loop.is_running():
+                coro = self._shutdown_on_loop(close_client=False)
                 try:
-                    loop.call_soon_threadsafe(
-                        functools.partial(
-                            self._close_reset, cancel_task=True, target_loop=loop
-                        )
-                    )
+                    cf_fut = _run_coroutine_threadsafe(coro, loop)
                 except RuntimeError:
-                    self._resolve_pending_calls_on_close(
-                        loop_stopped=True, target_loop=loop
+                    coro.close()
+                    self._close_reset(cancel_task=True, target_loop=loop)
+                    return
+                try:
+                    cf_fut.result(timeout=5.0)
+                except (concurrent.futures.TimeoutError, concurrent.futures.CancelledError) as exc:
+                    logger.warning(
+                        "Timed out or cancelled waiting for injected loop TTL shutdown (%s); scheduling reset on loop",
+                        type(exc).__name__,
                     )
-        else:
-            self._close_reset(cancel_task=True, target_loop=loop)
+                    try:
+                        loop.call_soon_threadsafe(
+                            functools.partial(
+                                self._close_reset, cancel_task=True, target_loop=loop
+                            )
+                        )
+                    except RuntimeError:
+                        self._resolve_pending_calls_on_close(
+                            loop_stopped=True, target_loop=loop
+                        )
+            else:
+                self._close_reset(cancel_task=True, target_loop=loop)
+        finally:
+            self._exit_injected_close()

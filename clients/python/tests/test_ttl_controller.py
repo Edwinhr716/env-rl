@@ -1591,11 +1591,12 @@ async def test_ttl_controller_teardown_vs_close_preserves_fence() -> None:
 async def test_ttl_controller_closed_loop_runtime_error_closes_coroutines(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """FL-48: RuntimeError from run_coroutine_threadsafe closes coroutines without RuntimeWarning."""
+    """FL-48: RuntimeError from run_coroutine_threadsafe closes coroutines and handles closed-loop task cancel."""
     clock = _FakeClock(1000.0)
     ctrl, _, _ = _controller(clock, owns_client=False)
     runner = LoopRunner("ttl-rcts-err")
-    ctrl._loop = runner.loop
+    await asyncio.to_thread(runner.run, ctrl.track_async("live", 90.0, "held", run_id="r1"))
+    assert ctrl._task is not None
 
     def _boom_rcts(coro: Any, loop: asyncio.AbstractEventLoop) -> Any:
         raise RuntimeError("Event loop is closed")
@@ -1605,8 +1606,36 @@ async def test_ttl_controller_closed_loop_runtime_error_closes_coroutines(
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always", RuntimeWarning)
             await ctrl.remove_for_teardown_async(["x"], run_id="r1", teardown_gen=2)
+            pending_fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+            with ctrl._pending_calls_lock:
+                ctrl._pending_calls[pending_fut] = runner.loop
             await ctrl.close_async()
-            ctrl._loop = runner.loop
+            assert pending_fut.done() and pending_fut.result() is None
+
+            # Also verify _close_reset(cancel_task=True) when the task's loop is already closed.
+            def _make_closed_loop_ctrl() -> tuple[
+                _TtlRenewalController, asyncio.AbstractEventLoop
+            ]:
+                closed_loop = asyncio.new_event_loop()
+                ctrl2, _, _ = _controller(clock, owns_client=False)
+                closed_loop.run_until_complete(
+                    ctrl2.track_async("z1", 90.0, "held", run_id="r1")
+                )
+                assert ctrl2._task is not None
+                closed_loop.close()
+                return ctrl2, closed_loop
+
+            ctrl2, closed_loop = await asyncio.to_thread(_make_closed_loop_ctrl)
+            pending_fut2: concurrent.futures.Future[Any] = concurrent.futures.Future()
+            with ctrl2._pending_calls_lock:
+                ctrl2._pending_calls[pending_fut2] = closed_loop
+            ctrl2._close_reset(cancel_task=True, target_loop=closed_loop)
+            assert pending_fut2.done() and pending_fut2.result() is None
+            assert ctrl2._task is None
+
+            await asyncio.to_thread(
+                runner.run, ctrl.track_async("live2", 90.0, "held", run_id="r1")
+            )
             ctrl.close_sync()
             gc.collect()
         unawaited = [w for w in caught if "was never awaited" in str(w.message)]
@@ -1614,6 +1643,140 @@ async def test_ttl_controller_closed_loop_runtime_error_closes_coroutines(
     finally:
         ctrl._loop = None
         runner.stop()
+
+
+async def test_ttl_controller_isolated_failing_actors_do_not_starve_healthy_ones() -> None:
+    """FL-44, FL-46: isolated broken actors neither trigger fleet backoff nor monopolize outage probes."""
+    # Part 1: 2 permanently failing actors + 98 healthy actors (no server outage) never trigger
+    # fleet backoff and all 98 healthy actors renew normally.
+    clock = _FakeClock(1000.0)
+    ctrl, client, _ = _controller(clock, rng_seed=3)
+    try:
+        for i in range(2):
+            aid = f"bad-{i}"
+            client.always_fail[aid] = FailedPreconditionError("broken actor")
+            await ctrl.track_async(aid, 90.0, "held", run_id="r1", created_at=940.0)
+        for i in range(98):
+            await ctrl.track_async(f"ok-{i}", 90.0, "held", run_id="r1", created_at=1000.0)
+
+        for _ in range(90):
+            clock.advance(1.0)
+            await asyncio.sleep(0.002)
+            assert not ctrl._is_fleet_backoff_active()
+
+        renewed_healthy = {aid for aid, _, _ in client.calls if aid.startswith("ok-")}
+        assert len(renewed_healthy) == 98
+    finally:
+        await ctrl.close_async()
+
+    # Part 2: after a transient full outage activates fleet backoff, 2 permanently failing actors
+    # with earlier deadlines must not starve 98 healthy actors once the transient outage clears.
+    clock2 = _FakeClock(1000.0)
+    ctrl2, client2, _ = _controller(clock2, rng_seed=5)
+    try:
+        for i in range(2):
+            aid = f"bad-{i}"
+            client2.always_fail[aid] = FailedPreconditionError("broken actor")
+            await ctrl2.track_async(aid, 90.0, "held", run_id="r1", created_at=940.0)
+        for i in range(98):
+            aid = f"ok-{i}"
+            client2.always_fail[aid] = RuntimeError("transient outage")
+            await ctrl2.track_async(aid, 90.0, "held", run_id="r1", created_at=1000.0)
+
+        # Drive the transient outage until fleet backoff activates.
+        for _ in range(35):
+            clock2.advance(1.0)
+            await asyncio.sleep(0.002)
+            if ctrl2._is_fleet_backoff_active():
+                break
+        assert ctrl2._is_fleet_backoff_active()
+
+        # Clear the transient outage for healthy actors; bad-0 and bad-1 stay permanently broken.
+        for i in range(98):
+            client2.always_fail.pop(f"ok-{i}", None)
+
+        # Advance in 1 s steps: probe rotation must hit a healthy actor, clear fleet backoff,
+        # and renew all 98 healthy actors before any expires.
+        for _ in range(25):
+            clock2.advance(1.0)
+            await asyncio.sleep(0.003)
+            renewed_ok = {aid for aid, _, _ in client2.calls if aid.startswith("ok-")}
+            if len(renewed_ok) == 98 and not ctrl2._is_fleet_backoff_active():
+                break
+
+        renewed_ok = {aid for aid, _, _ in client2.calls if aid.startswith("ok-")}
+        assert len(renewed_ok) == 98
+        assert not ctrl2._is_fleet_backoff_active()
+    finally:
+        await ctrl2.close_async()
+
+
+async def test_ttl_controller_injected_close_async_blocks_concurrent_track(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """FL-48: standalone injected close_async sets _closing so concurrent track_async leaves no zombie task."""
+    caplog.set_level(logging.WARNING, logger="ate_env_rl.backend.substrate.ttl")
+    clock = _FakeClock(1000.0)
+    ctrl, client, _ = _controller(clock, owns_client=False)
+    client.gate = asyncio.Event()
+    client.started = asyncio.Event()
+    try:
+        await ctrl.track_async("active", 90.0, "held", run_id="r1")
+        clock.advance(30.0)
+        await asyncio.wait_for(client.started.wait(), timeout=2.0)
+
+        close_task = asyncio.create_task(ctrl.close_async())
+        await asyncio.sleep(0)
+        assert ctrl._closing is True
+        await ctrl.track_async("race-new", 90.0, "held", run_id="r2")
+        await asyncio.wait_for(close_task, timeout=2.0)
+
+        assert "race-new" not in ctrl._entries
+        assert ctrl._task is None
+        assert ctrl._closing is False
+        assert any("controller is closing" in r.message for r in caplog.records)
+    finally:
+        await ctrl.close_async()
+
+
+async def test_ttl_controller_cancelled_close_async_stops_runner_once() -> None:
+    """FL-48: cancelling close_async while waiting for runner.stop invokes runner.stop only once."""
+    clock = _FakeClock(1000.0)
+    ctrl, client, _ = _controller(clock, owns_client=True)
+    runner = ctrl._ensure_owned_runner()
+    assert runner is not None
+    stop_calls = 0
+    stop_entered = threading.Event()
+    release_stop = threading.Event()
+    orig_stop = runner.stop
+
+    def _counting_stop() -> None:
+        nonlocal stop_calls
+        stop_calls += 1
+        stop_entered.set()
+        release_stop.wait(timeout=5.0)
+        orig_stop()
+
+    runner.stop = _counting_stop  # type: ignore[method-assign]
+    try:
+        await ctrl.track_async("e1", 90.0, "held", run_id="r1")
+        _wait_until_sync(lambda: ctrl._client is not None)
+
+        close_task = asyncio.create_task(ctrl.close_async())
+        assert await asyncio.to_thread(stop_entered.wait, 5.0)
+        close_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await close_task
+
+        release_stop.set()
+        await asyncio.to_thread(runner._thread.join, 5.0)
+        assert not runner._thread.is_alive()
+        await _wait_until(lambda: not ctrl._closing)
+        assert stop_calls == 1
+        assert client.closed is True
+    finally:
+        release_stop.set()
+        await ctrl.close_async()
 
 
 async def test_ttl_controller_fleet_shared_outage_backoff_caps_rpc_rate() -> None:
@@ -1652,6 +1815,8 @@ def test_ttl_controller_injected_asyncio_run_exit_no_error_or_pending_task(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """FL-46, FL-49: asyncio.run() exit in injected mode logs no error and leaves no pending task."""
+    gc.collect()
+    caplog.clear()
     caplog.set_level(logging.ERROR)
     clock = _FakeClock(1000.0)
     ctrl, client, _ = _controller(clock, owns_client=False)
@@ -1671,6 +1836,31 @@ def test_ttl_controller_injected_asyncio_run_exit_no_error_or_pending_task(
     ]
     assert ttl_errors == []
     assert asyncio_pending == []
+
+    # Also verify asyncio.run() stays quiet when shutdown_default_executor() waits longer
+    # than _INJECTED_CANCEL_RESTART_DELAY_S (50 ms).
+    caplog.clear()
+    clock_slow = _FakeClock(1000.0)
+    ctrl_slow, _, _ = _controller(clock_slow, owns_client=False)
+
+    async def _step_slow_executor() -> None:
+        await ctrl_slow.track_async("x-slow", 90.0, "held", run_id="r1")
+        # Detached default-executor work forces shutdown_default_executor() to wait ~150 ms.
+        asyncio.get_running_loop().run_in_executor(None, time.sleep, 0.15)
+        await asyncio.sleep(0.01)
+
+    asyncio.run(_step_slow_executor())
+    gc.collect()
+    ttl_errors_slow = [
+        r
+        for r in caplog.records
+        if r.name == "ate_env_rl.backend.substrate.ttl" and r.levelno >= logging.ERROR
+    ]
+    asyncio_pending_slow = [
+        r for r in caplog.records if "Task was destroyed but it is pending" in r.message
+    ]
+    assert ttl_errors_slow == []
+    assert asyncio_pending_slow == []
 
     # Subsequent asyncio.run() recovers x1 onto loop 2 and logs the closed-loop error once.
     caplog.clear()
