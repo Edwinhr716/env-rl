@@ -703,13 +703,15 @@ and set `label_environments=True`:
   `127.0.0.1:7777`), `--atespace` (default `ate-env`), `--auth-token-file`
   (default `$SUBSTRATE_ENV_AUTH_TOKEN_FILE` or `$SUBSTRATE_ENV_AUTH_TOKEN`),
   and optional `--deadline-s` (without `--deadline-s`, cleanup jobs should set
-  their own timeout). Flag abbreviations are disabled:
+  their own timeout). Flag abbreviations are disabled; `--run-id` and
+  `--alive-run` require a DNS-1123 label, and `--owner` and `--alive-owner`
+  reject commas and whitespace (even though `FleetConfig.owner` accepts
+  arbitrary label values):
   - `ate-env-fleet reap --run-id <id> [--owner <owner>] [--dry-run] [--json]`
   - `ate-env-fleet reap-orphans (--alive-run <id> [--alive-run <id> ...] | --run-id <id> --alive-owner <owner> [--alive-owner <owner> ...]) [--min-age-s <sec>] [--dry-run] [--json]`
-    (`--alive-run` takes one DNS-1123 run id and `--alive-owner` takes one
-    owner id; repeat the flag once per id rather than comma-separating, and
-    watch stderr for warnings when an alive value matches no listed
-    environment)
+    (`--alive-run` and `--alive-owner` each take one id; repeat the flag once
+    per id rather than comma-separating, and watch stderr for warnings when an
+    alive value matches no listed environment)
   - `ate-env-fleet verify --run-id <id> [--owner <owner>] [--settle-s <sec>] [--json]`
   - `ate-env-fleet check --atespace <a>` (checks both `"labels"` on
     `GetServerInfo` and `ListEnvironments` permission independently)

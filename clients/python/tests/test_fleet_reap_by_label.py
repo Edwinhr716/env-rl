@@ -1121,15 +1121,17 @@ async def test_fl75_cli_reap_and_dry_run_exit_codes(fake_stack, tmp_path, monkey
     finally:
         fakes.environments.server_info_delay_s = 0.0
 
-    # SIGTERM in a real subprocess prints verify guidance and exits 143.
-    fakes.environments.server_info_delay_s = 5.0
-    before_sig_si = fakes.environments.server_info_calls
+    # SIGTERM during slow deletes cancels in-flight deletes, prints verify guidance, and exits 143.
+    for i in range(64):
+        fakes.environments.seed_env(f"sig-{i:03d}", labels={FLEET_RUN_ID_LABEL: "sig-run", FLEET_OWNER_LABEL: "o1"})
+    fakes.environments.delete_delay_s = 0.25
+    before_sig_del = len(fakes.environments.deleted_call_ids)
     sub_env = dict(os.environ)
     sub_env["ATE_ENV_API_TARGET"] = client.endpoint
     sub_env.pop("SUBSTRATE_ENV_AUTH_TOKEN", None)
     sub_env.pop("SUBSTRATE_ENV_AUTH_TOKEN_FILE", None)
     sig_proc = subprocess.Popen(
-        [sys.executable, "-m", "ate_env_rl.cli", "reap", "--run-id", "cli-r1"],
+        [sys.executable, "-m", "ate_env_rl.cli", "reap", "--run-id", "sig-run"],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -1137,18 +1139,44 @@ async def test_fl75_cli_reap_and_dry_run_exit_codes(fake_stack, tmp_path, monkey
     )
     try:
         deadline_wait = time.monotonic() + 5.0
-        while fakes.environments.server_info_calls == before_sig_si and time.monotonic() < deadline_wait:
+        while len(fakes.environments.deleted_call_ids) < before_sig_del + 16 and time.monotonic() < deadline_wait:
             await asyncio.sleep(0.02)
-        assert fakes.environments.server_info_calls > before_sig_si
+        assert len(fakes.environments.deleted_call_ids) >= before_sig_del + 16
         sig_proc.terminate()
-        _, sig_err = await asyncio.to_thread(sig_proc.communicate, 5.0)
+        sig_out, sig_err = await asyncio.to_thread(sig_proc.communicate, 5.0)
         assert sig_proc.returncode == 143
+        assert sig_out == ""
         assert "verify" in sig_err
+        assert "Traceback" not in sig_err
+        remaining_sig = [eid for (sp, eid) in fakes.environments.environments if sp == "ate-env" and eid.startswith("sig-")]
+        assert len(remaining_sig) > 0
     finally:
         if sig_proc.poll() is None:
             sig_proc.kill()
             sig_proc.wait()
-        fakes.environments.server_info_delay_s = 0.0
+        fakes.environments.delete_delay_s = 0.0
+        for i in range(64):
+            fakes.environments.environments.pop(("ate-env", f"sig-{i:03d}"), None)
+
+    # main() restores any prior SIGTERM handler on the main thread.
+    restore_code = (
+        "import signal, sys\n"
+        "from ate_env_rl.cli import main\n"
+        "sentinel = lambda s, f: None\n"
+        "signal.signal(signal.SIGTERM, sentinel)\n"
+        "rc = main(['reap', '--endpoint', sys.argv[1], '--run-id', 'cli-r1', '--dry-run'])\n"
+        "assert rc == 0, rc\n"
+        "assert signal.getsignal(signal.SIGTERM) is sentinel, signal.getsignal(signal.SIGTERM)\n"
+    )
+    restore_proc = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", restore_code, client.endpoint],
+        capture_output=True,
+        text=True,
+        env=sub_env,
+        check=False,
+    )
+    assert restore_proc.returncode == 0, restore_proc.stderr
 
     # KeyboardInterrupt prints guidance to run verify and exits 130.
     async def _raise_kb(*_a, **_kw):
