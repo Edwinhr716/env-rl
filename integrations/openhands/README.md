@@ -267,7 +267,10 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
   proxy refused the port or the id), and 404 when the environment no longer exists. While it
   retries, it also reads the environment's state over gRPC, at most once every 5 s (plus once more
   before timing out), and stops on CRASHED (`SandboxStartError` with `reason == "crashed"`),
-  DELETING (`SandboxUnavailableError`), or a deleted environment (`SandboxUnavailableError`).
+  DELETING (`SandboxUnavailableError`), or a deleted environment (`SandboxUnavailableError`). A
+  refused or reset connection during the health wait is retried and ends as `RuntimeError` if the
+  deadline passes (unlike on `workspace.client`, where it raises `SandboxUnavailableError`
+  immediately).
   The Substrate router holds each request while the environment wakes, up to about 10 s; a longer
   wake gets 503 with `Retry-After` and `X-Env-State` from the port proxy, and the wait retries it.
   Thus, after `pause()`, call `resume()` before other requests. A direct call while the wake takes longer than about 10 s, usually only the first wake
@@ -280,9 +283,10 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
   (`X-Env-State: DELETING`, control-plane state `DELETING` or `NotFound`, or a peer transport drop
   such as `httpx.NetworkError` or `httpx.RemoteProtocolError`) raises `SandboxUnavailableError`
   (`retryable=True`). Ambiguous proxy responses (`text/plain` `404`, `502`, `503`, `504`, or an
-  empty-body `500`) read the control-plane state; when a read fails or returns a non-final state
-  (`RUNNING` or waking), further control-plane reads are throttled to at most once per
-  `STATE_CHECK_INTERVAL` (5 s) so repeated ambiguous responses inside that window pass through
+  empty-body `500`) read the control-plane state, sharing one in-flight read across concurrent
+  callers and caching confirmed final states on the transport; when a read fails or returns a
+  non-final state (`RUNNING` or waking), further control-plane reads are throttled to at most once
+  per `STATE_CHECK_INTERVAL` (5 s) so repeated ambiguous responses inside that window pass through
   without blocking. All workspace methods propagate lost-sandbox errors (`execute_command`,
   `file_upload`, `file_download`, `_get_secret_value`, `_call_skills_api`, and `_check_versions`
   included). `RemoteConversation.run()` surfaces them as `ConversationRunError.__cause__`, and other

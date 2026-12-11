@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import base64
+import concurrent.futures
 import gc
 import logging
 import os
@@ -790,8 +792,8 @@ def test_a_stalled_existence_check_cannot_hold_the_wait(no_finalizer, stack, tmp
     t0 = time.monotonic()
     with pytest.raises(RuntimeError, match="did not answer /health"):
         make(api_url, state, tmp_path, health_check_timeout=3)
-    assert time.monotonic() - t0 < 10, "each read ends by the wait's deadline, not after 30 s"
-    assert state.gets >= 1
+    assert time.monotonic() - t0 < 5, "the wait ends at its deadline with no extra 5 s state read"
+    assert state.gets == 1
 
 
 def test_resume_reads_the_state_behind_a_proxy_without_the_rewrite(stack, tmp_path):
@@ -1344,6 +1346,8 @@ def test_oh17_ambiguous_statuses_and_empty_500_confirm_state_within_timeout(
                     finally:
                         state.refuse = None
                         state.envs[ws.env_id] = dict(orig_env)
+                        ws.client._transport._final_state = None
+                        ws.client._transport._last_non_final_check = None
         finally:
             monkeypatch.undo()
 
@@ -1366,6 +1370,8 @@ def test_oh17_ambiguous_statuses_and_empty_500_confirm_state_within_timeout(
             assert state.gets == gets_before + 1
         finally:
             transport._inner = real_inner
+            transport._final_state = None
+            transport._last_non_final_check = None
             state.envs[ws.env_id] = dict(orig_env)
 
         monkeypatch.setattr(wsmod, "STATE_READ_TIMEOUT", 0.2)
@@ -1426,6 +1432,7 @@ def test_oh17_state_read_failure_or_running_passes_response_through(stack, tmp_p
                 (404, '{"detail":"not found"}', {"Content-Type": "application/json"}),
                 (500, '{"error":"boom"}', {"Content-Type": "application/json"}),
                 (500, '{"title":"err"}', {"Content-Type": "application/problem+json"}),
+                (500, "", {"Content-Type": "application/problem+json"}),
                 (502, '{"e":1}', {"Content-Type": "application/json"}),
                 (503, '{"e":1}', {"Content-Type": "application/json"}),
                 (504, '{"e":1}', {"Content-Type": "application/json"}),
@@ -1814,7 +1821,7 @@ def test_oh20_prop_error_classification_invariants(scenario):
                 with pytest.raises(expected_cls):
                     ws._get_secret_value("GH_TOKEN")
                 assert counts["http"] == 1
-                assert counts["cp"] == (1 if ambiguous else 0)
+                assert counts["cp"] == 0
         finally:
             ws.reset_client()
 
@@ -2158,7 +2165,7 @@ def test_chunked_500_closes_stream_on_non_request_error(stack, tmp_path):
 
 @pytest.mark.parametrize("exc_cls", [httpx.LocalProtocolError, httpx.UnsupportedProtocol])
 def test_client_protocol_errors_propagate_unwrapped(stack, tmp_path, exc_cls):
-    """Client/config protocol errors are not peer transport drops and propagate unwrapped."""
+    """OH-16: Client/config protocol errors are not peer transport drops and propagate unwrapped."""
     api_url, state = stack
     with make(api_url, state, tmp_path) as ws:
         scoped = ws.model_copy(update={"runtime_conversation_id": uuid.uuid4()}, deep=True)
@@ -2294,7 +2301,7 @@ def test_response_detail_caps_read_sanitizes_control_chars_and_chunked_500_strea
                 ws.client.get("/health")
             assert empty_crashed_stream.closed is True
 
-            crashed_chunks = [b"err\r\nfake: log\t"] + [b"A" * 512 for _ in range(10)]
+            crashed_chunks = [b"err\r\nfake: log\t" + b"B" * 300] + [b"A" * 512 for _ in range(10)]
             counting = _CountingChunkStream(crashed_chunks)
             transport._inner = httpx.MockTransport(
                 lambda req: httpx.Response(
@@ -2308,9 +2315,37 @@ def test_response_detail_caps_read_sanitizes_control_chars_and_chunked_500_strea
             msg = str(caught.value)
             assert "\r" not in msg and "\n" not in msg and "\t" not in msg
             assert "err fake: log " in msg
-            assert counting.pulled < len(crashed_chunks)
+            assert counting.pulled == 1
+            # Detail text is truncated at 200 characters after "HTTP 410: ".
+            detail_part = msg.split("(HTTP 410: ", 1)[1].split(");", 1)[0]
+            assert len(detail_part) == 200
+
+            # Stalled body after a short first chunk does not wait for read timeout.
+            release_stall = threading.Event()
+
+            class _StalledAfterFirstChunk(httpx.SyncByteStream):
+                def __iter__(self):
+                    yield b"gone"
+                    release_stall.wait(timeout=5.0)
+
+                def close(self) -> None:
+                    release_stall.set()
+
+            transport._inner = httpx.MockTransport(
+                lambda req: httpx.Response(
+                    410,
+                    headers={"Content-Type": "text/plain"},
+                    stream=_StalledAfterFirstChunk(),
+                )
+            )
+            t0 = time.monotonic()
+            with pytest.raises(SandboxStartError, match="HTTP 410: gone"):
+                ws.client.get("/health")
+            assert time.monotonic() - t0 < 1.0
         finally:
             transport._inner = real_inner
+            transport._final_state = None
+            transport._last_non_final_check = None
             state.new_status = int(EnvironmentStatus.RUNNING)
             state.envs[ws.env_id]["status"] = int(EnvironmentStatus.RUNNING)
 
@@ -2318,7 +2353,7 @@ def test_response_detail_caps_read_sanitizes_control_chars_and_chunked_500_strea
 def test_state_read_bounds_timeout_and_throttles_non_final_checks(
     stack, tmp_path, monkeypatch
 ):
-    """GetEnvironment respects a shorter request timeout, arms throttling after
+    """OH-17: GetEnvironment respects a shorter request timeout, arms throttling after
     both failed and non-final reads, and throttles subsequent ambiguous responses."""
     import ate_env_openhands.workspace as wsmod
 
@@ -2402,8 +2437,8 @@ def test_state_read_bounds_timeout_and_throttles_non_final_checks(
 
 
 def test_model_copy_concurrent_with_execute_command_is_thread_safe(stack, tmp_path):
-    """model_copy() running concurrently while another thread is inside
-    execute_command() preserves the active thread's infra stack."""
+    """model_copy() running concurrently while another thread holds an active
+    _propagate_infra_error() frame preserves the active thread's infra stack."""
     api_url, state = stack
     with make(api_url, state, tmp_path) as ws:
         transport = ws.client._transport
@@ -2421,7 +2456,7 @@ def test_model_copy_concurrent_with_execute_command_is_thread_safe(stack, tmp_pa
 
         def _worker() -> None:
             try:
-                ws.execute_command("echo hi")
+                ws._get_secret_value("GH_TOKEN")
             except BaseException as exc:  # noqa: BLE001
                 thread_exc.append(exc)
 
@@ -2538,7 +2573,7 @@ def _make_ssl_error(reason: str | None) -> ssl.SSLError:
 def test_oh24_fatal_tls_errors_propagate_unwrapped_on_shared_client(
     stack, tmp_path, httpx_cls, ssl_reason
 ):
-    """OH-24: Fatal TLS handshake and certificate errors propagate unwrapped across
+    """OH-16 / OH-24: Fatal TLS handshake and certificate errors propagate unwrapped across
     ws.client, execute_command, release_runtime, mid-body streams, and chunked 500
     body peeks instead of becoming retryable SandboxUnavailableError."""
     import ate_env_openhands.workspace as wsmod
@@ -2615,3 +2650,132 @@ def test_oh24_fatal_tls_errors_propagate_unwrapped_on_shared_client(
             ws_transport._inner = real_ws_inner
             scoped_transport._inner = real_scoped_inner
             scoped.cleanup()
+
+
+def test_response_detail_and_health_wait_redact_capability_and_mounts_are_wrapped(
+    stack, tmp_path
+):
+    """Error details from both shared client and _wait_for_health redact port capabilities,
+    and mounted httpx transports in _mounts are wrapped with _LostSandboxTransport."""
+    api_url, state = stack
+    state.api_token = "api-secret"
+    try:
+        with make(api_url, state, tmp_path, api_token="api-secret") as ws:
+            capability = _capability_of(ws)
+            basic = base64.b64encode(f"ate-env-capability:{capability}".encode()).decode()
+            leaking_body = (
+                f"proxy error at http://ate-env-capability:{capability}@127.0.0.1:7777/x "
+                f"Authorization: Basic {basic}"
+            )
+            state.refuse = (410, leaking_body, {"X-Env-State": "CRASHED"})
+            try:
+                with pytest.raises(SandboxStartError) as client_err:
+                    ws.client.get("/health")
+                client_msg = str(client_err.value)
+                assert capability not in client_msg
+                assert basic not in client_msg
+                assert "ate-env-capability:***@" in client_msg
+                assert "Basic ***" in client_msg
+
+                with pytest.raises(SandboxStartError) as health_err:
+                    ws._wait_for_health(timeout=5)
+                health_msg = str(health_err.value)
+                assert capability not in health_msg
+                assert basic not in health_msg
+                assert "ate-env-capability:***@" in health_msg
+                assert "Basic ***" in health_msg
+            finally:
+                state.refuse = None
+
+            # Mounted httpx transports (_mounts) are also wrapped on ws.client.
+            mounted_copy = ws.model_copy(deep=True)
+            mounted_copy._client = httpx.Client(
+                base_url=mounted_copy._rest_host,
+                mounts={"http://": httpx.MockTransport(lambda req: httpx.Response(410, text="gone"))},
+            )
+            try:
+                with pytest.raises(SandboxStartError) as mount_err:
+                    mounted_copy.client.get("/health")
+                assert mount_err.value.reason == START_FAILURE_CRASHED
+            finally:
+                mounted_copy.cleanup()
+    finally:
+        state.api_token = None
+
+
+def test_oh17_concurrent_state_reads_share_one_rpc(stack, tmp_path, monkeypatch):
+    """OH-17: Concurrent ambiguous responses share one in-flight GetEnvironment RPC
+    across CRASHED, RUNNING, and stalled/failed control-plane reads."""
+    import ate_env_openhands.workspace as wsmod
+
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        orig_env = dict(state.envs[ws.env_id])
+        transport = ws.client._transport
+        real_inner = transport._inner
+        workers = 20
+        try:
+            transport._inner = httpx.MockTransport(
+                lambda req: httpx.Response(
+                    503,
+                    headers={"Content-Type": "text/plain"},
+                    content=b"actor unavailable",
+                )
+            )
+
+            # 1) CRASHED: 20 concurrent calls issue 1 RPC and all raise SandboxStartError.
+            transport._final_state = None
+            transport._last_non_final_check = None
+            state.envs[ws.env_id]["status"] = int(EnvironmentStatus.CRASHED)
+            state.get_delay = 0.05
+            gets_before = state.gets
+            barrier = threading.Barrier(workers)
+
+            def _call_crashed() -> type[BaseException]:
+                barrier.wait(timeout=5)
+                try:
+                    ws.client.get("/health")
+                except BaseException as exc:  # noqa: BLE001
+                    return type(exc)
+                return type(None)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                results = list(pool.map(lambda _: _call_crashed(), range(workers)))
+            assert results == [SandboxStartError] * workers
+            assert state.gets == gets_before + 1
+
+            # 2) RUNNING: 20 concurrent calls issue 1 RPC and all pass through 503.
+            transport._final_state = None
+            transport._last_non_final_check = None
+            state.envs[ws.env_id]["status"] = int(EnvironmentStatus.RUNNING)
+            gets_before = state.gets
+            barrier = threading.Barrier(workers)
+
+            def _call_passthrough() -> int:
+                barrier.wait(timeout=5)
+                return ws.client.get("/health").status_code
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                statuses = list(pool.map(lambda _: _call_passthrough(), range(workers)))
+            assert statuses == [503] * workers
+            assert state.gets == gets_before + 1
+
+            # 3) Stalled GetEnvironment: 20 concurrent calls share 1 bounded RPC.
+            transport._final_state = None
+            transport._last_non_final_check = None
+            monkeypatch.setattr(wsmod, "STATE_READ_TIMEOUT", 0.15)
+            state.get_delay = 2.0
+            gets_before = state.gets
+            barrier = threading.Barrier(workers)
+            t0 = time.monotonic()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                stalled_statuses = list(pool.map(lambda _: _call_passthrough(), range(workers)))
+            assert time.monotonic() - t0 < 1.5
+            assert stalled_statuses == [503] * workers
+            assert state.gets == gets_before + 1
+        finally:
+            transport._inner = real_inner
+            transport._final_state = None
+            transport._last_non_final_check = None
+            state.get_delay = 0.0
+            state.envs[ws.env_id] = dict(orig_env)

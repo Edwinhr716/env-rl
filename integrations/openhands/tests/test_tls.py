@@ -362,7 +362,7 @@ def test_oh22_rest_client_matches_the_sdk_client(stack, tmp_path):
 def test_oh24_fatal_tls_error_on_shared_client_is_not_misclassified(
     agent_server, pki, tls_env, tmp_path, monkeypatch
 ):
-    """OH-24: fatal TLS verification and mTLS client-certificate alerts on ws.client,
+    """OH-16 / OH-24: fatal TLS verification and mTLS client-certificate alerts on ws.client,
     execute_command, and release_runtime propagate as non-infrastructure TLS errors."""
     import ate_env_openhands.workspace as wsmod
 
