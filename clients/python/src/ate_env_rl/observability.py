@@ -678,7 +678,8 @@ class Observer:
         ``ValueError`` before modifying any counter or report field.
         """
         if status != "ok" and exc is not None:
-            classify_fault(exc, phase)  # type: ignore[arg-type]
+            fault = classify_fault(exc, phase)  # type: ignore[arg-type]
+            format_fault_detail(exc, fault[0])
         seconds = max(0.0, seconds)
         if self.metrics:
             self._task_latency.labels(

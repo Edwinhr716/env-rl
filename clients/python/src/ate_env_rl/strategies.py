@@ -91,14 +91,25 @@ def process_parallel(
                         )
         finally:
             current_slot_wait_s.reset(slot_token)
-            obs.task_done(
-                backend,
-                family,
-                status,
-                time.monotonic() - start,
-                exc=task_exc,
-                phase=task_phase,
-            )
+            dur = time.monotonic() - start
+            try:
+                obs.task_done(
+                    backend,
+                    family,
+                    status,
+                    dur,
+                    exc=task_exc,
+                    phase=task_phase,
+                )
+            except Exception as obs_err:
+                if task_exc is None:
+                    raise
+                logger.warning(
+                    "Failed to classify fault for task %s; recording unclassified: %s",
+                    task.id,
+                    obs_err,
+                )
+                obs.task_done(backend, family, status, dur)
 
     if concurrency <= 1:
         for i, t in enumerate(tasks):

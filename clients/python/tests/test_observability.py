@@ -1443,6 +1443,51 @@ async def test_run_report_fault_classification_additive_ac23(monkeypatch):
             ("tier1_before_episode", expected_cat, 1)
         ]
 
+    # Classifier failure in fleet finally falls back to recording the task unclassified
+    # without clobbering the task error or dropping sibling results (sync and async).
+    def broken_classify(exc, phase):
+        raise RuntimeError("classifier exploded")
+
+    monkeypatch.setattr(observability, "classify_fault", broken_classify)
+
+    def _one_ok_one_err(task, handle):
+        if task.id == "err":
+            raise ValueError("task boom")
+        return "ok"
+
+    fallback_tasks = [Task(id="ok", image="img"), Task(id="err", image="img")]
+    sync_fb = SandboxFleet(
+        FleetConfig(
+            backend="mock",
+            strategy="none",
+            observability=ObservabilityConfig(enable_metrics=False),
+        )
+    )
+    sync_fb.load_tasks(fallback_tasks)
+    sync_fb_res = sync_fb.run(_one_ok_one_err, concurrency=2)
+    assert sync_fb_res[0] == "ok"
+    assert isinstance(sync_fb_res[1], ValueError) and str(sync_fb_res[1]) == "task boom"
+    sfd = sync_fb.report.to_dict()
+    assert (sfd["tasks_ok"], sfd["tasks_err"]) == (1, 1)
+    assert sfd["fault_classification"]["all_rollouts"] == 2
+    assert sfd["fault_classification"]["categories"] == []
+
+    async_fb = AsyncSandboxFleet(
+        FleetConfig(
+            backend="mock",
+            strategy="none",
+            observability=ObservabilityConfig(enable_metrics=False),
+        )
+    )
+    async_fb.load_tasks(fallback_tasks)
+    async_fb_res = await async_fb.run(_one_ok_one_err, concurrency=2)
+    assert async_fb_res[0] == "ok"
+    assert isinstance(async_fb_res[1], ValueError) and str(async_fb_res[1]) == "task boom"
+    afd = async_fb.report.to_dict()
+    assert (afd["tasks_ok"], afd["tasks_err"]) == (1, 1)
+    assert afd["fault_classification"]["all_rollouts"] == 2
+    assert afd["fault_classification"]["categories"] == []
+
 
 def test_run_report_direct_caller_fault_tiers_ac23():
     """AC-23.3: direct Observer.task_done and RunReport.add_task populate fault_classification."""
@@ -1658,22 +1703,38 @@ def test_tier2_omits_example_err_and_tier13_uses_structured_fields_ac23():
         == "SandboxUnavailableError(status=grpc UNAVAILABLE)"
     )
 
-    # Non-string / unhashable reason and status values are ignored without raising TypeError.
+    # Non-string, unhashable, and str-subclass reason/status values are ignored safely.
+    class _UnhashableStr(str):
+        __hash__ = None  # type: ignore[assignment]
+
+    class _CustomFormatStr(str):
+        def __format__(self, spec: str) -> str:
+            return f"CUSTOM_FORMAT_{secret}"
+
     bad_status_exc = InfrastructureError("m", status=["bad"])  # type: ignore[arg-type]
     bad_reason_exc = SandboxStartError("m", reason=["bad"], status={"bad": 1})  # type: ignore[arg-type]
+    unhashable_str_exc = InfrastructureError("m", status=_UnhashableStr("grpc UNAVAILABLE"))
+    custom_fmt_status_exc = InfrastructureError("m", status=_CustomFormatStr("grpc UNAVAILABLE"))
+    custom_fmt_reason_exc = SandboxStartError("m", reason=_CustomFormatStr(START_FAILURE_CRASHED))
     assert format_fault_detail(bad_status_exc, "tier3_during_episode") == "InfrastructureError"
     assert format_fault_detail(bad_reason_exc, "tier3_during_episode") == "SandboxStartError"
+    assert format_fault_detail(unhashable_str_exc, "tier3_during_episode") == "InfrastructureError"
+    assert format_fault_detail(custom_fmt_status_exc, "tier3_during_episode") == "InfrastructureError"
+    assert format_fault_detail(custom_fmt_reason_exc, "tier3_during_episode") == "SandboxStartError"
 
     obs = Observer(ObservabilityConfig(enable_metrics=False))
     with obs.run("naive") as non_str_rep:
         obs.task_done("mock", "fam", "error", 0.1, exc=bad_status_exc, phase="during_episode")
         obs.task_done("mock", "fam", "error", 0.1, exc=bad_reason_exc, phase="during_episode")
+        obs.task_done("mock", "fam", "error", 0.1, exc=unhashable_str_exc, phase="during_episode")
+        obs.task_done("mock", "fam", "error", 0.1, exc=custom_fmt_reason_exc, phase="during_episode")
     non_str_cats = {
         (c["tier"], c["category"]): c["example_err"]
         for c in non_str_rep.to_dict()["fault_classification"]["categories"]
     }
     assert non_str_cats == {
         ("tier3_during_episode", "other"): "InfrastructureError",
+        ("tier3_during_episode", "sandbox_crash"): "SandboxStartError",
         ("tier3_during_episode", "wake_resume_failure"): "SandboxStartError",
     }
 
@@ -1769,6 +1830,27 @@ async def test_release_errors_excluded_from_fault_tiers_ac23(monkeypatch):
     assert (cd["tasks_ok"], cd["tasks_err"], cd["release_errors"]) == (1, 0, 0)
     cfc = cd["fault_classification"]
     assert (cfc["all_rollouts"], cfc["infra_dropped"], cfc["categories"]) == (1, 0, [])
+
+    # Sync BaseException (KeyboardInterrupt) during release also propagates with release_errors=0.
+    kb_fleet = SandboxFleet(
+        FleetConfig(
+            backend="mock",
+            strategy="none",
+            observability=ObservabilityConfig(enable_metrics=False),
+        )
+    )
+    kb_fleet.load_tasks([Task(id="ok-task", image="img")])
+
+    def interrupting_sync_release(handle):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(kb_fleet, "release", interrupting_sync_release)
+    with pytest.raises(KeyboardInterrupt):
+        kb_fleet.run(lambda task, handle: "good", concurrency=1)
+    kd = kb_fleet.report.to_dict()
+    assert (kd["tasks_ok"], kd["tasks_err"], kd["release_errors"]) == (1, 0, 0)
+    kfc = kd["fault_classification"]
+    assert (kfc["all_rollouts"], kfc["infra_dropped"], kfc["categories"]) == (1, 0, [])
 
 
 def test_fault_names_match_go_report_schema_ac23():

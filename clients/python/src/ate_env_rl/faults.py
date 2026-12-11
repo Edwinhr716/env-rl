@@ -158,7 +158,7 @@ __all__ = [
 
 def validate_fault_phase(phase: Any) -> str:
     """Validate that ``phase`` is ``"before_episode"`` or ``"during_episode"``."""
-    if not isinstance(phase, str) or phase not in VALID_FAULT_PHASES:
+    if type(phase) is not str or phase not in VALID_FAULT_PHASES:
         raise ValueError(
             f"phase must be one of {sorted(VALID_FAULT_PHASES)}, got {phase!r}"
         )
@@ -315,14 +315,14 @@ def format_fault_detail(exc: BaseException, tier: str) -> str | None:
 
     if (
         isinstance(exc, SandboxStartError)
-        and isinstance(exc.reason, str)
+        and type(exc.reason) is str
         and exc.reason in _ALLOWED_START_REASONS
     ):
         parts.append(f"reason={exc.reason}")
 
     if (
         isinstance(exc, InfrastructureError)
-        and isinstance(exc.status, str)
+        and type(exc.status) is str
         and exc.status in _ALLOWED_STATUS_VALUES
     ):
         parts.append(f"status={exc.status}")
