@@ -132,9 +132,10 @@ Conventions:
   `max_s` now rounds up and `total_s` is kept in `[max_s, count * max_s]`.
 - Command: `pytest clients/python/tests/test_observability.py -k "report or phase_stats_consistent"`
   and `pytest clients/python/tests/test_release_errors.py -k report`.
-- Expected: `to_dict()` keys are exactly
-  `strategy, total_s, phases, claims, tasks_ok, tasks_err, release_errors, warm_replicas_total, warm_replicas_peak, environment`;
-  `phases` holds `count, total_s, max_s` per phase; `summary()` prints one row per phase in
+- Expected: `to_dict()` keeps the ten core keys
+  `strategy, total_s, phases, claims, tasks_ok, tasks_err, release_errors, warm_replicas_total, warm_replicas_peak, environment`
+  and adds the `ttl` object (`late_renewals, lost_held, lost_pooled`, added for #132 / FL-44 and
+  FL-45); `phases` holds `count, total_s, max_s` per phase; `summary()` prints one row per phase in
   `RunReport.ORDER` and a `TOTAL` row, with the rounded `to_dict()` values; negative durations clamp
   to 0, so every phase keeps `0 <= max_s <= total_s <= count * max_s`, in `phases` and in the
   rounded `to_dict()` values; each `add_release_error()` adds 1 to `release_errors`, and `summary()`
