@@ -205,10 +205,11 @@ callers is a follow-up (open question 3).
     `SUBSTRATE_ENV_AUTH_TOKEN_FILE` ([main.go:67](../../../cmd/ate-env/main.go#L67)). A8 adds the
     variable as the default of `--auth-token-file`, with the rules above.
 - The SWE-bench loader builds its Go client in `NewEnvBackend` with no `TLSConfig`
-  ([backend.go:406](../../../internal/benchmarking/swebench/backend.go#L406)), so an `https://`
+  ([backend.go:432](../../../internal/benchmarking/swebench/backend.go#L432)), so an `https://`
   endpoint trusts only the system roots. A2 adds `-tls-ca-file` and `-tls-server-name` to
-  `swebench-loader` and passes them as `TLSConfig` (`CA-12`). The Harbor provider uses the Python
-  client for gRPC.
+  `swebench-loader` and passes them as `TLSConfig` (`CA-12`). `bench prewarm` builds its client the
+  same way and takes the same two flags (`CA-12`). The Harbor provider uses the Python client for
+  gRPC.
 - E2B, NeMo Gym and OpenHands also build their own HTTP clients for the port proxy with `http://`
   URLs. Each gets its own pull request (I1 to I3) that adds `https://` and the CA file, before the
   manifest default flips.

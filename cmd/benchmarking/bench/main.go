@@ -198,6 +198,8 @@ func prewarmCmd(args []string, stdout, stderr io.Writer) error {
 	atespace := fs.String("atespace", "ate-env", "Atespace.")
 	baseTemplate := fs.String("base-template", "default-template", "Base template.")
 	token := fs.String("token", "", "Optional bearer token for ate-env-api.")
+	tlsCAFile := fs.String("tls-ca-file", "", swebench.TLSCAFileUsage)
+	tlsServerName := fs.String("tls-server-name", "", swebench.TLSServerNameUsage)
 	dataset := fs.String("dataset", "", "Dataset JSONL path. Required.")
 	images := fs.Int("images", 1, "Number of distinct images to prewarm.")
 	destDir := fs.String("dest", "", "Artifact directory ($ARTIFACT_DIR); writes events/prewarm.jsonl when set.")
@@ -214,12 +216,16 @@ func prewarmCmd(args []string, stdout, stderr io.Writer) error {
 	if *images <= 0 {
 		return fmt.Errorf("-images must be greater than 0, got %d", *images)
 	}
+	tlsCfg, err := swebench.APITLSConfig(*tlsCAFile, *tlsServerName, *endpoint)
+	if err != nil {
+		return err
+	}
 	all, err := swebench.LoadDataset(*dataset)
 	if err != nil {
 		return err
 	}
 	refs := distinctImages(all, *images)
-	backend, err := swebench.NewEnvBackend(*endpoint, *atespace, *baseTemplate, 1, *token)
+	backend, err := swebench.NewEnvBackend(*endpoint, *atespace, *baseTemplate, 1, *token, swebench.WithTLSConfig(tlsCfg))
 	if err != nil {
 		return err
 	}
