@@ -478,6 +478,20 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- `clients/python`: recycling a fleet handle (`SandboxFleet.recycle`,
+  `AsyncSandboxFleet.recycle`, `SandboxHandle.recycle`,
+  `SandboxHandle.recycle_async`) now deletes the sandbox instead of pooling it
+  and records a `release` phase after any guest call raises a sandbox-loss
+  error (`SandboxUnavailableError`, `SandboxStartError`, or an unmapped
+  `check_egress` environment-not-found or loss transport `RpcError`), even when
+  `suspend` would still succeed. `read_file_bytes` and `read_file_bytes_async`
+  now raise `SandboxUnavailableError` instead of `FileNotFoundError` when
+  `ate-env-api` returns `NotFoundError` for a deleted or deleting environment,
+  while a missing guest file keeps raising `FileNotFoundError` and pooling.
+  `CommandStartError`, `SandboxProtocolError`, timeouts, and cancellations
+  still pool, and a failed delete keeps the actor owned for reap
+  ([docs/plans/fleet-sdk/acceptance-criteria.md](docs/plans/fleet-sdk/acceptance-criteria.md),
+  `FL-58`, #139, #194).
 - `ate-env-api` `StartProcess` retries bounded pre-guest router `Unavailable`
   errors carrying `AssignWorker prerequisite not met` (when no
   `x-ate-env-guest-caps` guest trailer is present) up to three times with

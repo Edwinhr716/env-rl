@@ -132,6 +132,28 @@ async def test_substrate_env_client_error_mapping(fake_stack):
         with pytest.raises(SandboxUnavailableError):
             await rt.exec_async("bad")
 
+    # 5. read_file_bytes_async NotFoundError: environment/actor -> SandboxUnavailableError, guest file -> FileNotFoundError
+    for msg in (
+        "environment ate-env/dev1 is being deleted",
+        'environment "dev1" not found',
+        "actor ate-env/dev1 not found",
+    ):
+        with patch.object(rt._env, "read_file_bytes", side_effect=NotFoundError(msg)):
+            with pytest.raises(SandboxUnavailableError) as exc_info:
+                await rt.read_file_bytes_async("/a.txt")
+            assert exc_info.value.sandbox_id == "dev1"
+            assert exc_info.value.retryable is True
+            assert isinstance(exc_info.value.__cause__, NotFoundError)
+
+    with patch.object(
+        rt._env,
+        "read_file_bytes",
+        side_effect=NotFoundError("open /missing.txt: no such file or directory"),
+    ):
+        with pytest.raises(FileNotFoundError) as fnf_info:
+            await rt.read_file_bytes_async("/missing.txt")
+        assert isinstance(fnf_info.value.__cause__, NotFoundError)
+
 
 async def test_substrate_env_client_sync_exec(fake_stack):
     client, fakes = fake_stack

@@ -996,3 +996,93 @@ async def test_fl58_failed_delete_keeps_actor_owned_for_reap(
             fleet2.close()
 
     await asyncio.to_thread(_run)
+
+
+async def test_fl58_read_file_bytes_env_not_found_deletes_and_missing_file_recycles(
+    fake_stack, lifecycle_rpc_spy, phase_recorder
+):
+    """FL-58: read_file_bytes maps env NotFoundError to SandboxUnavailableError and deletes on recycle, while a missing guest file still raises FileNotFoundError and recycles."""
+    client, fakes = fake_stack
+    suspends, deletes = lifecycle_rpc_spy
+
+    def _run() -> None:
+        fleet = SandboxFleet(
+            FleetConfig(backend="substrate", endpoint=client.endpoint, template="tmpl-test")
+        )
+        phases = phase_recorder(fleet._obs)
+        try:
+            h_deleting = fleet.acquire(Task(id="t-read-deleting", image=IMG))
+            h_deleted = fleet.acquire(Task(id="t-read-deleted", image=IMG))
+            h_actor = fleet.acquire(Task(id="t-read-actor", image=IMG))
+            h_missing = fleet.acquire(Task(id="t-read-missing", image=IMG))
+            h_missing_handle = fleet.acquire(Task(id="t-read-missing-h", image=IMG))
+
+            fakes.filesystem.start_failure = (
+                grpc.StatusCode.NOT_FOUND,
+                f"environment ate-env/{h_deleting.sandbox_id} is being deleted",
+                "",
+            )
+            with pytest.raises(SandboxUnavailableError) as deleting_exc:
+                h_deleting.read_file_bytes("/a.txt")
+            assert deleting_exc.value.sandbox_id == h_deleting.sandbox_id
+            assert deleting_exc.value.retryable is True
+            assert isinstance(deleting_exc.value.__cause__, NotFoundError)
+
+            fakes.filesystem.start_failure = (
+                grpc.StatusCode.NOT_FOUND,
+                f'environment "{h_deleted.sandbox_id}" not found',
+                "",
+            )
+            with pytest.raises(SandboxUnavailableError) as deleted_exc:
+                h_deleted.read_file_bytes("/a.txt")
+            assert deleted_exc.value.sandbox_id == h_deleted.sandbox_id
+            assert deleted_exc.value.retryable is True
+            assert isinstance(deleted_exc.value.__cause__, NotFoundError)
+
+            fakes.filesystem.start_failure = (
+                grpc.StatusCode.NOT_FOUND,
+                f"actor ate-env/{h_actor.sandbox_id} not found",
+                "",
+            )
+            with pytest.raises(SandboxUnavailableError) as actor_exc:
+                h_actor.read_file_bytes("/a.txt")
+            assert actor_exc.value.sandbox_id == h_actor.sandbox_id
+            assert actor_exc.value.retryable is True
+            assert isinstance(actor_exc.value.__cause__, NotFoundError)
+            fakes.filesystem.start_failure = None
+
+            with pytest.raises(FileNotFoundError):
+                h_missing.read_file_bytes("/no-such-file.txt")
+            with pytest.raises(FileNotFoundError):
+                h_missing_handle.read_file_bytes("/no-such-file.txt")
+
+            suspends.clear()
+            deletes.clear()
+            phases.clear()
+
+            fleet.recycle(h_deleting)
+            h_deleted.recycle()
+            fleet.recycle(h_actor)
+            assert phases == ["release", "release"]
+            assert suspends == []
+            assert deletes == [h_deleting.sandbox_id, h_deleted.sandbox_id, h_actor.sandbox_id]
+            for h in (h_deleting, h_deleted, h_actor):
+                assert ("ate-env", h.sandbox_id) not in fakes.environments.environments
+            assert fleet.pool_size(IMG) == 0
+
+            suspends.clear()
+            deletes.clear()
+            phases.clear()
+
+            fleet.recycle(h_missing)
+            h_missing_handle.recycle()
+            assert phases == ["recycle"]
+            assert suspends == [h_missing.sandbox_id, h_missing_handle.sandbox_id]
+            assert deletes == []
+            assert fleet.pool_size(IMG) == 2
+            for h in (h_missing, h_missing_handle):
+                assert ("ate-env", h.sandbox_id) in fakes.environments.environments
+        finally:
+            fleet.close()
+
+    await asyncio.to_thread(_run)

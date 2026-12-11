@@ -384,8 +384,10 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
             return await self.env.read_file_bytes(path)
         except SandboxStartError as e:
             raise self._own(e)
-        except NotFoundError:
-            raise FileNotFoundError(f"File not found in sandbox: {path}")
+        except NotFoundError as e:
+            if is_environment_not_found(e):
+                raise SandboxUnavailableError(str(e), sandbox_id=self.env_id) from e
+            raise FileNotFoundError(f"File not found in sandbox: {path}") from e
         except InvalidArgumentError as e:
             raise SandboxProtocolError(str(e), sandbox_id=self.env_id) from e
         except RpcError as e:
