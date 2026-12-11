@@ -240,7 +240,13 @@ dependencies (matching `AGENTS.md`).
   capped at `RENEWAL_MAX_BACKOFF_S = 5.0` seconds, strictly less than `MIN_TIME_TO_LIVE_S / 3`).
   Each backoff delay is jittered uniformly in `[0.5 * delay, delay]` (staying at or below `5.0` s).
   Retries continue at jittered `5.0` s indefinitely until a renewal succeeds, returns
-  `NotFoundError`, or the id leaves the renewal set.
+  `NotFoundError`, or the id leaves the renewal set. When consecutive failures reach
+  `min(max_inflight, N)` across at least two failing environments, the controller also enters a
+  fleet-wide shared outage backoff (one earliest-deadline probe in flight at a time, using the same
+  jittered `1 s, 2 s, 4 s, 5 s` schedule) so a fast outage or permanent error (`UNIMPLEMENTED`,
+  `FailedPreconditionError`) drops fleet retry traffic below 1 RPC/s instead of multiplying the
+  steady-state rate; the first successful renewal clears the shared backoff immediately and resumes
+  full concurrency.
 - Failure logs are rate-limited at the fleet level: the driver logs the first failure immediately,
   then emits at most one fleet-level summary `WARNING` per `T / 3` interval (reporting the number of
   failing environments, total failed attempts since the last summary, and one representative error,
@@ -257,8 +263,10 @@ dependencies (matching `AGENTS.md`).
   recovery drain `(N - burst) / QPS` reduces the safe outage continuously: 30 s at 850 environments,
   27 s at 1,000 environments, and 17 s at 1,500 environments.
 - If a renewal starts or completes late (elapsed time since create or last successful renewal
-  exceeds `2T / 3`), the driver logs a `WARNING`, increments `ate_env_fleet_ttl_late_renewals_total`
-  (label `("backend",)`), and increments `RunReport.ttl_late_renewals`.
+  exceeds `2T / 3`), the driver increments `ate_env_fleet_ttl_late_renewals_total` (label
+  `("backend",)`), increments `RunReport.ttl_late_renewals`, and emits a fleet-level rate-limited
+  `WARNING` (first late renewal immediately, then at most one summary `WARNING` per `T / 3`
+  interval, with per-environment details at `DEBUG`).
 
 ### Lost environment visibility and observability contract
 
@@ -392,7 +400,11 @@ delete, and at least one per renewal. Jitter and the concurrency cap smooth burs
 reduce total write volume.
 
 `ate-env-api` has no batch renewal RPC: each environment sends one `SetEnvironmentTimeToLive` call
-every `T / 3`, for a steady-state rate of `3N / T` writes per second across `N` environments.
+every `T / 3`, for a steady-state mean rate of `3N / T` writes per second across `N` environments.
+Because initial renewals stagger across the half-period `[T / 6, T / 3)`, a warm pool created all at
+once renews within one half of each `T / 3` period at roughly twice the mean rate (`6N / T`, e.g.,
+~67 writes/s with ~85 writes/s 1-second peaks for 1,000 environments at `T = 90` s);
+`defaultEnvironmentStoreBurst` (100) absorbs short bursts within the 25 writes/s warning threshold.
 Because one `ate-env-api` replica defaults to `defaultEnvironmentStoreQPS` = 50 (burst 100), one
 replica supports at most `N <= QPS * T / 3` environments with zero headroom for creates and deletes:
 
