@@ -1162,9 +1162,10 @@ class SubstrateBackendDriver(BackendDriver):
                         metrics.observe_subphase("slot_wait", slot_wait_s, status=st, source="direct")
                         raise
                 except BaseException as exc:
-                    set_fault_attributes(span, exc, FAULT_PHASE_BEFORE_EPISODE)
-                    if outer_acquire:
-                        metrics.record_client_fault("acquire", exc, FAULT_PHASE_BEFORE_EPISODE)
+                    if not metrics.client_fault_suppressed(exc):
+                        set_fault_attributes(span, exc, FAULT_PHASE_BEFORE_EPISODE)
+                        if outer_acquire:
+                            metrics.record_client_fault("acquire", exc, FAULT_PHASE_BEFORE_EPISODE)
                     raise
                 self._observe("claim", "ok")
                 claim_source = str(instance.metadata.get("claim_source", "direct"))
@@ -2595,7 +2596,7 @@ class SubstrateBackendDriver(BackendDriver):
             async def _read(aid: str) -> None:
                 async with sem:
                     try:
-                        with metrics.suppress_not_found_faults():
+                        with metrics.suppress_client_faults():
                             info = await self._client_for(aid).get(aid, atespace=self.atespace)
                     except NotFoundError:
                         return

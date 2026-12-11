@@ -90,9 +90,9 @@ class names and typed fields without raw `str(exc)`) on tier 1 and tier 3 spans.
 before-episode scope (`acquire`, `warm_pool`, `preflight`, or `ensure_template`, propagated across
 `LoopRunner` via contextvars), and default to `during_episode` for direct or mid-episode calls;
 `create_environment` always classifies under `before_episode`. Expected `NotFoundError` liveness
-probes during preflight, warm-claim verification, and teardown verification stay suppressed, and
-calling `SandboxHandle.exec` with `check=False` that returns an `ExecResult` without raising sets no
-`ate_env.fault.*` attributes.
+probes during preflight and warm-claim verification stay suppressed, teardown and teardown
+verification suppress all client fault recording, and calling `SandboxHandle.exec` with
+`check=False` that returns an `ExecResult` without raising sets no `ate_env.fault.*` attributes.
 
 ## Python: `ate_env_rl.observability` (#109, #113, #115)
 

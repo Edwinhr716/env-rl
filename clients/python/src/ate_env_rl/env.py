@@ -401,9 +401,10 @@ class Env:
         with span_cm as span, metric_cm:
             if span is not None:
                 annotate_span(span, op="read_file", env=self._id, path=path)
-            call = self._client._filesystem.ReadFile(req, metadata=self._metadata())
+            call = None
             try:
                 try:
+                    call = self._client._filesystem.ReadFile(req, metadata=self._metadata())
                     async for msg in call:
                         if msg.chunk:
                             total_bytes += len(msg.chunk)
@@ -422,7 +423,8 @@ class Env:
                         metrics.record_client_fault("read_file", exc, fault_phase)
                 raise
             finally:
-                call.cancel()
+                if call is not None:
+                    call.cancel()
 
     async def read_file_bytes(self, path: str) -> bytes:
         """Read a whole file into memory."""

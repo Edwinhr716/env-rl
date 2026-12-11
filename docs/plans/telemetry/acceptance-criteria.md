@@ -699,7 +699,9 @@ Conventions:
   `read_file_bytes_async`, `write_file`, and `write_file_async`),
   `test_before_episode_scope_classifies_nested_client_faults_as_tier1_ac25`,
   `test_nonstrict_exec_result_records_no_fault_ac25`,
-  `test_fault_detail_allowlist_and_tier2_omission_ac25`.
+  `test_fault_detail_allowlist_and_tier2_omission_ac25`,
+  `test_verify_teardown_suppresses_all_client_faults_ac25`,
+  `test_suppressed_handle_acquire_and_sync_read_file_fault_ac25`.
 - Properties: P-25.
 
 ## AC-26: Ordered table classifies faults from execution phase and typed error only

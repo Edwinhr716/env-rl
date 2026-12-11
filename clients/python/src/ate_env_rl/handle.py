@@ -271,15 +271,16 @@ class SandboxHandle:
                     status = self._exec_status(res, check)
                     self._exec_result_attrs(span, res, check)
                     result_err = self._error_for_result(command, res, to_s, check)
-                    if result_err is not None:
+                    if result_err is not None and not metrics.client_fault_suppressed(result_err):
                         set_fault_attributes(span, result_err, fault_phase)
                         if outer_exec:
                             metrics.record_client_fault("exec", result_err, fault_phase)
                 except BaseException as exc:
                     status = "error"
-                    set_fault_attributes(span, exc, fault_phase)
-                    if outer_exec:
-                        metrics.record_client_fault("exec", exc, fault_phase)
+                    if not metrics.client_fault_suppressed(exc):
+                        set_fault_attributes(span, exc, fault_phase)
+                        if outer_exec:
+                            metrics.record_client_fault("exec", exc, fault_phase)
                     raise
         finally:
             in_handle_span.reset(token)
@@ -327,15 +328,16 @@ class SandboxHandle:
                     status = self._exec_status(res, check)
                     self._exec_result_attrs(span, res, check)
                     result_err = self._error_for_result(command, res, to_s, check)
-                    if result_err is not None:
+                    if result_err is not None and not metrics.client_fault_suppressed(result_err):
                         set_fault_attributes(span, result_err, fault_phase)
                         if outer_exec:
                             metrics.record_client_fault("exec", result_err, fault_phase)
                 except BaseException as exc:
                     status = "error"
-                    set_fault_attributes(span, exc, fault_phase)
-                    if outer_exec:
-                        metrics.record_client_fault("exec", exc, fault_phase)
+                    if not metrics.client_fault_suppressed(exc):
+                        set_fault_attributes(span, exc, fault_phase)
+                        if outer_exec:
+                            metrics.record_client_fault("exec", exc, fault_phase)
                     raise
         finally:
             in_handle_span.reset(token)
@@ -369,9 +371,10 @@ class SandboxHandle:
                     self.runtime.write_file(path, content)
                 except BaseException as exc:
                     status = "error"
-                    set_fault_attributes(span, exc, fault_phase)
-                    if outer_op:
-                        metrics.record_client_fault("write_file", exc, fault_phase)
+                    if not metrics.client_fault_suppressed(exc):
+                        set_fault_attributes(span, exc, fault_phase)
+                        if outer_op:
+                            metrics.record_client_fault("write_file", exc, fault_phase)
                     raise
         finally:
             metrics.observe_subphase(
@@ -407,9 +410,10 @@ class SandboxHandle:
                     await self.runtime.write_file_async(path, content)
                 except BaseException as exc:
                     status = "error"
-                    set_fault_attributes(span, exc, fault_phase)
-                    if outer_op:
-                        metrics.record_client_fault("write_file", exc, fault_phase)
+                    if not metrics.client_fault_suppressed(exc):
+                        set_fault_attributes(span, exc, fault_phase)
+                        if outer_op:
+                            metrics.record_client_fault("write_file", exc, fault_phase)
                     raise
         finally:
             metrics.observe_subphase(
@@ -447,9 +451,10 @@ class SandboxHandle:
                     return data
                 except BaseException as exc:
                     status = "error"
-                    set_fault_attributes(span, exc, fault_phase)
-                    if outer_op:
-                        metrics.record_client_fault("read_file", exc, fault_phase)
+                    if not metrics.client_fault_suppressed(exc):
+                        set_fault_attributes(span, exc, fault_phase)
+                        if outer_op:
+                            metrics.record_client_fault("read_file", exc, fault_phase)
                     raise
         finally:
             metrics.observe_subphase(
@@ -487,9 +492,10 @@ class SandboxHandle:
                     return data
                 except BaseException as exc:
                     status = "error"
-                    set_fault_attributes(span, exc, fault_phase)
-                    if outer_op:
-                        metrics.record_client_fault("read_file", exc, fault_phase)
+                    if not metrics.client_fault_suppressed(exc):
+                        set_fault_attributes(span, exc, fault_phase)
+                        if outer_op:
+                            metrics.record_client_fault("read_file", exc, fault_phase)
                     raise
         finally:
             metrics.observe_subphase(
