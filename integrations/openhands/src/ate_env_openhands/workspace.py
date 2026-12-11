@@ -290,7 +290,7 @@ def _tls_failed(exc: BaseException) -> bool:
             return False
         if isinstance(seen, ssl.SSLCertVerificationError):
             return True
-        if isinstance(seen, ssl.SSLError) and seen.reason in _FINAL_TLS_REASONS:
+        if isinstance(seen, ssl.SSLError) and getattr(seen, "reason", None) in _FINAL_TLS_REASONS:
             return True
         seen = seen.__cause__ or seen.__context__
     return False
@@ -434,6 +434,8 @@ class _LostSandboxStream(httpx.SyncByteStream):
         try:
             yield from self._inner
         except _PEER_TRANSPORT_ERRORS as exc:
+            if _tls_failed(exc):
+                raise
             ws = self._workspace_ref()
             atespace = ws.atespace if ws is not None else self._atespace
             env_id = ws.env_id if ws is not None else self._env_id
@@ -478,6 +480,8 @@ class _LostSandboxTransport(httpx.BaseTransport):
         try:
             resp = self._inner.handle_request(request)
         except _PEER_TRANSPORT_ERRORS as exc:
+            if _tls_failed(exc):
+                raise
             raise _connection_failed(ws, atespace, env_id, exc) from exc
 
         code = resp.status_code
@@ -527,6 +531,8 @@ class _LostSandboxTransport(httpx.BaseTransport):
                 ambiguous = _is_empty_body(resp)
             except _PEER_TRANSPORT_ERRORS as exc:
                 resp.close()
+                if _tls_failed(exc):
+                    raise
                 raise _connection_failed(ws, atespace, env_id, exc) from exc
             except BaseException:
                 resp.close()
@@ -571,6 +577,7 @@ class _LostSandboxTransport(httpx.BaseTransport):
             raise err from None
         except Exception as exc:
             logger.debug("state check of %s skipped: %s", where, exc)
+            self._last_non_final_check = time.monotonic()
             return self._wrap_response(resp)
         except BaseException:
             resp.close()
@@ -898,7 +905,7 @@ class AteEnvWorkspace(RemoteWorkspace):
 
     def _record_infra_error(self, exc: InfrastructureError) -> None:
         stack = _infra_stacks().get(id(self))
-        if stack:
+        if stack and stack[-1].error is None:
             stack[-1].error = exc
 
     @contextlib.contextmanager
@@ -1172,7 +1179,9 @@ class AteEnvWorkspace(RemoteWorkspace):
         the wait also reads the environment's state over gRPC, at most once
         each STATE_CHECK_INTERVAL, and stops on CRASHED, DELETING or a deleted
         environment: a proxy without that answer passes the router's 503 for
-        a crashed environment unchanged. A TLS handshake that a retry cannot
+        a crashed environment unchanged. Before timing out with RuntimeError,
+        it runs one final state check unless a check just completed at the
+        deadline. A TLS handshake that a retry cannot
         fix (a certificate that does not verify, https:// to a plaintext
         listener, a refused client certificate) raises ConnectionError at once. Otherwise the last answer is in
         the error when the deadline passes.
@@ -1182,10 +1191,12 @@ class AteEnvWorkspace(RemoteWorkspace):
         headers = dict(self._headers)
         last = "no attempt"
         next_state_check = 0.0
+        checked_at_deadline = False
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
+            checked_at_deadline = False
             # One attempt can wait for the rest of the budget: the Substrate
             # router holds a request while the environment wakes, up to about
             # 10 s, then answers 504 (or 503 with X-Env-State through a port
@@ -1217,10 +1228,17 @@ class AteEnvWorkspace(RemoteWorkspace):
                 if code == 404:
                     self._raise_if_state_is_final(last, _read_timeout(deadline))
                     next_state_check = time.monotonic() + STATE_CHECK_INTERVAL
+                    checked_at_deadline = time.monotonic() >= deadline
             if time.monotonic() >= next_state_check:
                 next_state_check = time.monotonic() + STATE_CHECK_INTERVAL
                 self._raise_if_state_is_final(last, _read_timeout(deadline))
-            time.sleep(min(1.0, max(deadline - time.monotonic(), 0)))
+                checked_at_deadline = time.monotonic() >= deadline
+            sleep_for = min(1.0, max(deadline - time.monotonic(), 0))
+            if sleep_for > 0:
+                checked_at_deadline = False
+                time.sleep(sleep_for)
+        if not checked_at_deadline:
+            self._raise_if_state_is_final(last, STATE_READ_TIMEOUT)
         raise RuntimeError(f"agent-server in {self.atespace}/{self.env_id} did not answer "
                            f"/health within {timeout}s; last: {last}")
 

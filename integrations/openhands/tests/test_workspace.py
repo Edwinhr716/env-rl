@@ -19,6 +19,7 @@ from __future__ import annotations
 import gc
 import logging
 import os
+import ssl
 import sys
 import threading
 import time
@@ -769,14 +770,17 @@ def test_health_reads_the_state_behind_a_proxy_without_the_rewrite(no_finalizer,
     assert state.deletes == [state.creates[0]["id"]]
 
 
-@pytest.mark.parametrize("wait,reads", [(4, 1), (7, 2)])
+@pytest.mark.parametrize("wait,reads", [(4, 2), (7, 3)])
 def test_health_state_checks_are_spaced(no_finalizer, stack, tmp_path, wait, reads):
     api_url, state = stack
     state.refuse = ROUTER_503  # the environment itself stays RUNNING
     with pytest.raises(RuntimeError, match="did not answer /health"):
         make(api_url, state, tmp_path, health_check_timeout=wait)
     assert state.refusals >= 3
-    assert state.gets == reads, f"{state.gets} state reads in a {wait} s wait, want {reads} (one each 5 s)"
+    assert state.gets == reads, (
+        f"{state.gets} state reads in a {wait} s wait, want {reads} "
+        "(one each 5 s plus one final check before timeout)"
+    )
 
 
 def test_a_stalled_existence_check_cannot_hold_the_wait(no_finalizer, stack, tmp_path):
@@ -2112,6 +2116,18 @@ def test_nested_propagate_infra_error_and_release_runtime_boundary(stack, tmp_pa
                     scoped._record_infra_error(outer_err)
                     scoped.release_runtime()
             assert preserved.value is outer_err
+
+            # 5) Secondary connection drop in the same frame must not overwrite
+            #    the first confirmed SandboxStartError(reason="crashed").
+            first_crash = SandboxStartError(
+                "first crash", sandbox_id=ws.env_id, reason=START_FAILURE_CRASHED
+            )
+            secondary_drop = SandboxUnavailableError("secondary drop", sandbox_id=ws.env_id)
+            with pytest.raises(SandboxStartError) as first_kept:
+                with ws._propagate_infra_error():
+                    ws._record_infra_error(first_crash)
+                    ws._record_infra_error(secondary_drop)
+            assert first_kept.value is first_crash
         finally:
             monkeypatch.undo()
             scoped.cleanup()
@@ -2302,8 +2318,8 @@ def test_response_detail_caps_read_sanitizes_control_chars_and_chunked_500_strea
 def test_state_read_bounds_timeout_and_throttles_non_final_checks(
     stack, tmp_path, monkeypatch
 ):
-    """GetEnvironment respects a shorter request timeout, only arms throttling after
-    a successful non-final read, and throttles subsequent ambiguous responses."""
+    """GetEnvironment respects a shorter request timeout, arms throttling after
+    both failed and non-final reads, and throttles subsequent ambiguous responses."""
     import ate_env_openhands.workspace as wsmod
 
     api_url, state = stack
@@ -2331,25 +2347,49 @@ def test_state_read_bounds_timeout_and_throttles_non_final_checks(
             assert resp.status_code == 503
             assert captured_timeouts == [wsmod.STATE_READ_TIMEOUT]
 
-            # Failed GetEnvironment read must NOT arm the throttle.
+            # Failed GetEnvironment read (RPC error) arms the throttle so repeated
+            # ambiguous responses do not hammer the control plane on every request.
             ws.client._transport._last_non_final_check = None
             state.get_code = grpc.StatusCode.UNAVAILABLE
             gets_before = state.gets
             assert ws.client.get("/health").status_code == 503
             assert state.gets == gets_before + 1
-            assert ws.client._transport._last_non_final_check is None
-            state.get_code = None
-
-            # Immediate retry after failure still calls GetEnvironment; once RUNNING
-            # succeeds, subsequent ambiguous GET + execute_command are throttled.
-            assert ws.client.get("/health").status_code == 503
-            assert state.gets == gets_before + 2
             assert ws.client._transport._last_non_final_check is not None
             assert ws.client.get("/health").status_code == 503
-            assert state.gets == gets_before + 2
+            assert state.gets == gets_before + 1
+            assert ws.execute_command("echo hi").exit_code == -1
+            assert state.gets == gets_before + 1
+            state.get_code = None
+
+            # Timed-out GetEnvironment read also arms the throttle so subsequent
+            # ambiguous requests return immediately without blocking again.
+            ws.client._transport._last_non_final_check = None
+            monkeypatch.setattr(wsmod, "STATE_READ_TIMEOUT", 0.1)
+            state.get_delay = 2.0
+            gets_before = state.gets
+            assert ws.client.get("/health").status_code == 503
+            assert state.gets == gets_before + 1
+            t0 = time.monotonic()
+            assert ws.client.get("/health").status_code == 503
+            assert time.monotonic() - t0 < 0.5
+            assert state.gets == gets_before + 1
+            state.get_delay = 0.0
+            monkeypatch.setattr(wsmod, "STATE_READ_TIMEOUT", 5.0)
+
+            # Once STATE_CHECK_INTERVAL elapses, GetEnvironment runs again and
+            # throttles subsequent ambiguous calls after a RUNNING read.
+            ws.client._transport._last_non_final_check = (
+                time.monotonic() - wsmod.STATE_CHECK_INTERVAL - 1.0
+            )
+            gets_before = state.gets
+            assert ws.client.get("/health").status_code == 503
+            assert state.gets == gets_before + 1
+            assert ws.client._transport._last_non_final_check is not None
+            assert ws.client.get("/health").status_code == 503
+            assert state.gets == gets_before + 1
             cmd_res = ws.execute_command("echo hi")
             assert cmd_res.exit_code == -1
-            assert state.gets == gets_before + 2
+            assert state.gets == gets_before + 1
 
             state.refuse = CRASHED
             with pytest.raises(SandboxStartError):
@@ -2420,3 +2460,158 @@ def test_client_raises_if_no_httpx_transport_wrapped(stack, tmp_path, monkeypatc
             copy._client = None
             empty_client._transport = orig_transport
             empty_client.close()
+
+
+@pytest.mark.parametrize(
+    "final_state,exc_cls",
+    [
+        ("crashed", SandboxStartError),
+        ("deleting", SandboxUnavailableError),
+        ("deleted", SandboxUnavailableError),
+    ],
+)
+def test_oh18_health_wait_checks_state_before_timeout(
+    stack, tmp_path, monkeypatch, final_state, exc_cls
+):
+    """OH-18: _wait_for_health runs a final state check before raising RuntimeError
+    so a sandbox lost inside the last STATE_CHECK_INTERVAL window behind a proxy
+    omitting X-Env-State still surfaces as SandboxStartError / SandboxUnavailableError."""
+    import ate_env_openhands.workspace as wsmod
+
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        orig_env = dict(state.envs[ws.env_id])
+        orig_call = ws._call
+        captured_timeouts: list[float] = []
+        transitioned = False
+
+        def _spy_call(coro, timeout=wsmod.CALL_TIMEOUT):
+            nonlocal transitioned
+            captured_timeouts.append(timeout)
+            result = orig_call(coro, timeout=timeout)
+            if not transitioned:
+                transitioned = True
+                if final_state == "crashed":
+                    state.envs[ws.env_id]["status"] = int(EnvironmentStatus.CRASHED)
+                elif final_state == "deleting":
+                    state.envs[ws.env_id]["status"] = int(EnvironmentStatus.DELETING)
+                else:
+                    state.envs.pop(ws.env_id, None)
+            return result
+
+        monkeypatch.setattr(ws, "_call", _spy_call)
+        state.envs[ws.env_id]["status"] = int(EnvironmentStatus.SUSPENDED)
+        state.refuse = ROUTER_503
+        gets_before = state.gets
+        try:
+            with pytest.raises(exc_cls) as caught:
+                ws._wait_for_health(timeout=1.5)
+            assert caught.value.retryable is True
+            if final_state == "crashed":
+                assert isinstance(caught.value, SandboxStartError)
+                assert caught.value.reason == START_FAILURE_CRASHED
+            assert state.gets == gets_before + 2
+            assert captured_timeouts[-1] == wsmod.STATE_READ_TIMEOUT
+        finally:
+            monkeypatch.undo()
+            state.refuse = None
+            state.envs[ws.env_id] = dict(orig_env)
+
+
+def _make_ssl_error(reason: str | None) -> ssl.SSLError:
+    if reason is None:
+        return ssl.SSLCertVerificationError(1, "certificate verify failed")
+    err = ssl.SSLError(1, f"[SSL: {reason}] tls failed")
+    err.reason = reason
+    return err
+
+
+@pytest.mark.parametrize(
+    "httpx_cls,ssl_reason",
+    [
+        (httpx.ConnectError, None),
+        (httpx.ConnectError, "WRONG_VERSION_NUMBER"),
+        (httpx.ReadError, "TLSV13_ALERT_CERTIFICATE_REQUIRED"),
+        (httpx.ReadError, "SSLV3_ALERT_CERTIFICATE_EXPIRED"),
+    ],
+)
+def test_oh24_fatal_tls_errors_propagate_unwrapped_on_shared_client(
+    stack, tmp_path, httpx_cls, ssl_reason
+):
+    """OH-24: Fatal TLS handshake and certificate errors propagate unwrapped across
+    ws.client, execute_command, release_runtime, mid-body streams, and chunked 500
+    body peeks instead of becoming retryable SandboxUnavailableError."""
+    import ate_env_openhands.workspace as wsmod
+
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        scoped = ws.model_copy(update={"runtime_conversation_id": uuid.uuid4()}, deep=True)
+        ws_transport = ws.client._transport
+        real_ws_inner = ws_transport._inner
+        scoped_transport = scoped.client._transport
+        real_scoped_inner = scoped_transport._inner
+        try:
+            def _make_tls_exc(request: httpx.Request) -> httpx.RequestError:
+                err = httpx_cls("tls failed", request=request)
+                err.__cause__ = _make_ssl_error(ssl_reason)
+                return err
+
+            def _raise_tls(request: httpx.Request) -> httpx.Response:
+                raise _make_tls_exc(request)
+
+            # 1) Direct transport error during handle_request
+            ws_transport._inner = httpx.MockTransport(_raise_tls)
+            scoped_transport._inner = httpx.MockTransport(_raise_tls)
+            for fn in (
+                lambda: ws.client.get("/health"),
+                lambda: ws.execute_command("echo hi"),
+                lambda: scoped.release_runtime(),
+            ):
+                with pytest.raises(httpx_cls) as caught:
+                    fn()
+                assert not isinstance(caught.value, InfrastructureError)
+                assert wsmod._tls_failed(caught.value)
+
+            # 2) Mid-body TLS alert on _LostSandboxStream.__iter__
+            mid_stream: list[_MidBodyErrorStream] = []
+
+            def _mid_body_tls(request: httpx.Request) -> httpx.Response:
+                stream = _MidBodyErrorStream(_make_tls_exc(request), chunk=b"partial")
+                mid_stream.append(stream)
+                return httpx.Response(200, headers={"Content-Type": "text/plain"}, stream=stream)
+
+            ws_transport._inner = httpx.MockTransport(_mid_body_tls)
+            with pytest.raises(httpx_cls) as mid_caught:
+                ws.client.get("/health")
+            assert not isinstance(mid_caught.value, InfrastructureError)
+            assert wsmod._tls_failed(mid_caught.value)
+
+            # 3) Chunked 500 peek closes the response stream before re-raising
+            peek_stream: list[_MidBodyErrorStream] = []
+
+            def _chunked_500_tls(request: httpx.Request) -> httpx.Response:
+                stream = _MidBodyErrorStream(_make_tls_exc(request), chunk=b"")
+                peek_stream.append(stream)
+                return httpx.Response(500, headers={"Content-Type": "text/plain"}, stream=stream)
+
+            ws_transport._inner = httpx.MockTransport(_chunked_500_tls)
+            with pytest.raises(httpx_cls) as peek_caught:
+                ws.client.get("/health")
+            assert not isinstance(peek_caught.value, InfrastructureError)
+            assert wsmod._tls_failed(peek_caught.value)
+            assert peek_stream[0].closed is True
+
+            # 4) Non-fatal SSL EOF (peer dropped connection) still maps to SandboxUnavailableError
+            def _raise_eof(request: httpx.Request) -> httpx.Response:
+                err = httpx.ReadError("eof", request=request)
+                err.__cause__ = ssl.SSLEOFError(8, "EOF occurred in violation of protocol")
+                raise err
+
+            ws_transport._inner = httpx.MockTransport(_raise_eof)
+            with pytest.raises(SandboxUnavailableError) as eof_caught:
+                ws.client.get("/health")
+            assert eof_caught.value.retryable is True
+        finally:
+            ws_transport._inner = real_ws_inner
+            scoped_transport._inner = real_scoped_inner
+            scoped.cleanup()
