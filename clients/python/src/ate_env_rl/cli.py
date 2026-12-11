@@ -48,17 +48,47 @@ from .types import ReapReport, TeardownReport
 __all__ = ["main"]
 
 
+def _validate_auth_token(token: str, source: str) -> str:
+    if any(not (0x21 <= ord(ch) <= 0x7E) for ch in token):
+        raise ValueError(
+            f"{source} must contain only printable ASCII characters (0x21-0x7e) with no whitespace"
+        )
+    return token
+
+
 def _resolve_auth_token(auth_token_file: str | None) -> str | None:
     if auth_token_file is None:
-        return None
+        env_token = os.environ.get("SUBSTRATE_ENV_AUTH_TOKEN")
+        if env_token is None:
+            return None
+        stripped = env_token.strip()
+        if not stripped:
+            return None
+        return _validate_auth_token(stripped, "SUBSTRATE_ENV_AUTH_TOKEN")
     try:
         with open(auth_token_file, encoding="utf-8") as f:
             token = f.read().strip()
-    except OSError as e:
+    except (OSError, UnicodeDecodeError) as e:
         raise ValueError(f"reading --auth-token-file {auth_token_file!r}: {e}") from e
     if not token:
         raise ValueError(f"--auth-token-file {auth_token_file!r} is empty")
-    return token
+    return _validate_auth_token(token, f"--auth-token-file {auth_token_file!r}")
+
+
+def _validate_target_and_atespace(endpoint: str, atespace: str) -> None:
+    if not isinstance(endpoint, str) or not endpoint.strip():
+        raise ValidationError(f"endpoint must be a non-empty str, got {endpoint!r}")
+    if not isinstance(atespace, str) or not atespace.strip():
+        raise ValidationError(f"atespace must be a non-empty str, got {atespace!r}")
+
+
+def _escape_tsv_field(value: str) -> str:
+    return (
+        value.replace("\\", "\\\\")
+        .replace("\t", "\\t")
+        .replace("\r", "\\r")
+        .replace("\n", "\\n")
+    )
 
 
 def _reap_report_to_dict(report: ReapReport) -> dict[str, Any]:
@@ -113,11 +143,11 @@ def _print_verify_report(report: TeardownReport, *, as_json: bool) -> None:
 async def _check_async(
     endpoint: str, atespace: str, auth_token: str | None
 ) -> dict[str, Any]:
-    if not atespace:
-        raise ValidationError("atespace must be a non-empty str")
+    _validate_target_and_atespace(endpoint, atespace)
     client = Client(endpoint, auth_token=auth_token)
     labels_supported: bool | None = None
     list_allowed: bool | None = None
+    list_atespace_missing = False
     errors: list[str] = []
     try:
         try:
@@ -138,8 +168,12 @@ async def _check_async(
                 page_size=1,
             )
             list_allowed = True
-        except PermissionDeniedError:
+        except PermissionDeniedError as e:
             list_allowed = False
+            if "list-environments-atespaces" in str(e):
+                list_atespace_missing = True
+            else:
+                errors.append(f"ListEnvironments failed: {e}")
         except FailedPreconditionError:
             # Server has store disabled and allowed the atespace; deduplicate
             # into the single missing-store report above.
@@ -152,7 +186,7 @@ async def _check_async(
     missing_flags: list[str] = []
     if labels_supported is False:
         missing_flags.append("--environment-metadata (--environment-store=configmaps)")
-    if list_allowed is False:
+    if list_atespace_missing:
         missing_flags.append(f"--list-environments-atespaces={atespace}")
     ok = (labels_supported is True) and (list_allowed is True) and not errors
     return {
@@ -168,8 +202,7 @@ async def _check_async(
 async def _runs_async(
     endpoint: str, atespace: str, auth_token: str | None
 ) -> list[dict[str, Any]]:
-    if not atespace:
-        raise ValidationError("atespace must be a non-empty str")
+    _validate_target_and_atespace(endpoint, atespace)
     client = Client(endpoint, auth_token=auth_token)
     try:
         await _require_labels_feature(client)
@@ -406,9 +439,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 for row in rows:
                     oldest = row["oldest_create_time"] or "-"
-                    print(
-                        f"{row['run_id']}\t{row['owner']}\t{row['count']}\t{oldest}"
-                    )
+                    run_id = _escape_tsv_field(row["run_id"])
+                    owner = _escape_tsv_field(row["owner"])
+                    print(f"{run_id}\t{owner}\t{row['count']}\t{oldest}")
             return 0
     except (ValidationError, PreflightError, EnvError, TimeoutError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)

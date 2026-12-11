@@ -126,6 +126,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         self.list_timeouts: list[float | None] = []
         self.list_fail_code: grpc.StatusCode | None = None
         self.list_permission_denied_atespaces: set[str] = set()
+        self.list_permission_denied_detail: dict[str, str] = {}
         self.list_override_envs: list[env_pb2.Environment] | None = None
         self.last_suspend_request: env_pb2.SuspendEnvironmentRequest | None = None
         # Whether the server runs with the environment store (EM-H: one switch
@@ -477,6 +478,11 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         self.list_selectors.append(dict(request.label_selector))
         self.list_timeouts.append(context.time_remaining())
         atespace = request.atespace or "ate-env"
+        if atespace in self.list_permission_denied_detail:
+            await context.abort(
+                grpc.StatusCode.PERMISSION_DENIED,
+                self.list_permission_denied_detail[atespace],
+            )
         if atespace in self.list_permission_denied_atespaces:
             await context.abort(
                 grpc.StatusCode.PERMISSION_DENIED,
@@ -494,7 +500,8 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             if not self.environment_store:
                 await context.abort(
                     grpc.StatusCode.FAILED_PRECONDITION,
-                    "label_selector needs the environment store",
+                    'label_selector needs the environment store, and this server runs without it '
+                    '(ate-env-api --environment-store=configmaps; GetServerInfo lists "labels" when it is on)',
                 )
             if request.page_token and not _DNS_1123_LABEL.fullmatch(request.page_token):
                 token_bytes = len(request.page_token.encode("utf-8"))

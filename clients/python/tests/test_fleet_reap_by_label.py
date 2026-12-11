@@ -1114,13 +1114,45 @@ async def test_fl75_cli_verify_and_auth_env(fake_stack, tmp_path, monkeypatch, c
 
     empty_file = tmp_path / "empty"
     empty_file.write_text("  \n", encoding="utf-8")
-    for bad_tok in (str(empty_file), str(tmp_path / "missing")):
+    multiline_file = tmp_path / "multiline"
+    multiline_file.write_text("tok-a\ntok-b\n", encoding="utf-8")
+    non_ascii_file = tmp_path / "non_ascii"
+    non_ascii_file.write_text("tok-é\n", encoding="utf-8")
+    binary_file = tmp_path / "binary"
+    binary_file.write_bytes(b"\xff\xfe\x00\x01")
+    for bad_tok in (
+        str(empty_file),
+        str(tmp_path / "missing"),
+        str(multiline_file),
+        str(non_ascii_file),
+        str(binary_file),
+    ):
         bad_proc = await asyncio.to_thread(
             _run_cli_proc,
             ["verify", "--endpoint", endpoint, "--auth-token-file", bad_tok, "--run-id", "r1"],
             module=True,
         )
         assert bad_proc.returncode == 2
+        assert "--auth-token-file" in bad_proc.stderr
+        assert bad_tok in bad_proc.stderr
+        assert "tok-a" not in bad_proc.stderr and "tok-b" not in bad_proc.stderr
+
+    for subcmd in (
+        ["verify", "--endpoint", endpoint, "--run-id", "r1"],
+        ["reap", "--endpoint", endpoint, "--run-id", "r1", "--dry-run"],
+        ["reap-orphans", "--endpoint", endpoint, "--alive-run", "r1", "--dry-run"],
+        ["check", "--endpoint", endpoint],
+        ["runs", "--endpoint", endpoint],
+    ):
+        env_bad = await asyncio.to_thread(
+            _run_cli_proc,
+            subcmd,
+            module=True,
+            env_extra={"SUBSTRATE_ENV_AUTH_TOKEN": "tok-a\ntok-b"},
+        )
+        assert env_bad.returncode == 2
+        assert "SUBSTRATE_ENV_AUTH_TOKEN" in env_bad.stderr
+        assert "tok-a" not in env_bad.stderr and "tok-b" not in env_bad.stderr
     assert await asyncio.to_thread(cli_main, ["verify", "--endpoint", endpoint, "--run-id", "r1", "--poll-s", "0.1"]) == 2
     capsys.readouterr()
 
@@ -1137,14 +1169,23 @@ async def test_fl76_cli_check_passes_and_names_both_missing_flags(fake_stack, ca
     fakes.environments.environment_store = False
     assert await asyncio.to_thread(cli_main, ["check", "--endpoint", client.endpoint, "--atespace", "team-a"]) == 2
     err_store = capsys.readouterr().err
+    assert len(err_store.strip().splitlines()) == 1
     assert err_store.count("--environment-store=configmaps") == 1 and "--environment-metadata" in err_store
     assert "--list-environments-atespaces" not in err_store
+    assert "ListEnvironments failed" not in err_store
 
     fakes.environments.environment_store = True
     fakes.environments.list_permission_denied_atespaces.add("team-b")
     assert await asyncio.to_thread(cli_main, ["check", "--endpoint", client.endpoint, "--atespace", "team-b"]) == 2
     err_perm = capsys.readouterr().err
     assert "--list-environments-atespaces" in err_perm and "--environment-store=configmaps" not in err_perm
+
+    authz_msg = 'principal "token:static" may not use atespace "team-c"'
+    fakes.environments.list_permission_denied_detail["team-c"] = authz_msg
+    assert await asyncio.to_thread(cli_main, ["check", "--endpoint", client.endpoint, "--atespace", "team-c"]) == 2
+    err_authz = capsys.readouterr().err
+    assert authz_msg in err_authz
+    assert "--list-environments-atespaces" not in err_authz
 
     fakes.environments.environment_store = False
     assert await asyncio.to_thread(cli_main, ["check", "--endpoint", client.endpoint, "--atespace", "team-b"]) == 2
@@ -1158,6 +1199,14 @@ async def test_fl76_cli_check_passes_and_names_both_missing_flags(fake_stack, ca
     assert await asyncio.to_thread(cli_main, ["check", "--endpoint", client.endpoint, "--json"]) == 2
     capsys.readouterr()
 
+    before_si = fakes.environments.server_info_calls
+    before_list = len(fakes.environments.list_page_sizes)
+    assert await asyncio.to_thread(cli_main, ["check", "--endpoint", "   ", "--atespace", "team-a"]) == 2
+    assert await asyncio.to_thread(cli_main, ["check", "--endpoint", client.endpoint, "--atespace", "   "]) == 2
+    assert fakes.environments.server_info_calls == before_si
+    assert len(fakes.environments.list_page_sizes) == before_list
+    capsys.readouterr()
+
 
 async def test_fl77_cli_runs_groups_fleet_envs_and_ignores_others(fake_stack, capsys):
     client, fakes = fake_stack
@@ -1166,6 +1215,7 @@ async def test_fl77_cli_runs_groups_fleet_envs_and_ignores_others(fake_stack, ca
     fakes.environments.seed_env("a1", labels={FLEET_RUN_ID_LABEL: "run-a", FLEET_OWNER_LABEL: "own-1"}, create_time=t2)
     fakes.environments.seed_env("a2", labels={FLEET_RUN_ID_LABEL: "run-a", FLEET_OWNER_LABEL: "own-1"}, create_time=t1)
     fakes.environments.seed_env("b1", labels={FLEET_RUN_ID_LABEL: "run-b", FLEET_OWNER_LABEL: "own-2"}, clear_create_time=True)
+    fakes.environments.seed_env("c1", labels={FLEET_RUN_ID_LABEL: "run\tc", FLEET_OWNER_LABEL: "own\r\n3"}, clear_create_time=True)
     fakes.environments.seed_env("plain")
     fakes.environments.seed_env("custom-only", labels={"team": "rl"})
     fakes.environments.seed_env("run-only", labels={FLEET_RUN_ID_LABEL: "run-c"})
@@ -1176,14 +1226,27 @@ async def test_fl77_cli_runs_groups_fleet_envs_and_ignores_others(fake_stack, ca
     assert json.loads(capsys.readouterr().out) == {
         "atespace": "ate-env",
         "runs": [
+            {"run_id": "run\tc", "owner": "own\r\n3", "count": 1, "oldest_create_time": None},
             {"run_id": "run-a", "owner": "own-1", "count": 2, "oldest_create_time": t1.isoformat()},
             {"run_id": "run-b", "owner": "own-2", "count": 1, "oldest_create_time": None},
         ],
     }
 
     assert await asyncio.to_thread(cli_main, ["runs", "--endpoint", client.endpoint, "--atespace", "ate-env"]) == 0
-    txt = capsys.readouterr().out
-    assert "run-a\town-1\t2" in txt and "run-b\town-2\t1\t-" in txt
+    txt_lines = capsys.readouterr().out.splitlines()
+    assert len(txt_lines) == 3
+    assert all(len(line.split("\t")) == 4 for line in txt_lines)
+    assert "run\\tc\town\\r\\n3\t1\t-" in txt_lines
+    assert any(line.startswith("run-a\town-1\t2\t") for line in txt_lines)
+    assert "run-b\town-2\t1\t-" in txt_lines
+
+    before_si = fakes.environments.server_info_calls
+    before_list = len(fakes.environments.list_page_sizes)
+    assert await asyncio.to_thread(cli_main, ["runs", "--endpoint", "   ", "--atespace", "ate-env"]) == 2
+    assert await asyncio.to_thread(cli_main, ["runs", "--endpoint", client.endpoint, "--atespace", "   "]) == 2
+    assert fakes.environments.server_info_calls == before_si
+    assert len(fakes.environments.list_page_sizes) == before_list
+    capsys.readouterr()
 
     fakes.environments.environment_store = False
     assert await asyncio.to_thread(cli_main, ["runs", "--endpoint", client.endpoint, "--atespace", "ate-env"]) == 2
