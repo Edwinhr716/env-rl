@@ -719,8 +719,9 @@ and set `label_environments=True`:
     for machine parsing)
   - Exit codes: `0` on success (including `--dry-run`), `1` on delete failures
     or surviving environments, `2` on invalid arguments, unsupported server, or
-    RPC errors, `130` on `SIGINT` (some deletes may have completed without a
-    report; run `ate-env-fleet verify` to check remaining environments).
+    RPC errors, `130` on `SIGINT`, and `143` on `SIGTERM` (on `SIGINT` or
+    `SIGTERM`, some deletes may have completed without a report; run
+    `ate-env-fleet verify` to check remaining environments).
   - Exit `0` from `reap` only means every listed environment was deleted and
     does not guarantee the run is clean under informer eventual consistency.
     Run `verify --settle-s 5` and re-reap on exit `1`:
