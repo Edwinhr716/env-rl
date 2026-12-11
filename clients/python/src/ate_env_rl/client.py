@@ -755,6 +755,7 @@ class Client:
         page_token: str = "",
         statuses: Iterable[EnvironmentStatus] = (),
         label_selector: Mapping[str, str] | None = None,
+        timeout: float | timedelta | None = None,
     ) -> EnvironmentPage:
         """One page of the environments of one atespace.
 
@@ -788,7 +789,10 @@ class Client:
         name. The server lists only the atespaces that its
         ``--list-environments-atespaces`` flag names (the default atespace
         alone, by default) and refuses another (``PermissionDeniedError``).
+
+        ``timeout`` (seconds or timedelta) bounds the RPC on the wire.
         """
+        rpc_timeout = _grpc_timeout(timeout)
         req = env_pb2.ListEnvironmentsRequest(
             atespace=atespace,
             page_size=max(_INT32_MIN, min(page_size, _INT32_MAX)),
@@ -804,7 +808,7 @@ class Client:
         ):
             try:
                 resp = await self._environments.ListEnvironments(
-                    req, metadata=self._auth_metadata()
+                    req, metadata=self._auth_metadata(), timeout=rpc_timeout
                 )
             except grpc.RpcError as e:
                 raise map_rpc_error(e) from e
@@ -855,8 +859,18 @@ class Client:
             except grpc.RpcError as e:
                 raise map_rpc_error(e) from e
 
-    async def delete(self, id: str, *, atespace: str = DEFAULT_ATESPACE) -> None:
-        """Remove the environment permanently."""
+    async def delete(
+        self,
+        id: str,
+        *,
+        atespace: str = DEFAULT_ATESPACE,
+        timeout: float | timedelta | None = None,
+    ) -> None:
+        """Remove the environment permanently.
+
+        ``timeout`` (seconds or timedelta) bounds the RPC on the wire.
+        """
+        rpc_timeout = _grpc_timeout(timeout)
         req = env_pb2.DeleteEnvironmentRequest(id=id, atespace=atespace)
         with self._rpc_span(
             "delete_environment",
@@ -869,11 +883,11 @@ class Client:
                 if is_measure_mode() and not in_driver_span.get():
                     with metrics.timed("release"):
                         await self._environments.DeleteEnvironment(
-                            req, metadata=self._auth_metadata()
+                            req, metadata=self._auth_metadata(), timeout=rpc_timeout
                         )
                 else:
                     await self._environments.DeleteEnvironment(
-                        req, metadata=self._auth_metadata()
+                        req, metadata=self._auth_metadata(), timeout=rpc_timeout
                     )
             except grpc.RpcError as e:
                 raise map_rpc_error(e) from e
