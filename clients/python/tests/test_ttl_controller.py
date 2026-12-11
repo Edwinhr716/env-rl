@@ -155,6 +155,20 @@ def _wait_until_sync(pred: Any, *, timeout_s: float = 2.0) -> None:
         time.sleep(0.002)
 
 
+async def _settle(client: _FakeRenewalClient) -> None:
+    idle = 0
+    prev = client.attempts
+    for _ in range(500):
+        await asyncio.sleep(0)
+        if client.active == 0 and client.attempts == prev:
+            idle += 1
+            if idle >= 3:
+                return
+        else:
+            idle = 0
+            prev = client.attempts
+
+
 def _controller(
     clock: _FakeClock,
     client: _FakeRenewalClient | None = None,
@@ -1552,38 +1566,66 @@ async def test_ttl_controller_stale_loop_callback_rejected_during_runner_close(
         await ctrl.close_async()
 
 
-async def test_ttl_controller_teardown_vs_close_preserves_fence() -> None:
-    """FL-48: teardown_gen is recorded even when concurrent close aborts a queued teardown future."""
+async def test_ttl_controller_teardown_vs_close_preserves_fence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FL-48: teardown_gen is recorded both by close resolving a pending teardown and by cancelled teardown finally."""
     clock = _FakeClock(1000.0)
     ctrl, _, _ = _controller(clock, owns_client=True)
     runner = ctrl._ensure_owned_runner()
     assert runner is not None
+    stub_futs: list[concurrent.futures.Future[Any]] = []
+
+    def _never_run_rcts(
+        coro: Any, _loop: asyncio.AbstractEventLoop
+    ) -> concurrent.futures.Future[Any]:
+        coro.close()
+        fut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+        stub_futs.append(fut)
+        return fut
+
     try:
         await ctrl.track_async("a1", 90.0, "held", run_id="r1", teardown_gen=1)
+        monkeypatch.setattr(_ttl_mod, "_run_coroutine_threadsafe", _never_run_rcts)
 
-        # Block the runner thread so remove_for_teardown_async queues cf_fut without executing yet.
-        gate = threading.Event()
-        release = threading.Event()
-        runner.loop.call_soon_threadsafe(lambda: (gate.set(), release.wait(timeout=5.0)))
-        assert await asyncio.to_thread(gate.wait, 5.0)
-
+        # Case 1: stop the runner before _remove_for_teardown_coro can run; verify close_sync()
+        # itself records the fence before td_task resumes its finally block.
         td_task = asyncio.create_task(
             ctrl.remove_for_teardown_async(["a1"], run_id="r1", teardown_gen=5)
         )
         await _wait_until(lambda: bool(ctrl._pending_teardown_futs))
+        assert not ctrl._is_stale_teardown("held", "r1", 4)
 
-        # Abort the queued teardown via close_sync() while releasing the blocked loop.
-        close_task = asyncio.create_task(asyncio.to_thread(ctrl.close_sync))
-        release.set()
-        await asyncio.wait_for(asyncio.gather(td_task, close_task), timeout=5.0)
+        ctrl.close_sync()
+        assert not td_task.done()
+        assert ctrl._is_stale_teardown("held", "r1", 4)
+        assert ctrl._is_stale_teardown("pooled", None, 4)
+        assert not ctrl._is_stale_teardown("held", "r1", 5)
 
-        # After reuse, teardown_gen=4 must still be fenced out while teardown_gen=5 succeeds.
+        await asyncio.wait_for(td_task, timeout=5.0)
         await ctrl.track_async("stale-r1", 90.0, "held", run_id="r1", teardown_gen=4)
         await ctrl.track_async("stale-pool", 90.0, "pooled", teardown_gen=4)
         await ctrl.track_async("fresh-r1", 90.0, "held", run_id="r1", teardown_gen=5)
         assert "stale-r1" not in ctrl._entries
         assert "stale-pool" not in ctrl._entries
         assert "fresh-r1" in ctrl._entries
+
+        # Case 2: cancel a queued teardown without closing the controller; verify the finally
+        # block in remove_for_teardown_async records the fence on its own.
+        await ctrl.track_async("a2", 90.0, "held", run_id="r2", teardown_gen=5)
+        td_task2 = asyncio.create_task(
+            ctrl.remove_for_teardown_async(["a2"], run_id="r2", teardown_gen=7)
+        )
+        await _wait_until(lambda: len(stub_futs) == 2 and bool(ctrl._pending_teardown_futs))
+        assert not ctrl._is_stale_teardown("held", "r2", 6)
+
+        td_task2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await td_task2
+        assert ctrl._is_stale_teardown("held", "r2", 6)
+        assert ctrl._is_stale_teardown("pooled", None, 6)
+        await ctrl.track_async("stale-r2", 90.0, "held", run_id="r2", teardown_gen=6)
+        assert "stale-r2" not in ctrl._entries
     finally:
         await ctrl.close_async()
 
@@ -1809,6 +1851,220 @@ async def test_ttl_controller_fleet_shared_outage_backoff_caps_rpc_rate() -> Non
             assert not ctrl._is_fleet_backoff_active()
         finally:
             await ctrl.close_async()
+
+
+async def test_ttl_controller_fleet_backoff_threshold_probe_order_and_reset() -> None:
+    """FL-44, FL-46: backoff threshold requires max_inflight distinct ids, probes fewest failures first, and resets on one success."""
+    # 1. Threshold boundary: 15 distinct failing ids out of 100 do not trip backoff; the 16th does.
+    clock = _FakeClock(1000.0)
+    ctrl, client, _ = _controller(clock, max_inflight=16, rng_seed=1)
+    try:
+        for i in range(15):
+            aid = f"fail-{i}"
+            client.always_fail[aid] = RuntimeError("broken")
+            await ctrl.track_async(aid, 90.0, "held", run_id="r1", created_at=940.0)
+        for i in range(85):
+            await ctrl.track_async(f"ok-{i}", 90.0, "held", run_id="r1", created_at=1000.0)
+
+        await _settle(client)
+        assert len(ctrl._fleet_outage_failing_ids) == 15
+        assert not ctrl._is_fleet_backoff_active()
+
+        clock.advance(5.0)
+        await _settle(client)
+        assert len(ctrl._fleet_outage_failing_ids) == 15
+        assert not ctrl._is_fleet_backoff_active()
+
+        client.always_fail["fail-15"] = RuntimeError("broken")
+        await ctrl.track_async("fail-15", 90.0, "held", run_id="r1", created_at=940.0)
+        await _settle(client)
+        assert len(ctrl._fleet_outage_failing_ids) == 16
+        assert ctrl._is_fleet_backoff_active()
+    finally:
+        await ctrl.close_async()
+
+    # 2. Outage probe ordering and partial-recovery reset: when earlier-deadline failing ids
+    # (consecutive_failures >= 1), an already-expired untouched id (deadline <= now), and a
+    # still-live untouched id (consecutive_failures == 0, deadline > now) are ready simultaneously,
+    # the probe selects the still-live untouched id first, and its success clears fleet backoff
+    # counters even while other ids remain in _failing_ids.
+    clock2 = _FakeClock(1000.0)
+    ctrl2, client2, _ = _controller(clock2, max_inflight=4, rng_seed=2)
+    try:
+        for i in range(4):
+            aid = f"early-{i}"
+            client2.always_fail[aid] = RuntimeError("down")
+            await ctrl2.track_async(aid, 90.0, "held", run_id="r1", created_at=940.0)
+        await ctrl2.track_async("later-ok", 90.0, "held", run_id="r1", created_at=990.0)
+
+        await _settle(client2)
+        assert ctrl2._is_fleet_backoff_active()
+        assert ctrl2._fleet_outage_probes >= 1
+        assert ctrl2._fleet_backoff_until > 1000.0
+        assert all(ctrl2._entries[f"early-{i}"].consecutive_failures >= 1 for i in range(4))
+        assert ctrl2._entries["later-ok"].consecutive_failures == 0
+
+        # Track an already-expired untouched id while backoff is active, and gate retries on
+        # early-* and expired-untouched so we observe the exact probe pick and reset state.
+        client2.always_fail["expired-untouched"] = RuntimeError("expired")
+        client2.gate = asyncio.Event()
+        client2.gate_ids = {f"early-{i}" for i in range(4)} | {"expired-untouched"}
+        await ctrl2.track_async("expired-untouched", 90.0, "held", run_id="r1", created_at=900.0)
+        attempts_before = client2.attempts
+        errors_before = len(client2.raised_errors)
+
+        # At t = 1025.0, early-* (deadline 1030.0, cf >= 1), expired-untouched (deadline 990.0,
+        # cf == 0), and later-ok (deadline 1080.0, cf == 0) are all ready simultaneously.
+        clock2.advance(25.0)
+        await _wait_until(lambda: len(client2.calls) == 1)
+
+        assert client2.calls[0][0] == "later-ok"
+        assert len(client2.raised_errors) == errors_before
+        assert client2.attempts >= attempts_before + 1
+        assert len(ctrl2._failing_ids) == 4
+        assert not ctrl2._is_fleet_backoff_active()
+        assert ctrl2._fleet_outage_failing_ids == set()
+        assert ctrl2._fleet_outage_probes == 0
+        assert ctrl2._fleet_backoff_until == 0.0
+        client2.gate.set()
+    finally:
+        await ctrl2.close_async()
+
+    # 3. Recovery blip fallback: if a single probe briefly succeeds and clears backoff while the
+    # remaining environments already have consecutive_failures >= 1, a continued total outage
+    # re-engages fleet backoff once 2T/3 elapses without any renewal succeeding.
+    clock3 = _FakeClock(1000.0)
+    ctrl3, client3, _ = _controller(clock3, max_inflight=4, rng_seed=4)
+    try:
+        for i in range(4):
+            aid = f"blip-{i}"
+            client3.always_fail[aid] = RuntimeError("down")
+            await ctrl3.track_async(aid, 90.0, "held", run_id="r1", created_at=940.0)
+        await _settle(client3)
+        assert ctrl3._is_fleet_backoff_active()
+        assert all(ctrl3._entries[f"blip-{i}"].consecutive_failures >= 1 for i in range(4))
+
+        # Let one probe succeed once, then fail every environment again.
+        blip_id = min(
+            ctrl3._entries,
+            key=lambda aid: (
+                ctrl3._entries[aid].consecutive_failures,
+                ctrl3._entries[aid].last_renewed_at + ctrl3._entries[aid].ttl_s,
+                ctrl3._entries[aid].next_due_at,
+                aid,
+            ),
+        )
+        client3.always_fail.pop(blip_id)
+        for _ in range(10):
+            clock3.advance(1.0)
+            await _settle(client3)
+            if client3.calls:
+                break
+        assert len(client3.calls) >= 1
+        client3.always_fail[blip_id] = RuntimeError("down again")
+        assert not ctrl3._is_fleet_backoff_active()
+
+        # After > 2T/3 (60 s) with zero successes, no_recent_success re-engages fleet backoff.
+        for _ in range(70):
+            clock3.advance(1.0)
+            await _settle(client3)
+        assert ctrl3._is_fleet_backoff_active()
+    finally:
+        await ctrl3.close_async()
+
+
+async def test_ttl_controller_partial_permanent_failure_preserves_healthy_ages() -> None:
+    """FL-44, FL-46: 10% permanently failing environments do not trigger fleet backoff or age out the healthy 90%."""
+    clock = _FakeClock(1000.0)
+    ctrl, client, events = _controller(clock, max_inflight=16, rng_seed=7)
+    try:
+        n_bad = 100
+        n_ok = 900
+        for i in range(n_bad):
+            aid = f"bad-{i}"
+            client.always_fail[aid] = FailedPreconditionError("broken env")
+            await ctrl.track_async(aid, 90.0, "held", run_id="r1")
+        for i in range(n_ok):
+            await ctrl.track_async(f"ok-{i}", 90.0, "held", run_id="r1")
+
+        max_healthy_age = 0.0
+        for _ in range(600):
+            clock.advance(1.0)
+            await _settle(client)
+            now = clock.now()
+            step_max = max(now - ctrl._entries[f"ok-{i}"].last_renewed_at for i in range(n_ok))
+            max_healthy_age = max(max_healthy_age, step_max)
+            assert not ctrl._is_fleet_backoff_active()
+
+        assert max_healthy_age <= 31.0
+        assert sum(1 for e in events if e == ("ttl_late_renewal",)) == n_bad
+        ok_counts: dict[str, int] = {}
+        for aid, _, _ in client.calls:
+            ok_counts[aid] = ok_counts.get(aid, 0) + 1
+        assert len(ok_counts) == n_ok
+        assert min(ok_counts.values()) >= 19
+    finally:
+        await ctrl.close_async()
+
+
+async def test_ttl_controller_post_outage_recovery_restaggers_cadence() -> None:
+    """FL-43, FL-44: after a fleet outage clears, renewals re-stagger across [T/6, T/3) instead of staying in lockstep."""
+    clock = _FakeClock(1000.0)
+    ctrl, client, _ = _controller(clock, max_inflight=16, rng_seed=13)
+    try:
+        n_envs = 300
+        for i in range(n_envs):
+            await ctrl.track_async(f"e-{i}", 90.0, "held", run_id="r1")
+
+        # Establish steady state, then trigger a 40 s full outage.
+        for _ in range(30):
+            clock.advance(1.0)
+            await _settle(client)
+        for i in range(n_envs):
+            client.always_fail[f"e-{i}"] = RuntimeError("UNAVAILABLE")
+        for _ in range(40):
+            clock.advance(1.0)
+            await _settle(client)
+        assert ctrl._is_fleet_backoff_active()
+
+        # Recover: wait for all environments to complete their recovery renewal.
+        client.always_fail.clear()
+        calls_before_recovery = len(client.calls)
+        for _ in range(10):
+            clock.advance(1.0)
+            await _settle(client)
+            if len(client.calls) - calls_before_recovery >= n_envs:
+                break
+        assert not ctrl._is_fleet_backoff_active()
+        assert len(client.calls) - calls_before_recovery >= n_envs
+
+        # Every environment's next post-recovery interval must be re-staggered across [T/6, T/3).
+        intervals = [
+            ctrl._entries[f"e-{i}"].next_due_at - ctrl._entries[f"e-{i}"].last_renewed_at
+            for i in range(n_envs)
+        ]
+        assert all(15.0 <= iv < 30.0 for iv in intervals)
+        assert len({int(iv) for iv in intervals}) >= 12
+
+        # Run 150 s (5 steady-state periods) post-recovery and verify worst-second peak stays staggered.
+        per_second: dict[int, int] = {}
+        recovery_end = clock.now()
+        for _ in range(150):
+            before = len(client.calls)
+            clock.advance(1.0)
+            await _settle(client)
+            sec = int(clock.now() - recovery_end)
+            per_second[sec] = len(client.calls) - before
+
+        assert max(per_second.values()) < n_envs // 4
+        assert ctrl._restagger_ids == set()
+        assert all(
+            ctrl._entries[f"e-{i}"].next_due_at - ctrl._entries[f"e-{i}"].last_renewed_at
+            == pytest.approx(30.0)
+            for i in range(n_envs)
+        )
+    finally:
+        await ctrl.close_async()
 
 
 def test_ttl_controller_injected_asyncio_run_exit_no_error_or_pending_task(
