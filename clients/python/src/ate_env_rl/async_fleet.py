@@ -21,15 +21,17 @@ generation with background sandbox pre-warming and non-blocking batch acquisitio
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import inspect
 import logging
+import threading
 import time
 import weakref
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 from .config import FleetConfig
-from .errors import PreflightError
+from .errors import PreflightError, SandboxStartError
 from .faults import FAULT_PHASE_BEFORE_EPISODE, FAULT_PHASE_DURING_EPISODE
 from .fleet import SandboxFleet, _egress_kwargs, _report, _skipped_checks, _wait_args
 from .handle import SandboxHandle
@@ -58,6 +60,13 @@ from .types import (
 logger = logging.getLogger("sandbox_sdk.async_fleet")
 
 
+@dataclasses.dataclass
+class _InFlightFeatureCheck:
+    task: asyncio.Task[None]
+    waiters: int = 0
+    sync_timeout_s: float | None = None
+
+
 class AsyncSandboxFleet:
     """Awaitable, natively asynchronous wrapper over `SandboxFleet`.
 
@@ -83,9 +92,10 @@ class AsyncSandboxFleet:
                 "loop.add_signal_handler installs"
             )
         self._fleet = sync_fleet or SandboxFleet(config, driver)
-        self._labels_locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
-            weakref.WeakKeyDictionary()
-        )
+        self._feature_check_lock = threading.Lock()
+        self._feature_check_inflight: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, _InFlightFeatureCheck
+        ] = weakref.WeakKeyDictionary()
 
     def close(self, *, wait: bool = True) -> None:
         """Close fleet resources; blocks the calling thread.
@@ -174,76 +184,358 @@ class AsyncSandboxFleet:
         """The image pre-flight's coverage (``FleetConfig.preflight``), set by ``setup()`` or ``run()``."""
         return self._fleet.preflight_coverage
 
-    async def _ensure_labels_checked_async(self) -> None:
-        """Verify server label support and configure driver labels once when opted in."""
-        if not self.config.label_environments:
-            return
-        loop = asyncio.get_running_loop()
-        with self._fleet._lock:
-            lock = self._labels_locks.get(loop)
-            if lock is None:
-                lock = asyncio.Lock()
-                self._labels_locks[loop] = lock
-        async with lock:
-            if self._fleet._labels_checked:
-                return
-            has_check = hasattr(self.backend, "check_labels_async") or hasattr(
-                self.backend, "check_labels"
-            )
-            if not (has_check and hasattr(self.backend, "configure_labels")):
-                raise PreflightError(
-                    f"{type(self.backend).__name__} does not support label_environments"
-                )
-            try:
-                if hasattr(self.backend, "check_labels_async"):
-                    await self.backend.check_labels_async()
-                else:
-                    await asyncio.to_thread(self.backend.check_labels)
-                assert self.owner is not None
-                self.backend.configure_labels(self.run_id, self.owner, self.config.labels)
-            except NotImplementedError as e:
-                raise PreflightError(
-                    f"{type(self.backend).__name__} does not support label_environments: {e}"
-                ) from e
-            self._fleet._labels_checked = True
-
-    async def _labels_preflight_check_async(self) -> PreflightCheck:
-        """Read-only ``labels`` check for ``preflight_report()`` (never mutates driver state)."""
+    # --- Awaitable Lifecycle Methods ---
+    def _backend_supports_labels(self) -> bool:
         has_check = hasattr(self.backend, "check_labels_async") or hasattr(
             self.backend, "check_labels"
         )
-        if not (has_check and hasattr(self.backend, "configure_labels")):
+        return has_check and hasattr(self.backend, "configure_labels")
+
+    def _backend_supports_ttl(self) -> bool:
+        has_check = hasattr(self.backend, "check_time_to_live_async") or hasattr(
+            self.backend, "check_time_to_live"
+        )
+        return has_check and hasattr(self.backend, "configure_time_to_live")
+
+    def _backend_supports_server_features(self) -> bool:
+        return hasattr(self.backend, "check_server_features_async") or hasattr(
+            self.backend, "check_server_features"
+        )
+
+    async def _call_backend_feature_async(
+        self,
+        async_name: str,
+        sync_name: str,
+        *args: Any,
+        timeout_s: float | None = None,
+    ) -> Any:
+        if hasattr(self.backend, async_name):
+            fn = getattr(self.backend, async_name)
+            if timeout_s is not None and SandboxFleet._accepts_timeout_s(fn):
+                return await fn(*args, timeout_s=timeout_s)
+            return await fn(*args)
+        fn = getattr(self.backend, sync_name)
+        if timeout_s is not None and SandboxFleet._accepts_timeout_s(fn):
+            return await asyncio.to_thread(fn, *args, timeout_s=timeout_s)
+        return await asyncio.to_thread(fn, *args)
+
+    async def _ensure_server_features_async(self, *, timeout_s: float | None = None) -> None:
+        """Verify server support for enabled features (labels / TTL) in one RPC (FL-49, FL-63, FL-74)."""
+        need_labels = self.config.label_environments
+        ttl = self.config.time_to_live_s
+        need_ttl = ttl is not None
+        if not need_labels and not need_ttl:
+            return
+        if need_labels and not self._backend_supports_labels():
+            raise PreflightError(
+                f"{type(self.backend).__name__} does not support label_environments"
+            )
+        if need_ttl and not self._backend_supports_ttl():
+            raise PreflightError(
+                f"{type(self.backend).__name__} does not support time_to_live_s"
+            )
+        start = time.monotonic()
+        loop = asyncio.get_running_loop()
+        try:
+            while True:
+                check_labels_now = need_labels and not self._fleet._labels_checked
+                check_ttl_now = need_ttl and not self._fleet._ttl_ready
+                if not check_labels_now and not check_ttl_now:
+                    if need_ttl:
+                        assert ttl is not None
+                        self.backend.configure_time_to_live(ttl)
+                    return
+
+                rem_timeout: float | None = None
+                if timeout_s is not None:
+                    rem_timeout = timeout_s - (time.monotonic() - start)
+                    if rem_timeout <= 0:
+                        raise PreflightError(
+                            SandboxFleet._feature_timeout_message(
+                                check_labels_now, check_ttl_now, timeout_s
+                            )
+                        )
+
+                # Async backend checks pass timeout_s=None and are bounded per-waiter via
+                # asyncio.wait_for + cancel-on-last-waiter, avoiding timeout poisoning and
+                # matching SandboxFleet's timeout_s=None semantics on preflight()/setup().
+                # Sync-only fallbacks run in a worker thread that cancel() cannot abort, so
+                # pass the creating caller's remaining timeout_s to bound the thread.
+                use_shared_async = (
+                    check_labels_now
+                    and check_ttl_now
+                    and hasattr(self.backend, "check_server_features_async")
+                )
+                uses_sync_thread = not use_shared_async and (
+                    (
+                        check_labels_now
+                        and check_ttl_now
+                        and hasattr(self.backend, "check_server_features")
+                    )
+                    or (check_labels_now and not hasattr(self.backend, "check_labels_async"))
+                    or (check_ttl_now and not hasattr(self.backend, "check_time_to_live_async"))
+                )
+                sync_budget = rem_timeout if uses_sync_thread else None
+
+                created_by_me = False
+                with self._feature_check_lock:
+                    inflight = self._feature_check_inflight.get(loop)
+                    if inflight is None or inflight.task.done():
+                        created_by_me = True
+                        task_sync_timeout = sync_budget
+
+                        async def _run_check() -> None:
+                            do_labels = need_labels and not self._fleet._labels_checked
+                            do_ttl = need_ttl and not self._fleet._ttl_ready
+                            run_start = time.monotonic()
+
+                            def _sync_rem(for_labels: bool, for_ttl: bool) -> float | None:
+                                if task_sync_timeout is None:
+                                    return None
+                                left = task_sync_timeout - (time.monotonic() - run_start)
+                                if left <= 0:
+                                    raise PreflightError(
+                                        SandboxFleet._feature_timeout_message(
+                                            for_labels, for_ttl, task_sync_timeout
+                                        )
+                                    )
+                                return left
+
+                            try:
+                                if (
+                                    do_labels
+                                    and do_ttl
+                                    and self._backend_supports_server_features()
+                                ):
+                                    call_to = (
+                                        None
+                                        if hasattr(self.backend, "check_server_features_async")
+                                        else _sync_rem(True, True)
+                                    )
+                                    results = await self._call_backend_feature_async(
+                                        "check_server_features_async",
+                                        "check_server_features",
+                                        ("labels", "time_to_live"),
+                                        timeout_s=call_to,
+                                    )
+                                    failed_details: list[str] = []
+                                    for name in ("labels", "time_to_live"):
+                                        chk = (
+                                            results.get(name) if isinstance(results, dict) else None
+                                        )
+                                        if chk is None:
+                                            failed_details.append(
+                                                f"{type(self.backend).__name__} omitted {name!r} "
+                                                "from check_server_features result"
+                                            )
+                                        elif chk.status != "ok":
+                                            failed_details.append(chk.detail)
+                                    if failed_details:
+                                        details = list(dict.fromkeys(failed_details))
+                                        raise PreflightError("; ".join(details))
+                                else:
+                                    if do_labels:
+                                        call_to = (
+                                            None
+                                            if hasattr(self.backend, "check_labels_async")
+                                            else _sync_rem(True, False)
+                                        )
+                                        await self._call_backend_feature_async(
+                                            "check_labels_async",
+                                            "check_labels",
+                                            timeout_s=call_to,
+                                        )
+                                    if do_ttl:
+                                        call_to = (
+                                            None
+                                            if hasattr(self.backend, "check_time_to_live_async")
+                                            else _sync_rem(False, True)
+                                        )
+                                        await self._call_backend_feature_async(
+                                            "check_time_to_live_async",
+                                            "check_time_to_live",
+                                            timeout_s=call_to,
+                                        )
+                            except NotImplementedError as e:
+                                raise PreflightError(str(e)) from e
+
+                            if do_ttl:
+                                self._fleet._ttl_ready = True
+                            if need_ttl:
+                                assert ttl is not None
+                                try:
+                                    self.backend.configure_time_to_live(ttl)
+                                except NotImplementedError as e:
+                                    raise PreflightError(str(e)) from e
+                            if do_labels:
+                                assert self.owner is not None
+                                try:
+                                    self.backend.configure_labels(
+                                        self.run_id, self.owner, self.config.labels
+                                    )
+                                except NotImplementedError as e:
+                                    raise PreflightError(
+                                        f"{type(self.backend).__name__} does not support "
+                                        f"label_environments: {e}"
+                                    ) from e
+                                self._fleet._labels_checked = True
+
+                        def _on_check_done(done_task: asyncio.Task[None]) -> None:
+                            with self._feature_check_lock:
+                                cur = self._feature_check_inflight.get(loop)
+                                if cur is not None and cur.task is done_task:
+                                    self._feature_check_inflight.pop(loop, None)
+                            if not done_task.cancelled():
+                                done_task.exception()
+
+                        task = loop.create_task(
+                            _run_check(), name="ate-server-feature-check"
+                        )
+                        task.add_done_callback(_on_check_done)
+                        inflight = _InFlightFeatureCheck(
+                            task=task, sync_timeout_s=task_sync_timeout
+                        )
+                        if not task.done():
+                            self._feature_check_inflight[loop] = inflight
+                    inflight.waiters += 1
+                timed_out_locally = False
+                try:
+                    if rem_timeout is not None:
+                        try:
+                            await asyncio.wait_for(
+                                asyncio.shield(inflight.task), timeout=rem_timeout
+                            )
+                        except asyncio.TimeoutError as e:
+                            timed_out_locally = True
+                            assert timeout_s is not None
+                            raise PreflightError(
+                                SandboxFleet._feature_timeout_message(
+                                    check_labels_now, check_ttl_now, timeout_s
+                                )
+                            ) from e
+                    else:
+                        await asyncio.shield(inflight.task)
+                    return
+                except PreflightError:
+                    # If we joined a sync-thread check whose shorter sync_timeout_s expired
+                    # before our own timeout budget, retry once with our remaining budget.
+                    if (
+                        not created_by_me
+                        and not timed_out_locally
+                        and inflight.sync_timeout_s is not None
+                        and (timeout_s is None or inflight.sync_timeout_s < timeout_s)
+                        and (timeout_s is None or (timeout_s - (time.monotonic() - start)) > 0)
+                        and inflight.task.done()
+                        and not inflight.task.cancelled()
+                    ):
+                        exc = inflight.task.exception()
+                        if exc is not None and "Timed out checking " in str(exc):
+                            continue
+                    raise
+                finally:
+                    with self._feature_check_lock:
+                        inflight.waiters -= 1
+                        should_cancel = inflight.waiters == 0 and not inflight.task.done()
+                        if should_cancel and self._feature_check_inflight.get(loop) is inflight:
+                            self._feature_check_inflight.pop(loop, None)
+                    if should_cancel:
+                        inflight.task.cancel()
+        except NotImplementedError as e:
+            raise PreflightError(str(e)) from e
+
+    async def _labels_preflight_check_async(self) -> PreflightCheck:
+        """Read-only ``labels`` check for ``preflight_report()`` (never mutates driver state)."""
+        if not self._backend_supports_labels():
             return PreflightCheck(
                 "labels",
                 "failed",
                 f"{type(self.backend).__name__} does not support label_environments",
             )
         try:
-            if hasattr(self.backend, "check_labels_async"):
-                await self.backend.check_labels_async()
-            else:
-                await asyncio.to_thread(self.backend.check_labels)
+            await self._call_backend_feature_async("check_labels_async", "check_labels")
         except Exception as e:  # noqa: BLE001 - reported, not raised unless strict=True
             return PreflightCheck("labels", "failed", f"{type(e).__name__}: {e}")
         return PreflightCheck("labels", "ok")
 
-    # --- Awaitable Lifecycle Methods ---
+    async def _ttl_preflight_check_async(self) -> PreflightCheck:
+        """Read-only ``time_to_live`` check for ``preflight_report()`` (never mutates driver state)."""
+        if not self._backend_supports_ttl():
+            return PreflightCheck(
+                "time_to_live",
+                "failed",
+                f"{type(self.backend).__name__} does not support time_to_live_s",
+            )
+        try:
+            await self._call_backend_feature_async(
+                "check_time_to_live_async", "check_time_to_live"
+            )
+        except Exception as e:  # noqa: BLE001 - reported, not raised unless strict=True
+            return PreflightCheck("time_to_live", "failed", str(e))
+        return PreflightCheck("time_to_live", "ok")
+
+    async def _server_feature_preflight_checks_async(
+        self, *, connectivity_ok: bool
+    ) -> list[PreflightCheck]:
+        """Read-only ``labels`` and ``time_to_live`` checks, sharing one ``GetServerInfo`` (FL-63)."""
+        need_labels = self.config.label_environments
+        need_ttl = self.config.time_to_live_s is not None
+        if not need_labels and not need_ttl:
+            return []
+        if not connectivity_ok:
+            skipped: list[PreflightCheck] = []
+            if need_labels:
+                skipped.append(
+                    PreflightCheck("labels", "skipped", "the connectivity check failed")
+                )
+            if need_ttl:
+                skipped.append(
+                    PreflightCheck("time_to_live", "skipped", "the connectivity check failed")
+                )
+            return skipped
+        if (
+            need_labels
+            and need_ttl
+            and self._backend_supports_labels()
+            and self._backend_supports_ttl()
+            and self._backend_supports_server_features()
+        ):
+            try:
+                res = await self._call_backend_feature_async(
+                    "check_server_features_async",
+                    "check_server_features",
+                    ("labels", "time_to_live"),
+                )
+                return [res["labels"], res["time_to_live"]]
+            except Exception as e:  # noqa: BLE001 - reported, not raised unless strict=True
+                detail = f"{type(e).__name__}: {e}"
+                return [
+                    PreflightCheck("labels", "failed", detail),
+                    PreflightCheck("time_to_live", "failed", detail),
+                ]
+        out: list[PreflightCheck] = []
+        if need_labels:
+            out.append(await self._labels_preflight_check_async())
+        if need_ttl:
+            out.append(await self._ttl_preflight_check_async())
+        return out
+
     async def preflight(self) -> None:
-        if hasattr(self.backend, "preflight_async"):
-            with self.observer.phase("preflight", backend=self._backend_label):
+        with self.observer.phase("preflight", backend=self._backend_label):
+            if hasattr(self.backend, "preflight_async"):
                 await self.backend.preflight_async()
-                await self._ensure_labels_checked_async()
-        else:
-            await asyncio.to_thread(self._fleet.preflight)
+            else:
+                await asyncio.to_thread(self.backend.preflight)
+            await self._ensure_server_features_async()
 
     async def preflight_report(self, strict: bool = False) -> PreflightReport:
         """As SandboxFleet.preflight_report, on the event loop (FL-4)."""
-        if not hasattr(self.backend, "preflight_async"):
-            return await asyncio.to_thread(self._fleet.preflight_report, strict)
         images = self._fleet._preflight_image_list()
         with self.observer.phase("preflight_report", backend=self._backend_label):
             try:
-                await self.backend.preflight_async()
+                if hasattr(self.backend, "preflight_async"):
+                    await self.backend.preflight_async()
+                else:
+                    await asyncio.to_thread(self.backend.preflight)
                 checks = [PreflightCheck("connectivity", "ok")]
             except Exception as e:  # noqa: BLE001 - reported; strict=True raises
                 checks = [PreflightCheck("connectivity", "failed", f"{type(e).__name__}: {e}")]
@@ -253,13 +545,9 @@ class AsyncSandboxFleet:
                 checks += await self.backend.preflight_checks_async(images)
             elif hasattr(self.backend, "preflight_checks"):
                 checks += await asyncio.to_thread(self.backend.preflight_checks, images)
-            if self.config.label_environments:
-                if checks[0].status != "ok":
-                    checks.append(
-                        PreflightCheck("labels", "skipped", "the connectivity check failed")
-                    )
-                else:
-                    checks.append(await self._labels_preflight_check_async())
+            checks += await self._server_feature_preflight_checks_async(
+                connectivity_ok=(checks[0].status == "ok")
+            )
             return _report(checks, strict)
 
     async def plan(self) -> FleetPlan:
@@ -307,6 +595,7 @@ class AsyncSandboxFleet:
         if self.config.preflight and self._fleet.tasks:
             await self._preflight_images(None)
         plan = await self.plan()
+        self._fleet._warn_ttl_capacity_for_plan(self.config.max_concurrent, plan)
         await self._warm_many(
             [(e.image, e.egress_policy, e.template_id, e.rootfs_image, e.replicas)
              for e in plan.entries],
@@ -366,6 +655,8 @@ class AsyncSandboxFleet:
             sized = {pool: replicas for pool in pools}
         else:
             sized = self._fleet._size_pools(self._fleet._pool_counts()[0], pools)
+        if any(rep > 0 for rep in sized.values()):
+            await self._ensure_server_features_async()
         self._fleet._set_warm_targets(sized)
         work = []
         for pool in pools:
@@ -376,13 +667,14 @@ class AsyncSandboxFleet:
     async def _warm_many(
         self, work: list[tuple[str, EgressPolicy | None, str, str | None, int]], wait: bool
     ) -> None:
+        if any(w[4] > 0 for w in work):
+            await self._ensure_server_features_async()
         self._fleet._set_warm_targets(
             {(img, _egress_policy_key(policy)): rep for img, policy, _, _, rep in work}
         )
         work = [w for w in work if w[4] > 0]
         if not work:
             return
-        await self._ensure_labels_checked_async()
         sem = asyncio.Semaphore(self.config.warm_parallelism)
 
         async def _warm_one(item: tuple[str, EgressPolicy | None, str, str | None, int]) -> None:
@@ -428,7 +720,7 @@ class AsyncSandboxFleet:
         returns."""
         replicas = max(0, int(replicas))
         if replicas > 0:
-            await self._ensure_labels_checked_async()
+            await self._ensure_server_features_async()
         egress_policy = self._fleet._effective_policy(egress_policy)
         self._fleet._set_warm_targets({(image, _egress_policy_key(egress_policy)): replicas})
         egress = _egress_kwargs(egress_policy)
@@ -535,6 +827,17 @@ class AsyncSandboxFleet:
                 raise
 
     async def _acquire_task(self, task_obj: Task, timeout_s: float | None) -> SandboxHandle:
+        to_s = timeout_s or self.config.acquire_timeout_s
+        need_features = self.config.time_to_live_s is not None or self.config.label_environments
+        feature_check_start = time.monotonic()
+        await self._ensure_server_features_async(timeout_s=to_s)
+        remaining_to_s = to_s
+        if need_features:
+            remaining_to_s = to_s - (time.monotonic() - feature_check_start)
+            if remaining_to_s <= 0:
+                raise SandboxStartError(
+                    f"Timed out acquiring sandbox for task {task_obj.id} after {to_s:g}s"
+                )
         # ttfi starts when the caller asked for a sandbox: before the slot
         # wait, which ran already and left its length in the context.
         acquire_started_at = time.monotonic() - (current_slot_wait_s.get() or 0.0)
@@ -544,8 +847,6 @@ class AsyncSandboxFleet:
             rootfs_image = None
         else:
             template_id, rootfs_image = await self._ensure_template_for_image_async(task_obj.image)
-        to_s = timeout_s or self.config.acquire_timeout_s
-        await self._ensure_labels_checked_async()
 
         if hasattr(self.backend, "acquire_async"):
             with task_context(
@@ -556,7 +857,7 @@ class AsyncSandboxFleet:
                 raw_inst = await self.backend.acquire_async(
                     template_id,
                     self._fleet.run_id,
-                    timeout_s=to_s,
+                    timeout_s=remaining_to_s,
                     rootfs_image=rootfs_image,
                     **egress,
                 )
@@ -570,7 +871,7 @@ class AsyncSandboxFleet:
                     self.backend.acquire,
                     template_id,
                     self._fleet.run_id,
-                    timeout_s=to_s,
+                    timeout_s=remaining_to_s,
                     rootfs_image=rootfs_image,
                     **egress,
                 )
@@ -873,8 +1174,14 @@ class AsyncSandboxFleet:
             self._fleet.report = report
             report.environment = self._fleet.describe_environment(concurrency=max(1, c))
             try:
+                if tasks:
+                    await self._ensure_server_features_async()
                 if self.config.preflight:
                     await self._preflight_images(report)
+                if tasks:
+                    with self._fleet._lock:
+                        warm = sum(self._fleet._warm_targets.values())
+                    self._fleet._warn_ttl_capacity(max(max(1, c), warm))
                 await asyncio.gather(*(_worker(i, t) for i, t in enumerate(tasks)))
             finally:
                 # As in SandboxFleet.run(): the pass is spent when the run ends.

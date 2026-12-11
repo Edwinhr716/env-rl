@@ -814,6 +814,61 @@ and set `label_environments=True`:
       | jq -r '.items[] | (.data.labels // "{}" | fromjson) as $l | select($l["ate-env.dev/run-id"] == "<run-id>") | [.metadata.name, ($l["ate-env.dev/owner"] // "")] | @tsv'
     ```
 
+### Expire leaked environments with a fleet time to live
+
+Set `FleetConfig.time_to_live_s` (defaults to `None`, minimum
+`ate_env_rl.config.MIN_TIME_TO_LIVE_S` = `90.0` s, maximum
+`ate_env_rl.config.MAX_TIME_TO_LIVE_S` = `9_223_372_036.0` s, validated
+synchronously) to attach a server-side deadline to every environment a fleet
+creates:
+
+```python
+cfg = FleetConfig(
+    backend="substrate",
+    time_to_live_s=90.0,
+)
+```
+
+When `time_to_live_s` is set, cold and warm creates pass `time_to_live`.
+`SubstrateBackendDriver` tracks every owned environment (active, warm-pooled,
+and while `suspend()` runs) and renews it on a staggered `T / 3` schedule after
+an initial random delay in `[T / 6, T / 3)`. Each `set_time_to_live` call uses
+a `10.0` s timeout. Failed renewals retry with jittered exponential backoff (`1`
+s, `2` s, `4` s, capped at `5.0` s) without blocking rollouts, with fleet-wide
+shared outage backoff limiting retry probes when multiple environments fail
+together. Up to 16 renewals run concurrently, ordered by earliest expiration
+deadline.
+
+`ate-env-api` must run with `--environment-store=configmaps`. `preflight()`,
+`setup()`, `preflight_report()`, and the first create or warm check
+`GetServerInfo` for the `time_to_live` feature (`UNIMPLEMENTED` fails the
+check). When `label_environments=True` is also enabled, both checks share a
+single `GetServerInfo` RPC.
+
+Steady-state renewal sends `3N / T` writes/s across `N` environments, so one
+`ate-env-api` replica supports at most `N <= QPS * T / 3` before counting
+creates and deletes (the default `defaultEnvironmentStoreQPS` is 50 with a burst
+of 100). `setup()` and `run()` log a warning when the planned rate `3N / T`
+exceeds 25 writes/s (half of a single default replica's 50 QPS limit).
+
+The fleet-wide longest safe server outage or network partition is
+`2T / 3 - timeout - max_backoff - max(0, N - burst) / QPS` (with `timeout` = 10
+s and `max_backoff` = 5 s). On one default replica at `T = 90` s, this bound is
+`45` s up to `N <= 100` environments and drops continuously above `burst`.
+
+When `SubstrateBackendDriver` owns its clients (the default for both
+`SandboxFleet` and `AsyncSandboxFleet`), renewals run on a dedicated
+`LoopRunner` thread (`ate-substrate-driver-ttl`) with its own `Client`. Blocking
+the caller's asyncio event loop does not delay renewals on that path. Native
+C/C++ extensions that hold the Python GIL longer than the safe outage window can
+still pause the dedicated renewal thread.
+
+When `AsyncSandboxFleet` wraps a driver built with an injected `client`,
+renewals run on the caller's event loop instead of a separate thread. Blocking
+that event loop longer than
+`2T / 3 - timeout - max_backoff - max(0, N - burst) / QPS` risks losing live
+environments.
+
 ### Concurrency
 
 One `Client` multiplexes any number of concurrent operations over a
@@ -1001,12 +1056,16 @@ matches: the base template's pools, narrowed by `node_selector` and the image's
 `placement` labels, as for the image pre-flight below; ate-env-api needs the
 global viewer binding to list them). The placement check reads only the base
 template's pools: an image routed through `image_templates` adds no selector,
-and no check reads the pools of the templates it routes to. A check whose RPC the server does not serve is `skipped`. A failed check
-is reported, not raised: `report.ok`, `report.failed`, and `report.check(name)`
-read it, and `preflight_report(strict=True)` raises `PreflightError` naming the
-failed checks. `preflight()`, which `setup()` and `run()` call, stays the
-connectivity check alone and raises on failure. The observer records the call
-as the phase `preflight_report`.
+and no check reads the pools of the templates it routes to. When
+`label_environments=True` or `time_to_live_s` is set, `labels` and
+`time_to_live` checks verify `GetServerInfo` support as well (sharing one RPC
+when both are enabled; `UNIMPLEMENTED` marks them `failed`). Other checks whose
+RPC the server does not serve are `skipped`. A failed check is reported, not
+raised: `report.ok`, `report.failed`, and `report.check(name)` read it, and
+`preflight_report(strict=True)` raises `PreflightError` naming the failed
+checks. `preflight()`, which `setup()` and `run()` call, runs the connectivity
+check and any configured server feature checks, raising on failure. The observer
+records the call as the phase `preflight_report`.
 
 `FleetConfig(preflight=True)` warms those pools before the run: `run()` puts
 every loaded task's digest-pinned image on every node of the pools its creates
@@ -1241,7 +1300,11 @@ recorded: the `ate_env_client.release` span and the
 it in `ate_env_fleet_release_failures_total`, and the environment stays owned
 by the driver, so `teardown()` (the run's reap) tries the delete again and
 raises `InfrastructureError` if it still fails. An environment that is
-already gone (NotFound) counts as released.
+already gone (NotFound) counts as released. `RunReport.to_dict()["ttl"]` reports
+`late_renewals`, `lost_held`, and `lost_pooled`, matching
+`report.ttl_late_renewals`, `report.ttl_lost_held`, and
+`report.ttl_lost_pooled` (`report.summary()` appends a `ttl:` line when any of
+these counts is nonzero).
 
 `fault_classification` groups failed tasks into the three fault tiers
 (`tier1_before_episode`, `tier2_policy`, `tier3_during_episode`) and computes
@@ -1315,10 +1378,12 @@ recording, even for a later fleet with `enable_metrics=False`. The fleet records
 `ate_env_fleet_phase_latency_seconds`, `ate_env_fleet_task_latency_seconds`,
 `ate_env_fleet_run_latency_seconds`, `ate_env_fleet_claims_total`,
 `ate_env_fleet_tasks_total`, `ate_env_fleet_warm_replicas`,
-`ate_env_fleet_release_failures_total` and `ate_env_fleet_faults_total`
-(`strategy, backend, tier, category`), and the client records
-`ate_env_client_faults_total` (`operation, tier, category`, lazily registered
-on first fault observation across the 14 classified client and handle
+`ate_env_fleet_release_failures_total`, `ate_env_fleet_faults_total`
+(`strategy, backend, tier, category`),
+`ate_env_fleet_ttl_late_renewals_total` (`backend`), and
+`ate_env_fleet_ttl_lost_environments_total` (`backend, state`), and the client
+records `ate_env_client_faults_total` (`operation, tier, category`, lazily
+registered on first fault observation across the 14 classified client and handle
 operations) alongside `ate_env_client_{acquire,exec,suspend,warm_claim,release}_seconds`
 (`warm_claim` is the time to validate a warm claim; the resume itself
 happens on the first guest request, so it lands in the first `exec`).
@@ -1346,7 +1411,8 @@ import. Labels are limited to `phase`, `backend` (`substrate` or `mock`),
 `family` (the task's repo family, see `ate_env_rl.observability.repo_family`),
 `strategy`, `status` (`ok`, `error`, or `cancelled` for a cancelled or
 interrupted block), `tier`, `category` (the 13 closed fault-tier pairs),
-and `operation` (the 14 classified client and handle span suffixes);
+`operation` (the 14 classified client and handle span suffixes), and `state`
+(`held` or `pooled` on `ate_env_fleet_ttl_lost_environments_total`);
 environment ids, run ids, commands, paths, error text and image tags never
 become labels. `family` has at most
 `ate_env_rl.observability.MAX_FAMILIES` (64) values per process: the first 64
