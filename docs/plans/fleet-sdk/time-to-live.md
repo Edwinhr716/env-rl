@@ -241,12 +241,14 @@ dependencies (matching `AGENTS.md`).
   Each backoff delay is jittered uniformly in `[0.5 * delay, delay]` (staying at or below `5.0` s).
   Retries continue at jittered `5.0` s indefinitely until a renewal succeeds, returns
   `NotFoundError`, or the id leaves the renewal set. When consecutive failures reach
-  `min(max_inflight, N)` across at least two failing environments, the controller also enters a
-  fleet-wide shared outage backoff (one earliest-deadline probe in flight at a time, using the same
-  jittered `1 s, 2 s, 4 s, 5 s` schedule) so a fast outage or permanent error (`UNIMPLEMENTED`,
-  `FailedPreconditionError`) drops fleet retry traffic below 1 RPC/s instead of multiplying the
-  steady-state rate; the first successful renewal clears the shared backoff immediately and resumes
-  full concurrency.
+  `min(max_inflight, N)` across at least `min(max_inflight, N)` distinct failing environments
+  (minimum 2), the controller also enters a fleet-wide shared outage backoff (one probe in flight at
+  a time, choosing the ready entry with the fewest consecutive failures and breaking ties by
+  earliest deadline, using the same jittered `1 s, 2 s, 4 s, 5 s` schedule) so a fast outage or
+  permanent error (`UNIMPLEMENTED`, `FailedPreconditionError`) drops fleet retry traffic below 1
+  RPC/s instead of multiplying the steady-state rate while preventing isolated broken environments
+  from starving healthy ones; the first successful renewal clears the shared backoff immediately and
+  resumes full concurrency.
 - Failure logs are rate-limited at the fleet level: the driver logs the first failure immediately,
   then emits at most one fleet-level summary `WARNING` per `T / 3` interval (reporting the number of
   failing environments, total failed attempts since the last summary, and one representative error,
