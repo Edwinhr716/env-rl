@@ -40,6 +40,8 @@ __all__ = [
     "CommandExecutionError",
     "CommandTimeoutError",
     "PreflightError",
+    "is_environment_not_found",
+    "is_sandbox_loss_error",
 ]
 
 
@@ -301,3 +303,49 @@ class CommandExecutionError(EnvError):
 
 class CommandTimeoutError(CommandExecutionError, TimeoutError):
     """Raised in strict mode (check=True) when a command hit its deadline."""
+
+
+_CORE_SANDBOX_LOSS_GRPC_CODES = frozenset(
+    {
+        grpc.StatusCode.NOT_FOUND,
+        grpc.StatusCode.UNAVAILABLE,
+        grpc.StatusCode.INTERNAL,
+        grpc.StatusCode.ABORTED,
+    }
+)
+
+_SANDBOX_LOSS_GRPC_CODES = _CORE_SANDBOX_LOSS_GRPC_CODES | {
+    grpc.StatusCode.UNKNOWN,
+    None,
+}
+
+
+def is_environment_not_found(exc: NotFoundError) -> bool:
+    """Whether a ``NotFoundError`` names a missing environment or actor."""
+    msg = str(exc).lower()
+    return "environment" in msg or "actor" in msg
+
+
+def is_sandbox_loss_error(exc: BaseException, *, not_found_means_lost: bool = False) -> bool:
+    """Whether ``exc`` from a guest call signals a lost sandbox (FL-58).
+
+    Returns True for ``SandboxUnavailableError``, ``SandboxStartError``, and
+    unmapped raw ``RpcError`` or ``NotFoundError`` values (such as from
+    ``check_egress``) whose status or message indicates the sandbox or data
+    plane is gone or unreachable. Raw ``DEADLINE_EXCEEDED`` on unmapped calls
+    like ``check_egress`` stays excluded because ``check_egress``'s ``timeout``
+    is a caller-chosen gRPC deadline on a potentially healthy or waking
+    sandbox.
+
+    ``CommandTimeoutError``, ``asyncio.CancelledError``, bare
+    ``InfrastructureError``, ``CommandStartError``, ``SandboxProtocolError``,
+    and ``ProcessExitedError`` return False; callers that want to discard a
+    sandbox after timeouts or cancellations should call ``release()``.
+    """
+    if isinstance(exc, (SandboxUnavailableError, SandboxStartError)):
+        return True
+    if isinstance(exc, RpcError):
+        return exc.code in _SANDBOX_LOSS_GRPC_CODES
+    if isinstance(exc, NotFoundError):
+        return True if not_found_means_lost else is_environment_not_found(exc)
+    return False

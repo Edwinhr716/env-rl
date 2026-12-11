@@ -30,6 +30,7 @@ from ..client import Client as AteClient
 from ..config import TracerConfig
 from ..env import Env as AteEnv
 from ..errors import (
+    _CORE_SANDBOX_LOSS_GRPC_CODES,
     CommandStartError,
     FailedPreconditionError,
     InfrastructureError,
@@ -40,6 +41,7 @@ from ..errors import (
     SandboxProtocolError,
     SandboxStartError,
     SandboxUnavailableError,
+    is_environment_not_found,
 )
 from ..loop_runner import LoopRunner
 from ..types import (
@@ -52,6 +54,11 @@ from ..types import (
 from .base import RuntimeGuestHook
 
 logger = logging.getLogger("ate_env_rl.runtime.substrate_env_client")
+
+
+_GUEST_RETRYABLE_GRPC_CODES = _CORE_SANDBOX_LOSS_GRPC_CODES | {
+    grpc.StatusCode.DEADLINE_EXCEEDED,
+}
 
 
 def guest_infra_error(e: Exception, env_id: str) -> InfrastructureError:
@@ -75,19 +82,12 @@ def guest_infra_error(e: Exception, env_id: str) -> InfrastructureError:
         # FailedPreconditionError.
         return SandboxProtocolError(str(e), sandbox_id=env_id)
     if isinstance(e, NotFoundError):
-        msg = str(e).lower()
-        if "environment" in msg or "actor" in msg:
+        if is_environment_not_found(e):
             return SandboxUnavailableError(str(e), sandbox_id=env_id)
         return CommandStartError(str(e), sandbox_id=env_id)
     if isinstance(e, RpcError):
         status_name = f"grpc {e.code.name}" if e.code else "grpc RpcError"
-        if e.code in (
-            grpc.StatusCode.NOT_FOUND,
-            grpc.StatusCode.UNAVAILABLE,
-            grpc.StatusCode.DEADLINE_EXCEEDED,
-            grpc.StatusCode.INTERNAL,
-            grpc.StatusCode.ABORTED,
-        ):
+        if e.code in _GUEST_RETRYABLE_GRPC_CODES:
             return SandboxUnavailableError(str(e), sandbox_id=env_id, status=status_name)
         return SandboxProtocolError(str(e), sandbox_id=env_id, status=status_name)
     return InfrastructureError(str(e), sandbox_id=env_id)

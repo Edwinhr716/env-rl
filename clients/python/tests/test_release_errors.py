@@ -21,17 +21,38 @@ the run's reap, which retries the delete and raises if it still fails.
 
 from __future__ import annotations
 
+import asyncio
+
+import grpc
 import pytest
 
-from ate_env_rl import AsyncSandboxFleet, FleetConfig, Task
+import ate_env_rl.async_fleet as async_fleet_mod
+import ate_env_rl.fleet as fleet_mod
+from ate_env_rl import AsyncSandboxFleet, FleetConfig, SandboxFleet, Task
+from ate_env_rl._gen.ateenv.v1alpha import env_pb2
+from ate_env_rl.backend.mock import MockBackendDriver
 from ate_env_rl.backend.substrate import SubstrateBackendDriver
 from ate_env_rl.config import ObservabilityConfig
 from ate_env_rl.errors import (
+    START_FAILURE_CRASHED,
+    START_FAILURE_NO_CAPACITY,
+    CommandExecutionError,
+    CommandStartError,
+    CommandTimeoutError,
     FailedPreconditionError,
     InfrastructureError,
+    InvalidArgumentError,
     NotFoundError,
+    ProcessExitedError,
+    RpcError,
+    SandboxProtocolError,
+    SandboxStartError,
+    SandboxUnavailableError,
+    is_sandbox_loss_error,
 )
 from ate_env_rl.observability import Observer, RunReport
+
+from .fakes import FakeProc
 
 IMG = "docker.io/library/python@sha256:" + "c" * 64
 
@@ -386,3 +407,592 @@ def test_fleet_close_raises_the_backend_close_error_when_the_teardown_succeeds(
     with pytest.raises(RuntimeError, match="channel close failed"):
         fleet.close()
     assert "Backend close failed" not in caplog.text
+
+
+class _SubUnavailable(SandboxUnavailableError):
+    pass
+
+
+class _SubStart(SandboxStartError):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("exc", "not_found_means_lost", "expected"),
+    [
+        pytest.param(SandboxUnavailableError("u"), False, True, id="unavailable"),
+        pytest.param(SandboxStartError("s", reason=START_FAILURE_CRASHED), False, True, id="start"),
+        pytest.param(_SubUnavailable("su"), False, True, id="sub-unavailable"),
+        pytest.param(_SubStart("ss"), False, True, id="sub-start"),
+        pytest.param(RpcError("nf", grpc.StatusCode.NOT_FOUND), False, True, id="rpc-not-found"),
+        pytest.param(RpcError("un", grpc.StatusCode.UNAVAILABLE), False, True, id="rpc-unavail"),
+        pytest.param(RpcError("in", grpc.StatusCode.INTERNAL), False, True, id="rpc-internal"),
+        pytest.param(RpcError("ab", grpc.StatusCode.ABORTED), False, True, id="rpc-aborted"),
+        pytest.param(RpcError("uk", grpc.StatusCode.UNKNOWN), False, True, id="rpc-unknown"),
+        pytest.param(RpcError("no-code", None), False, True, id="rpc-none"),
+        pytest.param(
+            RpcError("dl", grpc.StatusCode.DEADLINE_EXCEEDED), False, False, id="rpc-deadline"
+        ),
+        pytest.param(
+            RpcError("re", grpc.StatusCode.RESOURCE_EXHAUSTED), False, False, id="rpc-exhausted"
+        ),
+        pytest.param(
+            RpcError("ui", grpc.StatusCode.UNIMPLEMENTED), False, False, id="rpc-unimplemented"
+        ),
+        pytest.param(
+            RpcError("ia", grpc.StatusCode.INVALID_ARGUMENT), False, False, id="rpc-invalid-arg"
+        ),
+        pytest.param(
+            RpcError("pd", grpc.StatusCode.PERMISSION_DENIED), False, False, id="rpc-perm-denied"
+        ),
+        pytest.param(
+            RpcError("fp", grpc.StatusCode.FAILED_PRECONDITION), False, False, id="rpc-failed-pre"
+        ),
+        pytest.param(NotFoundError("environment x missing"), False, True, id="nf-environment"),
+        pytest.param(NotFoundError("Actor y gone"), False, True, id="nf-actor"),
+        pytest.param(NotFoundError("no such file"), False, False, id="nf-file-default"),
+        pytest.param(NotFoundError("no such file"), True, True, id="nf-file-check-egress"),
+        pytest.param(CommandStartError("cs"), False, False, id="command-start"),
+        pytest.param(SandboxProtocolError("sp"), False, False, id="sandbox-protocol"),
+        pytest.param(ProcessExitedError("pe"), False, False, id="process-exited"),
+        pytest.param(InfrastructureError("bare"), False, False, id="bare-infra"),
+        pytest.param(CommandTimeoutError("to"), False, False, id="command-timeout"),
+        pytest.param(asyncio.CancelledError("cancel"), False, False, id="cancelled"),
+    ],
+)
+def test_fl58_is_sandbox_loss_error(exc, not_found_means_lost, expected):
+    """FL-58: is_sandbox_loss_error classifies loss subclasses, raw RPCs, and non-loss errors."""
+    assert is_sandbox_loss_error(exc, not_found_means_lost=not_found_means_lost) is expected
+
+
+_FL58_ERROR_PARAMS = [
+    pytest.param(
+        SandboxUnavailableError,
+        lambda label, sid: SandboxUnavailableError(f"{label} failed", sandbox_id=sid),
+        id="SandboxUnavailableError",
+    ),
+    pytest.param(
+        SandboxStartError,
+        lambda label, sid: SandboxStartError(
+            f"{label} failed", sandbox_id=sid, reason=START_FAILURE_CRASHED
+        ),
+        id="SandboxStartError-crashed",
+    ),
+    pytest.param(
+        SandboxStartError,
+        lambda label, sid: SandboxStartError(
+            f"{label} failed", sandbox_id=sid, reason=START_FAILURE_NO_CAPACITY
+        ),
+        id="SandboxStartError-no-capacity",
+    ),
+    pytest.param(
+        SandboxStartError,
+        lambda label, sid: SandboxStartError(f"{label} failed", sandbox_id=sid, reason=None),
+        id="SandboxStartError-none",
+    ),
+    pytest.param(
+        _SubUnavailable,
+        lambda label, sid: _SubUnavailable(f"{label} failed", sandbox_id=sid),
+        id="SubUnavailable",
+    ),
+    pytest.param(
+        _SubStart,
+        lambda label, sid: _SubStart(f"{label} failed", sandbox_id=sid),
+        id="SubStart",
+    ),
+]
+
+_FL58_SYNC_CALLS = [
+    pytest.param("exec", "exec", lambda h: h.exec("echo hi"), id="exec"),
+    pytest.param("write_file", "write_file", lambda h: h.write_file("/a", "b"), id="write_file"),
+    pytest.param(
+        "read_file_bytes", "read_file_bytes", lambda h: h.read_file_bytes("/a"), id="read_file"
+    ),
+    pytest.param("initialize", "initialize", lambda h: h.initialize("echo init"), id="initialize"),
+    pytest.param(
+        "check_egress",
+        "check_egress",
+        lambda h: h.check_egress(["example.com"]),
+        id="check_egress",
+    ),
+]
+
+_FL58_ASYNC_CALLS = [
+    pytest.param("exec_async", "exec_async", lambda h: h.exec_async("echo hi"), id="exec_async"),
+    pytest.param(
+        "write_file_async",
+        "write_file_async",
+        lambda h: h.write_file_async("/a", "b"),
+        id="write_file_async",
+    ),
+    pytest.param(
+        "read_file_bytes_async",
+        "read_file_bytes_async",
+        lambda h: h.read_file_bytes_async("/a"),
+        id="read_file_async",
+    ),
+    pytest.param(
+        "check_egress_async",
+        "check_egress_async",
+        lambda h: h.check_egress_async(["example.com"]),
+        id="check_egress_async",
+    ),
+]
+
+
+@pytest.mark.parametrize("via", ["fleet", "handle"])
+@pytest.mark.parametrize(("err_cls", "err_factory"), _FL58_ERROR_PARAMS)
+@pytest.mark.parametrize(("label", "rt_attr", "call_fn"), _FL58_SYNC_CALLS)
+async def test_fl58_recycle_deletes_after_sandbox_loss_error(
+    fake_stack,
+    monkeypatch,
+    lifecycle_rpc_spy,
+    phase_recorder,
+    label,
+    rt_attr,
+    call_fn,
+    err_cls,
+    err_factory,
+    via,
+):
+    """FL-58: all 5 sync guest methods delete on recycle after sandbox-loss errors."""
+    client, fakes = fake_stack
+    suspends, deletes = lifecycle_rpc_spy
+    ctx = f"({label}, {err_cls.__name__}, {via})"
+
+    def _run() -> None:
+        fleet = SandboxFleet(
+            FleetConfig(backend="substrate", endpoint=client.endpoint, template="tmpl-test")
+        )
+        phases = phase_recorder(fleet._obs)
+        try:
+            h = fleet.acquire(Task(id=f"sync-{label}-{via}", image=IMG))
+
+            def _fail(*args, **kwargs):
+                raise err_factory(label, h.sandbox_id)
+
+            monkeypatch.setattr(h.runtime, rt_attr, _fail)
+            with pytest.raises(err_cls):
+                call_fn(h)
+            suspends.clear()
+            deletes.clear()
+            phases.clear()
+            if via == "fleet":
+                fleet.recycle(h)
+                assert phases == ["release"], f"{ctx}: expected release phase, got {phases}"
+            else:
+                h.recycle()
+            assert ("ate-env", h.sandbox_id) not in fakes.environments.environments, ctx
+            assert suspends == [], f"{ctx}: unexpected suspend {suspends}"
+            assert deletes == [h.sandbox_id], f"{ctx}: expected delete, got {deletes}"
+            assert fleet.pool_size(IMG) == 0, ctx
+        finally:
+            fleet.close()
+
+    await asyncio.to_thread(_run)
+
+
+@pytest.mark.parametrize("via", ["fleet", "handle"])
+@pytest.mark.parametrize(("err_cls", "err_factory"), _FL58_ERROR_PARAMS)
+@pytest.mark.parametrize(("label", "rt_attr", "call_fn"), _FL58_ASYNC_CALLS)
+async def test_fl58_recycle_deletes_after_sandbox_loss_error_async(
+    fake_stack,
+    monkeypatch,
+    lifecycle_rpc_spy,
+    phase_recorder,
+    label,
+    rt_attr,
+    call_fn,
+    err_cls,
+    err_factory,
+    via,
+):
+    """FL-58: all 4 async guest methods delete on recycle after sandbox-loss errors."""
+    client, fakes = fake_stack
+    suspends, deletes = lifecycle_rpc_spy
+    ctx = f"({label}, {err_cls.__name__}, {via})"
+
+    fleet = AsyncSandboxFleet(
+        FleetConfig(backend="substrate", endpoint=client.endpoint, template="tmpl-test")
+    )
+    phases = phase_recorder(fleet.observer)
+    try:
+        h = await fleet.acquire(Task(id=f"async-{label}-{via}", image=IMG))
+
+        async def _fail_async(*args, **kwargs):
+            raise err_factory(label, h.sandbox_id)
+
+        monkeypatch.setattr(h.runtime, rt_attr, _fail_async)
+        with pytest.raises(err_cls):
+            await call_fn(h)
+        suspends.clear()
+        deletes.clear()
+        phases.clear()
+        if via == "fleet":
+            await fleet.recycle(h)
+            assert phases == ["release"], f"{ctx}: expected release phase, got {phases}"
+        else:
+            await h.recycle_async()
+        assert ("ate-env", h.sandbox_id) not in fakes.environments.environments, ctx
+        assert suspends == [], f"{ctx}: unexpected suspend {suspends}"
+        assert deletes == [h.sandbox_id], f"{ctx}: expected delete, got {deletes}"
+        assert fleet.pool_size(IMG) == 0, ctx
+    finally:
+        await fleet.teardown()
+        await fleet.close_async()
+
+
+async def test_fl58_mock_trace_records_delete_after_sandbox_loss(monkeypatch):
+    """FL-58: trace mode emits 'delete' rather than 'suspend' on MockBackendDriver."""
+    trace_events: list[str] = []
+    monkeypatch.setattr(fleet_mod, "is_trace_mode", lambda: True)
+    monkeypatch.setattr(async_fleet_mod, "is_trace_mode", lambda: True)
+    monkeypatch.setattr(fleet_mod, "record_trace_event", lambda ev, **kw: trace_events.append(ev))
+    monkeypatch.setattr(
+        async_fleet_mod, "record_trace_event", lambda ev, **kw: trace_events.append(ev)
+    )
+
+    mock_sync = SandboxFleet(driver=MockBackendDriver())
+    try:
+        h_mock = mock_sync.acquire(Task(id="mock-sync", image=IMG))
+        h_mock.runtime.set_response(
+            "dead", SandboxUnavailableError("lost", sandbox_id=h_mock.sandbox_id)
+        )
+        with pytest.raises(SandboxUnavailableError):
+            h_mock.exec("dead")
+        trace_events.clear()
+        mock_sync.recycle(h_mock)
+        assert trace_events == ["delete"]
+        assert h_mock.sandbox_id not in mock_sync.backend.instances
+    finally:
+        mock_sync.close()
+
+    mock_async = AsyncSandboxFleet(driver=MockBackendDriver())
+    try:
+        h_mock_async = await mock_async.acquire(Task(id="mock-async", image=IMG))
+        h_mock_async.runtime.set_response(
+            "dead", SandboxStartError("crashed", sandbox_id=h_mock_async.sandbox_id)
+        )
+        with pytest.raises(SandboxStartError):
+            await h_mock_async.exec_async("dead")
+        trace_events.clear()
+        await mock_async.recycle(h_mock_async)
+        assert trace_events == ["delete"]
+        assert h_mock_async.sandbox_id not in mock_async.backend.instances
+    finally:
+        await mock_async.teardown()
+        await mock_async.close_async()
+
+
+async def test_fl58_recycle_deletes_when_suspend_would_succeed(
+    fake_stack, monkeypatch, lifecycle_rpc_spy, phase_recorder
+):
+    """FL-58: real gRPC sandbox-loss errors delete on recycle while actors are RUNNING."""
+    client, fakes = fake_stack
+    suspends, deletes = lifecycle_rpc_spy
+
+    def _run() -> None:
+        fleet = SandboxFleet(
+            FleetConfig(backend="substrate", endpoint=client.endpoint, template="tmpl-test")
+        )
+        phases = phase_recorder(fleet._obs)
+        try:
+            h_unavail = fleet.acquire(Task(id="t-unavail", image=IMG))
+            h_start = fleet.acquire(Task(id="t-start", image=IMG))
+            h_egress_unavail = fleet.acquire(Task(id="t-egress-unavail", image=IMG))
+            h_egress_unknown = fleet.acquire(Task(id="t-egress-unknown", image=IMG))
+            h_egress_none = fleet.acquire(Task(id="t-egress-none", image=IMG))
+            h_egress_gone = fleet.acquire(Task(id="t-egress-gone", image=IMG))
+            h_egress_reworded = fleet.acquire(Task(id="t-egress-reworded", image=IMG))
+            h_healthy = fleet.acquire(Task(id="t-healthy", image=IMG))
+            all_handles = (
+                h_unavail,
+                h_start,
+                h_egress_unavail,
+                h_egress_unknown,
+                h_egress_none,
+                h_egress_gone,
+                h_egress_reworded,
+                h_healthy,
+            )
+            for h in all_handles:
+                env = fakes.environments.environments[("ate-env", h.sandbox_id)]
+                assert env.status == env_pb2.ENVIRONMENT_STATUS_RUNNING
+
+            # Empty start-failure reason maps to RpcError(UNAVAILABLE) -> SandboxUnavailableError.
+            fakes.processes.start_failure = (grpc.StatusCode.UNAVAILABLE, "guest unreachable", "")
+            with pytest.raises(SandboxUnavailableError):
+                h_unavail.exec("echo hi")
+            assert (
+                fakes.environments.environments[("ate-env", h_unavail.sandbox_id)].status
+                == env_pb2.ENVIRONMENT_STATUS_RUNNING
+            )
+
+            fakes.processes.start_failure = (
+                grpc.StatusCode.UNAVAILABLE,
+                "guest crashed",
+                START_FAILURE_CRASHED,
+            )
+            with pytest.raises(SandboxStartError):
+                h_start.exec("echo hi")
+            assert (
+                fakes.environments.environments[("ate-env", h_start.sandbox_id)].status
+                == env_pb2.ENVIRONMENT_STATUS_RUNNING
+            )
+            fakes.processes.start_failure = None
+
+            # Unmapped check_egress raises raw RpcError (UNAVAILABLE/UNKNOWN/None) or NotFoundError.
+            fakes.environments.egress_start_failure = (
+                grpc.StatusCode.UNAVAILABLE,
+                "guest unreachable",
+                "",
+            )
+            with pytest.raises(RpcError):
+                h_egress_unavail.check_egress(["pypi.org"])
+
+            fakes.environments.egress_start_failure = (
+                grpc.StatusCode.UNKNOWN,
+                "unknown transport error",
+                "",
+            )
+            with pytest.raises(RpcError):
+                h_egress_unknown.check_egress(["pypi.org"])
+            fakes.environments.egress_start_failure = None
+
+            monkeypatch.setattr(
+                h_egress_none.runtime,
+                "check_egress",
+                lambda *a, **kw: (_ for _ in ()).throw(RpcError("no code", None)),
+            )
+            with pytest.raises(RpcError):
+                h_egress_none.check_egress(["pypi.org"])
+
+            fakes.environments.environments.pop(("ate-env", h_egress_gone.sandbox_id))
+            with pytest.raises(NotFoundError):
+                h_egress_gone.check_egress(["pypi.org"])
+
+            monkeypatch.setattr(
+                h_egress_reworded.runtime,
+                "check_egress",
+                lambda *a, **kw: (_ for _ in ()).throw(NotFoundError("env x missing")),
+            )
+            with pytest.raises(NotFoundError):
+                h_egress_reworded.check_egress(["pypi.org"])
+
+            # Prove suspend succeeds on the same stack for a healthy RUNNING actor.
+            suspends.clear()
+            deletes.clear()
+            phases.clear()
+            fleet.recycle(h_healthy)
+            assert suspends == [h_healthy.sandbox_id]
+            assert deletes == []
+            assert phases == ["recycle"]
+            assert fleet.pool_size(IMG) == 1
+
+            # All lost handles delete without calling suspend.
+            lost = (
+                h_unavail,
+                h_start,
+                h_egress_unavail,
+                h_egress_unknown,
+                h_egress_none,
+                h_egress_gone,
+                h_egress_reworded,
+            )
+            suspends.clear()
+            deletes.clear()
+            phases.clear()
+            fleet.recycle(h_unavail)
+            assert phases == ["release"]
+            h_start.recycle()
+            fleet.recycle(h_egress_unavail)
+            h_egress_unknown.recycle()
+            fleet.recycle(h_egress_none)
+            h_egress_gone.recycle()
+            fleet.recycle(h_egress_reworded)
+            assert suspends == []
+            assert deletes == [h.sandbox_id for h in lost]
+            for h in lost:
+                assert ("ate-env", h.sandbox_id) not in fakes.environments.environments
+            assert fleet.pool_size(IMG) == 1
+        finally:
+            fleet.close()
+
+    await asyncio.to_thread(_run)
+
+
+async def test_fl58_healthy_sandbox_errors_still_recycle(
+    fake_stack, monkeypatch, lifecycle_rpc_spy, phase_recorder
+):
+    """FL-58: healthy-sandbox errors, permission denied, deadlines, and cancellations still pool."""
+    client, fakes = fake_stack
+    suspends, deletes = lifecycle_rpc_spy
+
+    def _run() -> None:
+        fleet = SandboxFleet(
+            FleetConfig(backend="substrate", endpoint=client.endpoint, template="tmpl-test")
+        )
+        phases = phase_recorder(fleet._obs)
+        try:
+            h_cmd_start = fleet.acquire(Task(id="t-cmd-start", image=IMG))
+
+            def _fail_cmd_start(*args, **kwargs):
+                raise CommandStartError("missing binary", sandbox_id=h_cmd_start.sandbox_id)
+
+            monkeypatch.setattr(h_cmd_start.runtime, "exec", _fail_cmd_start)
+            with pytest.raises(CommandStartError):
+                h_cmd_start.exec(["missing-bin"])
+
+            h_proto = fleet.acquire(Task(id="t-proto", image=IMG))
+            with pytest.raises(SandboxProtocolError):
+                h_proto.write_file("", "x")
+
+            h_perm_read = fleet.acquire(Task(id="t-perm-read", image=IMG))
+            with pytest.raises(InfrastructureError):
+                h_perm_read.read_file_bytes("../x")
+
+            h_perm_write = fleet.acquire(Task(id="t-perm-write", image=IMG))
+            with pytest.raises(InfrastructureError):
+                h_perm_write.write_file("../x", b"x")
+
+            h_exec_err = fleet.acquire(Task(id="t-exec-err", image=IMG))
+            fakes.processes.next_procs.append(FakeProc(exit_code=1))
+            with pytest.raises(CommandExecutionError):
+                h_exec_err.exec("false")
+
+            h_fnf = fleet.acquire(Task(id="t-fnf", image=IMG))
+            with pytest.raises(FileNotFoundError):
+                h_fnf.read_file_bytes("/missing.txt")
+
+            h_bad_egress = fleet.acquire(Task(id="t-bad-egress", image=IMG))
+            with pytest.raises(InvalidArgumentError):
+                h_bad_egress.check_egress(["not a host!"])
+
+            h_egress_deadline = fleet.acquire(Task(id="t-egress-deadline", image=IMG))
+            fakes.environments.egress_start_failure = (
+                grpc.StatusCode.DEADLINE_EXCEEDED,
+                "deadline exceeded",
+                "",
+            )
+            with pytest.raises(RpcError):
+                h_egress_deadline.check_egress(["pypi.org"])
+            fakes.environments.egress_start_failure = None
+
+            h_cancel = fleet.acquire(Task(id="t-cancel", image=IMG))
+
+            def _fail_cancel(*args, **kwargs):
+                raise asyncio.CancelledError("caller timed out")
+
+            monkeypatch.setattr(h_cancel.runtime, "exec", _fail_cancel)
+            with pytest.raises(asyncio.CancelledError):
+                h_cancel.exec("echo hi")
+
+            suspends.clear()
+            deletes.clear()
+            phases.clear()
+
+            fleet.recycle(h_cmd_start)
+            fleet.recycle(h_proto)
+            assert phases == ["recycle", "recycle"]
+
+            h_perm_read.recycle()
+            h_perm_write.recycle()
+            h_exec_err.recycle()
+            h_fnf.recycle()
+            h_bad_egress.recycle()
+            h_egress_deadline.recycle()
+            h_cancel.recycle()
+
+            expected = [
+                h_cmd_start.sandbox_id,
+                h_proto.sandbox_id,
+                h_perm_read.sandbox_id,
+                h_perm_write.sandbox_id,
+                h_exec_err.sandbox_id,
+                h_fnf.sandbox_id,
+                h_bad_egress.sandbox_id,
+                h_egress_deadline.sandbox_id,
+                h_cancel.sandbox_id,
+            ]
+            assert suspends == expected
+            assert deletes == []
+            assert fleet.pool_size(IMG) == len(expected)
+            for sid in expected:
+                assert ("ate-env", sid) in fakes.environments.environments
+        finally:
+            fleet.close()
+
+    await asyncio.to_thread(_run)
+
+
+async def test_fl58_failed_delete_keeps_actor_owned_for_reap(
+    fake_stack, lifecycle_rpc_spy, phase_recorder
+):
+    """FL-58: a failed delete after sandbox loss counts release_errors and keeps actor for reap."""
+    client, fakes = fake_stack
+    suspends, _ = lifecycle_rpc_spy
+
+    def _run() -> None:
+        # 1. Persistent delete failure: recycle records release_errors, teardown retries and raises.
+        fleet = SandboxFleet(
+            FleetConfig(backend="substrate", endpoint=client.endpoint, template="tmpl-test")
+        )
+        phases = phase_recorder(fleet._obs)
+        try:
+            h = fleet.acquire(Task(id="t-persist", image=IMG))
+            fakes.processes.start_failure = (grpc.StatusCode.UNAVAILABLE, "guest unreachable", "")
+            with pytest.raises(SandboxUnavailableError):
+                h.exec("echo hi")
+            fakes.processes.start_failure = None
+
+            calls, _ = _failing_delete(fleet.backend.client, FailedPreconditionError("403"))
+            suspends.clear()
+            phases.clear()
+            with fleet._obs.run("t") as report:
+                fleet.recycle(h)
+
+            assert suspends == []
+            assert phases == ["release"]
+            assert report.release_errors == 1
+            assert fleet.pool_size(IMG) == 0
+            assert h.sandbox_id in fleet.backend._owned_actors
+            assert ("ate-env", h.sandbox_id) in fakes.environments.environments
+            with pytest.raises(InfrastructureError, match="Failed to delete 1 environments"):
+                fleet.teardown()
+            assert calls == [h.sandbox_id, h.sandbox_id]
+        finally:
+            fleet.backend.close()
+
+        # 2. Transient delete failure: recycle fails, then teardown deletes after cause clears.
+        fleet2 = SandboxFleet(
+            FleetConfig(backend="substrate", endpoint=client.endpoint, template="tmpl-test")
+        )
+        try:
+            h2 = fleet2.acquire(Task(id="t-transient", image=IMG))
+            fakes.processes.start_failure = (
+                grpc.StatusCode.UNAVAILABLE,
+                "guest crashed",
+                START_FAILURE_CRASHED,
+            )
+            with pytest.raises(SandboxStartError):
+                h2.exec("echo hi")
+            fakes.processes.start_failure = None
+
+            calls2, real_delete2 = _failing_delete(
+                fleet2.backend.client, FailedPreconditionError("transient")
+            )
+            with fleet2._obs.run("t2") as report2:
+                fleet2.recycle(h2)
+            assert report2.release_errors == 1
+            assert fleet2.pool_size(IMG) == 0
+            assert h2.sandbox_id in fleet2.backend._owned_actors
+
+            fleet2.backend.client.delete = real_delete2
+            fleet2.teardown()
+            assert calls2 == [h2.sandbox_id]
+            assert ("ate-env", h2.sandbox_id) not in fakes.environments.environments
+            assert h2.sandbox_id not in fleet2.backend._owned_actors
+        finally:
+            fleet2.close()
+
+    await asyncio.to_thread(_run)
