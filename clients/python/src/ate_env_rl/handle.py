@@ -26,7 +26,7 @@ from .backend.base import BackendDriver
 from .errors import (
     CommandExecutionError,
     CommandTimeoutError,
-    is_sandbox_loss_error,
+    _is_sandbox_loss_error,
 )
 from .runtime.base import RuntimeGuestHook
 from .telemetry import metrics
@@ -118,7 +118,7 @@ class SandboxHandle:
 
     def _note_guest_error(self, exc: BaseException, *, not_found_means_lost: bool = False) -> None:
         """Mark this handle lost when a guest call raises a sandbox-loss error (FL-58)."""
-        if is_sandbox_loss_error(exc, not_found_means_lost=not_found_means_lost):
+        if _is_sandbox_loss_error(exc, not_found_means_lost=not_found_means_lost):
             self._sandbox_lost = True
 
     @property
@@ -622,9 +622,16 @@ class SandboxHandle:
         The pool is the one of the policy the sandbox was created with
         (FL-27). After ``set_egress_policy`` on this handle (FL-28) or a
         sandbox-loss error from a guest call (FL-58), this method deletes the
-        sandbox rather than pooling it. Command timeouts, cancellations, and
-        non-loss errors still pool, so callers that want to discard a sandbox
-        after those outcomes should call ``release()``.
+        sandbox rather than pooling it. Sandbox-loss errors include
+        ``SandboxUnavailableError`` (which also covers guest filesystem
+        ``INTERNAL`` errors such as reading a directory or a failed open),
+        ``SandboxStartError`` (including ``no-capacity``), and on
+        ``check_egress`` an environment ``NotFoundError`` or loss transport
+        ``RpcError``. The lost-sandbox flag is sticky for the lifetime of the
+        handle: a later successful call does not clear it. Command timeouts,
+        cancellations, missing guest files, ``CommandStartError``, and
+        ``SandboxProtocolError`` still pool, so callers that want to discard a
+        sandbox after those outcomes should call ``release()``.
 
         Runs once per handle, as ``release`` does.
         """
@@ -640,9 +647,16 @@ class SandboxHandle:
         The pool is the one of the policy the sandbox was created with
         (FL-27). After ``set_egress_policy`` on this handle (FL-28) or a
         sandbox-loss error from a guest call (FL-58), this method deletes the
-        sandbox rather than pooling it. Command timeouts, cancellations, and
-        non-loss errors still pool, so callers that want to discard a sandbox
-        after those outcomes should call ``release()``.
+        sandbox rather than pooling it. Sandbox-loss errors include
+        ``SandboxUnavailableError`` (which also covers guest filesystem
+        ``INTERNAL`` errors such as reading a directory or a failed open),
+        ``SandboxStartError`` (including ``no-capacity``), and on
+        ``check_egress`` an environment ``NotFoundError`` or loss transport
+        ``RpcError``. The lost-sandbox flag is sticky for the lifetime of the
+        handle: a later successful call does not clear it. Command timeouts,
+        cancellations, missing guest files, ``CommandStartError``, and
+        ``SandboxProtocolError`` still pool, so callers that want to discard a
+        sandbox after those outcomes should call ``release()``.
 
         Runs once per handle, as ``release`` does.
         """

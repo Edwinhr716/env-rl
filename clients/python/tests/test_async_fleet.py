@@ -866,7 +866,7 @@ async def test_fl58_async_recycle_deletes_after_sandbox_loss_error(
 async def test_fl58_async_read_file_bytes_env_not_found_deletes_and_missing_file_recycles(
     fake_stack, lifecycle_rpc_spy, phase_recorder
 ):
-    """FL-58: read_file_bytes_async maps env NotFoundError to SandboxUnavailableError and deletes on recycle, while a missing guest file still raises FileNotFoundError and recycles."""
+    """FL-58: read_file_bytes_async maps env NotFoundError to SandboxUnavailableError and deletes on recycle, while missing guest files (including paths containing actor or environment) still raise FileNotFoundError and recycle."""
     client, fakes = fake_stack
     suspends, deletes = lifecycle_rpc_spy
     fleet = _async_fleet(client)
@@ -876,8 +876,13 @@ async def test_fl58_async_read_file_bytes_env_not_found_deletes_and_missing_file
         h_deleting = await fleet.acquire(Task(id="a-read-deleting", image=POL_IMG))
         h_deleted = await fleet.acquire(Task(id="a-read-deleted", image=POL_IMG))
         h_actor = await fleet.acquire(Task(id="a-read-actor", image=POL_IMG))
+        h_prefixed = await fleet.acquire(Task(id="a-read-prefixed", image=POL_IMG))
         h_missing = await fleet.acquire(Task(id="a-read-missing", image=POL_IMG))
         h_missing_handle = await fleet.acquire(Task(id="a-read-missing-h", image=POL_IMG))
+        h_actor_path_fake = await fleet.acquire(Task(id="a-read-actor-fake", image=POL_IMG))
+        h_env_path_fake = await fleet.acquire(Task(id="a-read-env-fake", image=POL_IMG))
+        h_actor_path_guest = await fleet.acquire(Task(id="a-read-actor-guest", image=POL_IMG))
+        h_env_path_guest = await fleet.acquire(Task(id="a-read-env-guest", image=POL_IMG))
 
         fakes.filesystem.start_failure = (
             grpc.StatusCode.NOT_FOUND,
@@ -911,12 +916,45 @@ async def test_fl58_async_read_file_bytes_env_not_found_deletes_and_missing_file
         assert actor_exc.value.sandbox_id == h_actor.sandbox_id
         assert actor_exc.value.retryable is True
         assert isinstance(actor_exc.value.__cause__, NotFoundError)
+
+        fakes.filesystem.start_failure = (
+            grpc.StatusCode.NOT_FOUND,
+            f'not found: actor "{h_prefixed.sandbox_id}" not found',
+            "",
+        )
+        with pytest.raises(SandboxUnavailableError) as prefixed_exc:
+            await h_prefixed.read_file_bytes_async("/a.txt")
+        assert prefixed_exc.value.sandbox_id == h_prefixed.sandbox_id
+        assert prefixed_exc.value.retryable is True
+        assert isinstance(prefixed_exc.value.__cause__, NotFoundError)
+
+        # Real guest format (guest/filesystem/service.go) with actor/environment in path.
+        fakes.filesystem.start_failure = (
+            grpc.StatusCode.NOT_FOUND,
+            'file "/src/actor_critic.py" not found',
+            "",
+        )
+        with pytest.raises(FileNotFoundError):
+            await h_actor_path_guest.read_file_bytes_async("/src/actor_critic.py")
+
+        fakes.filesystem.start_failure = (
+            grpc.StatusCode.NOT_FOUND,
+            'file "/app/environment.yml" not found',
+            "",
+        )
+        with pytest.raises(FileNotFoundError):
+            await h_env_path_guest.read_file_bytes_async("/app/environment.yml")
         fakes.filesystem.start_failure = None
 
+        # FakeFileSystemService format (open <path>: no such file or directory).
         with pytest.raises(FileNotFoundError):
             await h_missing.read_file_bytes_async("/no-such-file.txt")
         with pytest.raises(FileNotFoundError):
             await h_missing_handle.read_file_bytes_async("/no-such-file.txt")
+        with pytest.raises(FileNotFoundError):
+            await h_actor_path_fake.read_file_bytes_async("/src/actor_critic.py")
+        with pytest.raises(FileNotFoundError):
+            await h_env_path_fake.read_file_bytes_async("/app/environment.yml")
 
         suspends.clear()
         deletes.clear()
@@ -925,10 +963,16 @@ async def test_fl58_async_read_file_bytes_env_not_found_deletes_and_missing_file
         await fleet.recycle(h_deleting)
         await h_deleted.recycle_async()
         await fleet.recycle(h_actor)
-        assert phases == ["release", "release"]
+        await fleet.recycle(h_prefixed)
+        assert phases == ["release", "release", "release"]
         assert suspends == []
-        assert deletes == [h_deleting.sandbox_id, h_deleted.sandbox_id, h_actor.sandbox_id]
-        for h in (h_deleting, h_deleted, h_actor):
+        assert deletes == [
+            h_deleting.sandbox_id,
+            h_deleted.sandbox_id,
+            h_actor.sandbox_id,
+            h_prefixed.sandbox_id,
+        ]
+        for h in (h_deleting, h_deleted, h_actor, h_prefixed):
             assert ("ate-env", h.sandbox_id) not in fakes.environments.environments
         assert fleet.pool_size(POL_IMG) == 0
 
@@ -936,13 +980,25 @@ async def test_fl58_async_read_file_bytes_env_not_found_deletes_and_missing_file
         deletes.clear()
         phases.clear()
 
+        healthy_missing = (
+            h_missing,
+            h_missing_handle,
+            h_actor_path_fake,
+            h_env_path_fake,
+            h_actor_path_guest,
+            h_env_path_guest,
+        )
         await fleet.recycle(h_missing)
         await h_missing_handle.recycle_async()
-        assert phases == ["recycle"]
-        assert suspends == [h_missing.sandbox_id, h_missing_handle.sandbox_id]
+        await fleet.recycle(h_actor_path_fake)
+        await fleet.recycle(h_env_path_fake)
+        await fleet.recycle(h_actor_path_guest)
+        await fleet.recycle(h_env_path_guest)
+        assert phases == ["recycle", "recycle", "recycle", "recycle", "recycle"]
+        assert suspends == [h.sandbox_id for h in healthy_missing]
         assert deletes == []
-        assert fleet.pool_size(POL_IMG) == 2
-        for h in (h_missing, h_missing_handle):
+        assert fleet.pool_size(POL_IMG) == len(healthy_missing)
+        for h in healthy_missing:
             assert ("ate-env", h.sandbox_id) in fakes.environments.environments
     finally:
         await fleet.teardown()

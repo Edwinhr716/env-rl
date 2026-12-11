@@ -24,13 +24,10 @@ from collections.abc import AsyncIterator, Iterator, Sequence
 from datetime import timedelta
 from typing import Any
 
-import grpc
-
 from ..client import Client as AteClient
 from ..config import TracerConfig
 from ..env import Env as AteEnv
 from ..errors import (
-    _CORE_SANDBOX_LOSS_GRPC_CODES,
     CommandStartError,
     FailedPreconditionError,
     InfrastructureError,
@@ -41,7 +38,8 @@ from ..errors import (
     SandboxProtocolError,
     SandboxStartError,
     SandboxUnavailableError,
-    is_environment_not_found,
+    _is_environment_not_found,
+    _rpc_infra_error,
 )
 from ..loop_runner import LoopRunner
 from ..types import (
@@ -54,11 +52,6 @@ from ..types import (
 from .base import RuntimeGuestHook
 
 logger = logging.getLogger("ate_env_rl.runtime.substrate_env_client")
-
-
-_GUEST_RETRYABLE_GRPC_CODES = _CORE_SANDBOX_LOSS_GRPC_CODES | {
-    grpc.StatusCode.DEADLINE_EXCEEDED,
-}
 
 
 def guest_infra_error(e: Exception, env_id: str) -> InfrastructureError:
@@ -82,14 +75,11 @@ def guest_infra_error(e: Exception, env_id: str) -> InfrastructureError:
         # FailedPreconditionError.
         return SandboxProtocolError(str(e), sandbox_id=env_id)
     if isinstance(e, NotFoundError):
-        if is_environment_not_found(e):
+        if _is_environment_not_found(e):
             return SandboxUnavailableError(str(e), sandbox_id=env_id)
         return CommandStartError(str(e), sandbox_id=env_id)
     if isinstance(e, RpcError):
-        status_name = f"grpc {e.code.name}" if e.code else "grpc RpcError"
-        if e.code in _GUEST_RETRYABLE_GRPC_CODES:
-            return SandboxUnavailableError(str(e), sandbox_id=env_id, status=status_name)
-        return SandboxProtocolError(str(e), sandbox_id=env_id, status=status_name)
+        return _rpc_infra_error(e, env_id)
     return InfrastructureError(str(e), sandbox_id=env_id)
 
 
@@ -369,8 +359,10 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
             raise self._own(e)
         except InvalidArgumentError as e:
             raise SandboxProtocolError(str(e), sandbox_id=self.env_id) from e
-        except (NotFoundError, RpcError) as e:
+        except NotFoundError as e:
             raise SandboxUnavailableError(str(e), sandbox_id=self.env_id) from e
+        except RpcError as e:
+            raise _rpc_infra_error(e, self.env_id) from e
         except Exception as e:
             raise InfrastructureError(str(e), sandbox_id=self.env_id) from e
 
@@ -385,13 +377,13 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
         except SandboxStartError as e:
             raise self._own(e)
         except NotFoundError as e:
-            if is_environment_not_found(e):
+            if _is_environment_not_found(e):
                 raise SandboxUnavailableError(str(e), sandbox_id=self.env_id) from e
             raise FileNotFoundError(f"File not found in sandbox: {path}") from e
         except InvalidArgumentError as e:
             raise SandboxProtocolError(str(e), sandbox_id=self.env_id) from e
         except RpcError as e:
-            raise SandboxUnavailableError(str(e), sandbox_id=self.env_id) from e
+            raise _rpc_infra_error(e, self.env_id) from e
         except Exception as e:
             raise InfrastructureError(str(e), sandbox_id=self.env_id) from e
 

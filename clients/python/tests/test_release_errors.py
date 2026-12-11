@@ -48,7 +48,7 @@ from ate_env_rl.errors import (
     SandboxProtocolError,
     SandboxStartError,
     SandboxUnavailableError,
-    is_sandbox_loss_error,
+    _is_sandbox_loss_error,
 )
 from ate_env_rl.observability import Observer, RunReport
 
@@ -450,6 +450,42 @@ class _SubStart(SandboxStartError):
         ),
         pytest.param(NotFoundError("environment x missing"), False, True, id="nf-environment"),
         pytest.param(NotFoundError("Actor y gone"), False, True, id="nf-actor"),
+        pytest.param(
+            NotFoundError('not found: actor "dev1" not found'),
+            False,
+            True,
+            id="nf-substrate-actor",
+        ),
+        pytest.param(
+            NotFoundError('ate: getting "dev1": not found: actor "dev1" not found'),
+            False,
+            True,
+            id="nf-wrapped-actor",
+        ),
+        pytest.param(
+            NotFoundError('file "/src/actor_critic.py" not found'),
+            False,
+            False,
+            id="nf-guest-file-actor-path",
+        ),
+        pytest.param(
+            NotFoundError('file "/app/environment.yml" not found'),
+            False,
+            False,
+            id="nf-guest-file-env-path",
+        ),
+        pytest.param(
+            NotFoundError("open /src/actor_critic.py: no such file or directory"),
+            False,
+            False,
+            id="nf-open-file-actor-path",
+        ),
+        pytest.param(
+            NotFoundError("open /app/environment.yml: no such file or directory"),
+            False,
+            False,
+            id="nf-open-file-env-path",
+        ),
         pytest.param(NotFoundError("no such file"), False, False, id="nf-file-default"),
         pytest.param(NotFoundError("no such file"), True, True, id="nf-file-check-egress"),
         pytest.param(CommandStartError("cs"), False, False, id="command-start"),
@@ -461,8 +497,8 @@ class _SubStart(SandboxStartError):
     ],
 )
 def test_fl58_is_sandbox_loss_error(exc, not_found_means_lost, expected):
-    """FL-58: is_sandbox_loss_error classifies loss subclasses, raw RPCs, and non-loss errors."""
-    assert is_sandbox_loss_error(exc, not_found_means_lost=not_found_means_lost) is expected
+    """FL-58: _is_sandbox_loss_error classifies loss subclasses, raw RPCs, and non-loss errors."""
+    assert _is_sandbox_loss_error(exc, not_found_means_lost=not_found_means_lost) is expected
 
 
 _FL58_ERROR_PARAMS = [
@@ -1001,7 +1037,7 @@ async def test_fl58_failed_delete_keeps_actor_owned_for_reap(
 async def test_fl58_read_file_bytes_env_not_found_deletes_and_missing_file_recycles(
     fake_stack, lifecycle_rpc_spy, phase_recorder
 ):
-    """FL-58: read_file_bytes maps env NotFoundError to SandboxUnavailableError and deletes on recycle, while a missing guest file still raises FileNotFoundError and recycles."""
+    """FL-58: read_file_bytes maps env NotFoundError to SandboxUnavailableError and deletes on recycle, while missing guest files (including paths containing actor or environment) still raise FileNotFoundError and recycle."""
     client, fakes = fake_stack
     suspends, deletes = lifecycle_rpc_spy
 
@@ -1014,8 +1050,13 @@ async def test_fl58_read_file_bytes_env_not_found_deletes_and_missing_file_recyc
             h_deleting = fleet.acquire(Task(id="t-read-deleting", image=IMG))
             h_deleted = fleet.acquire(Task(id="t-read-deleted", image=IMG))
             h_actor = fleet.acquire(Task(id="t-read-actor", image=IMG))
+            h_prefixed = fleet.acquire(Task(id="t-read-prefixed", image=IMG))
             h_missing = fleet.acquire(Task(id="t-read-missing", image=IMG))
             h_missing_handle = fleet.acquire(Task(id="t-read-missing-h", image=IMG))
+            h_actor_path_fake = fleet.acquire(Task(id="t-read-actor-fake", image=IMG))
+            h_env_path_fake = fleet.acquire(Task(id="t-read-env-fake", image=IMG))
+            h_actor_path_guest = fleet.acquire(Task(id="t-read-actor-guest", image=IMG))
+            h_env_path_guest = fleet.acquire(Task(id="t-read-env-guest", image=IMG))
 
             fakes.filesystem.start_failure = (
                 grpc.StatusCode.NOT_FOUND,
@@ -1049,12 +1090,45 @@ async def test_fl58_read_file_bytes_env_not_found_deletes_and_missing_file_recyc
             assert actor_exc.value.sandbox_id == h_actor.sandbox_id
             assert actor_exc.value.retryable is True
             assert isinstance(actor_exc.value.__cause__, NotFoundError)
+
+            fakes.filesystem.start_failure = (
+                grpc.StatusCode.NOT_FOUND,
+                f'not found: actor "{h_prefixed.sandbox_id}" not found',
+                "",
+            )
+            with pytest.raises(SandboxUnavailableError) as prefixed_exc:
+                h_prefixed.read_file_bytes("/a.txt")
+            assert prefixed_exc.value.sandbox_id == h_prefixed.sandbox_id
+            assert prefixed_exc.value.retryable is True
+            assert isinstance(prefixed_exc.value.__cause__, NotFoundError)
+
+            # Real guest format (guest/filesystem/service.go) with actor/environment in path.
+            fakes.filesystem.start_failure = (
+                grpc.StatusCode.NOT_FOUND,
+                'file "/src/actor_critic.py" not found',
+                "",
+            )
+            with pytest.raises(FileNotFoundError):
+                h_actor_path_guest.read_file_bytes("/src/actor_critic.py")
+
+            fakes.filesystem.start_failure = (
+                grpc.StatusCode.NOT_FOUND,
+                'file "/app/environment.yml" not found',
+                "",
+            )
+            with pytest.raises(FileNotFoundError):
+                h_env_path_guest.read_file_bytes("/app/environment.yml")
             fakes.filesystem.start_failure = None
 
+            # FakeFileSystemService format (open <path>: no such file or directory).
             with pytest.raises(FileNotFoundError):
                 h_missing.read_file_bytes("/no-such-file.txt")
             with pytest.raises(FileNotFoundError):
                 h_missing_handle.read_file_bytes("/no-such-file.txt")
+            with pytest.raises(FileNotFoundError):
+                h_actor_path_fake.read_file_bytes("/src/actor_critic.py")
+            with pytest.raises(FileNotFoundError):
+                h_env_path_fake.read_file_bytes("/app/environment.yml")
 
             suspends.clear()
             deletes.clear()
@@ -1063,10 +1137,16 @@ async def test_fl58_read_file_bytes_env_not_found_deletes_and_missing_file_recyc
             fleet.recycle(h_deleting)
             h_deleted.recycle()
             fleet.recycle(h_actor)
-            assert phases == ["release", "release"]
+            fleet.recycle(h_prefixed)
+            assert phases == ["release", "release", "release"]
             assert suspends == []
-            assert deletes == [h_deleting.sandbox_id, h_deleted.sandbox_id, h_actor.sandbox_id]
-            for h in (h_deleting, h_deleted, h_actor):
+            assert deletes == [
+                h_deleting.sandbox_id,
+                h_deleted.sandbox_id,
+                h_actor.sandbox_id,
+                h_prefixed.sandbox_id,
+            ]
+            for h in (h_deleting, h_deleted, h_actor, h_prefixed):
                 assert ("ate-env", h.sandbox_id) not in fakes.environments.environments
             assert fleet.pool_size(IMG) == 0
 
@@ -1074,15 +1154,200 @@ async def test_fl58_read_file_bytes_env_not_found_deletes_and_missing_file_recyc
             deletes.clear()
             phases.clear()
 
+            healthy_missing = (
+                h_missing,
+                h_missing_handle,
+                h_actor_path_fake,
+                h_env_path_fake,
+                h_actor_path_guest,
+                h_env_path_guest,
+            )
             fleet.recycle(h_missing)
             h_missing_handle.recycle()
-            assert phases == ["recycle"]
-            assert suspends == [h_missing.sandbox_id, h_missing_handle.sandbox_id]
+            fleet.recycle(h_actor_path_fake)
+            fleet.recycle(h_env_path_fake)
+            fleet.recycle(h_actor_path_guest)
+            fleet.recycle(h_env_path_guest)
+            assert phases == ["recycle", "recycle", "recycle", "recycle", "recycle"]
+            assert suspends == [h.sandbox_id for h in healthy_missing]
             assert deletes == []
-            assert fleet.pool_size(IMG) == 2
-            for h in (h_missing, h_missing_handle):
+            assert fleet.pool_size(IMG) == len(healthy_missing)
+            for h in healthy_missing:
                 assert ("ate-env", h.sandbox_id) in fakes.environments.environments
         finally:
             fleet.close()
 
     await asyncio.to_thread(_run)
+
+
+async def test_fl58_lost_flag_stays_sticky_after_later_success(
+    fake_stack, lifecycle_rpc_spy, phase_recorder
+):
+    """FL-58: once marked lost, a later successful guest call does not clear the flag; recycle still deletes."""
+    client, fakes = fake_stack
+    suspends, deletes = lifecycle_rpc_spy
+
+    def _run_sync() -> None:
+        fleet = SandboxFleet(
+            FleetConfig(backend="substrate", endpoint=client.endpoint, template="tmpl-test")
+        )
+        phases = phase_recorder(fleet._obs)
+        try:
+            h = fleet.acquire(Task(id="t-sticky-sync", image=IMG))
+            fakes.processes.start_failure = (grpc.StatusCode.UNAVAILABLE, "transient", "")
+            with pytest.raises(SandboxUnavailableError):
+                h.exec("echo hi")
+            fakes.processes.start_failure = None
+
+            fakes.processes.next_procs.append(FakeProc(chunks=[("stdout", b"ok\n")], exit_code=0))
+            res = h.exec("echo ok")
+            assert res.ok
+
+            suspends.clear()
+            deletes.clear()
+            phases.clear()
+            fleet.recycle(h)
+            assert phases == ["release"]
+            assert suspends == []
+            assert deletes == [h.sandbox_id]
+            assert ("ate-env", h.sandbox_id) not in fakes.environments.environments
+            assert fleet.pool_size(IMG) == 0
+        finally:
+            fleet.close()
+
+    await asyncio.to_thread(_run_sync)
+
+    async_fleet = AsyncSandboxFleet(
+        FleetConfig(backend="substrate", endpoint=client.endpoint, template="tmpl-test")
+    )
+    async_phases = phase_recorder(async_fleet.observer)
+    try:
+        h_async = await async_fleet.acquire(Task(id="t-sticky-async", image=IMG))
+        fakes.processes.start_failure = (grpc.StatusCode.UNAVAILABLE, "transient", "")
+        with pytest.raises(SandboxUnavailableError):
+            await h_async.exec_async("echo hi")
+        fakes.processes.start_failure = None
+
+        fakes.processes.next_procs.append(FakeProc(chunks=[("stdout", b"ok\n")], exit_code=0))
+        res_async = await h_async.exec_async("echo ok")
+        assert res_async.ok
+
+        suspends.clear()
+        deletes.clear()
+        async_phases.clear()
+        await async_fleet.recycle(h_async)
+        assert async_phases == ["release"]
+        assert suspends == []
+        assert deletes == [h_async.sandbox_id]
+        assert ("ate-env", h_async.sandbox_id) not in fakes.environments.environments
+        assert async_fleet.pool_size(IMG) == 0
+    finally:
+        await async_fleet.teardown()
+        await async_fleet.close_async()
+
+
+async def test_fl58_file_ops_map_non_retryable_rpc_to_protocol_and_recycle(
+    fake_stack, lifecycle_rpc_spy, phase_recorder
+):
+    """FL-58: write_file and read_file_bytes map non-retryable gRPC codes to SandboxProtocolError and pool, while retryable codes map to SandboxUnavailableError and delete."""
+    client, fakes = fake_stack
+    suspends, deletes = lifecycle_rpc_spy
+
+    def _run_sync() -> None:
+        fleet = SandboxFleet(
+            FleetConfig(backend="substrate", endpoint=client.endpoint, template="tmpl-test")
+        )
+        phases = phase_recorder(fleet._obs)
+        try:
+            non_retryable = (
+                grpc.StatusCode.CANCELLED,
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+                grpc.StatusCode.UNKNOWN,
+            )
+            pooled: list = []
+            for code in non_retryable:
+                hw = fleet.acquire(Task(id=f"s-w-{code.name}", image=IMG))
+                hr = fleet.acquire(Task(id=f"s-r-{code.name}", image=IMG))
+                fakes.filesystem.start_failure = (code, f"err {code.name}", "")
+                with pytest.raises(SandboxProtocolError) as w_exc:
+                    hw.write_file("/a.txt", b"x")
+                assert w_exc.value.retryable is False
+                assert w_exc.value.status == f"grpc {code.name}"
+                with pytest.raises(SandboxProtocolError) as r_exc:
+                    hr.read_file_bytes("/a.txt")
+                assert r_exc.value.retryable is False
+                assert r_exc.value.status == f"grpc {code.name}"
+                pooled.extend([hw, hr])
+
+            hw_lost = fleet.acquire(Task(id="s-w-unavail", image=IMG))
+            hr_lost = fleet.acquire(Task(id="s-r-internal", image=IMG))
+            fakes.filesystem.start_failure = (grpc.StatusCode.UNAVAILABLE, "down", "")
+            with pytest.raises(SandboxUnavailableError) as w_lost_exc:
+                hw_lost.write_file("/a.txt", b"x")
+            assert w_lost_exc.value.status == "grpc UNAVAILABLE"
+            fakes.filesystem.start_failure = (grpc.StatusCode.INTERNAL, "io fail", "")
+            with pytest.raises(SandboxUnavailableError) as r_lost_exc:
+                hr_lost.read_file_bytes("/a.txt")
+            assert r_lost_exc.value.status == "grpc INTERNAL"
+            fakes.filesystem.start_failure = None
+
+            suspends.clear()
+            deletes.clear()
+            phases.clear()
+            for h in pooled:
+                fleet.recycle(h)
+            assert phases == ["recycle"] * len(pooled)
+            assert suspends == [h.sandbox_id for h in pooled]
+            assert deletes == []
+            assert fleet.pool_size(IMG) == len(pooled)
+
+            suspends.clear()
+            deletes.clear()
+            phases.clear()
+            fleet.recycle(hw_lost)
+            fleet.recycle(hr_lost)
+            assert phases == ["release", "release"]
+            assert suspends == []
+            assert deletes == [hw_lost.sandbox_id, hr_lost.sandbox_id]
+            assert fleet.pool_size(IMG) == len(pooled)
+        finally:
+            fleet.close()
+
+    await asyncio.to_thread(_run_sync)
+
+    async_fleet = AsyncSandboxFleet(
+        FleetConfig(backend="substrate", endpoint=client.endpoint, template="tmpl-test")
+    )
+    async_phases = phase_recorder(async_fleet.observer)
+    try:
+        hw_proto = await async_fleet.acquire(Task(id="a-w-re", image=IMG))
+        hr_proto = await async_fleet.acquire(Task(id="a-r-unk", image=IMG))
+        fakes.filesystem.start_failure = (grpc.StatusCode.RESOURCE_EXHAUSTED, "quota", "")
+        with pytest.raises(SandboxProtocolError) as aw_exc:
+            await hw_proto.write_file_async("/a.txt", b"x")
+        assert aw_exc.value.status == "grpc RESOURCE_EXHAUSTED"
+        fakes.filesystem.start_failure = (grpc.StatusCode.UNKNOWN, "unknown", "")
+        with pytest.raises(SandboxProtocolError) as ar_exc:
+            await hr_proto.read_file_bytes_async("/a.txt")
+        assert ar_exc.value.status == "grpc UNKNOWN"
+
+        hw_lost = await async_fleet.acquire(Task(id="a-w-aborted", image=IMG))
+        fakes.filesystem.start_failure = (grpc.StatusCode.ABORTED, "aborted", "")
+        with pytest.raises(SandboxUnavailableError) as al_exc:
+            await hw_lost.write_file_async("/a.txt", b"x")
+        assert al_exc.value.status == "grpc ABORTED"
+        fakes.filesystem.start_failure = None
+
+        suspends.clear()
+        deletes.clear()
+        async_phases.clear()
+        await async_fleet.recycle(hw_proto)
+        await async_fleet.recycle(hr_proto)
+        await async_fleet.recycle(hw_lost)
+        assert async_phases == ["recycle", "recycle", "release"]
+        assert suspends == [hw_proto.sandbox_id, hr_proto.sandbox_id]
+        assert deletes == [hw_lost.sandbox_id]
+        assert async_fleet.pool_size(IMG) == 2
+    finally:
+        await async_fleet.teardown()
+        await async_fleet.close_async()

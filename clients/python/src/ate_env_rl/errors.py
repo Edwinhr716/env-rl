@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import grpc
@@ -40,8 +41,6 @@ __all__ = [
     "CommandExecutionError",
     "CommandTimeoutError",
     "PreflightError",
-    "is_environment_not_found",
-    "is_sandbox_loss_error",
 ]
 
 
@@ -314,19 +313,42 @@ _CORE_SANDBOX_LOSS_GRPC_CODES = frozenset(
     }
 )
 
+_GUEST_RETRYABLE_GRPC_CODES = _CORE_SANDBOX_LOSS_GRPC_CODES | {
+    grpc.StatusCode.DEADLINE_EXCEEDED,
+}
+
 _SANDBOX_LOSS_GRPC_CODES = _CORE_SANDBOX_LOSS_GRPC_CODES | {
     grpc.StatusCode.UNKNOWN,
     None,
 }
 
+# Guest missing-file NotFoundError formats: real guest/filesystem/service.go
+# (`file "<path>" not found`) and FakeFileSystemService / os.Open
+# (`open <path>: no such file or directory`). Excluded before substring checks
+# so paths containing "actor" or "environment" stay FileNotFoundError.
+_GUEST_MISSING_FILE_RE = re.compile(
+    r'^(?:file "(?:[^"\\]|\\.)*" not found|open [\s\S]+: no such file or directory)\Z'
+)
 
-def is_environment_not_found(exc: NotFoundError) -> bool:
+
+def _is_environment_not_found(exc: NotFoundError) -> bool:
     """Whether a ``NotFoundError`` names a missing environment or actor."""
-    msg = str(exc).lower()
+    raw = str(exc)
+    if _GUEST_MISSING_FILE_RE.match(raw):
+        return False
+    msg = raw.lower()
     return "environment" in msg or "actor" in msg
 
 
-def is_sandbox_loss_error(exc: BaseException, *, not_found_means_lost: bool = False) -> bool:
+def _rpc_infra_error(exc: RpcError, env_id: str) -> InfrastructureError:
+    """Map an ``RpcError`` from a guest call to a retryable or protocol error."""
+    status_name = f"grpc {exc.code.name}" if exc.code else "grpc RpcError"
+    if exc.code in _GUEST_RETRYABLE_GRPC_CODES:
+        return SandboxUnavailableError(str(exc), sandbox_id=env_id, status=status_name)
+    return SandboxProtocolError(str(exc), sandbox_id=env_id, status=status_name)
+
+
+def _is_sandbox_loss_error(exc: BaseException, *, not_found_means_lost: bool = False) -> bool:
     """Whether ``exc`` from a guest call signals a lost sandbox (FL-58).
 
     Returns True for ``SandboxUnavailableError``, ``SandboxStartError``, and
@@ -347,5 +369,5 @@ def is_sandbox_loss_error(exc: BaseException, *, not_found_means_lost: bool = Fa
     if isinstance(exc, RpcError):
         return exc.code in _SANDBOX_LOSS_GRPC_CODES
     if isinstance(exc, NotFoundError):
-        return True if not_found_means_lost else is_environment_not_found(exc)
+        return True if not_found_means_lost else _is_environment_not_found(exc)
     return False
