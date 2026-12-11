@@ -522,17 +522,19 @@ with `exc` raises `ValueError`):
 
 **Validates: AC-23.1, AC-23.2, AC-23.3, AC-24.1, AC-24.2, AC-24.3, AC-25.3, AC-26.2, AC-26.3**
 
-- Generators: `st.lists(task_outcome(), min_size=0, max_size=100)`, where `task_outcome()` draws
-  `"ok"`, legacy `exc=None` failures, before-episode failures (`InfrastructureError` subclasses,
-  `SandboxStartError` wrapping `TimeoutError`, `asyncio.TimeoutError`, or `RpcError`,
-  `RpcError(RESOURCE_EXHAUSTED)`, `RpcError(UNIMPLEMENTED)`, and non-SDK exceptions), during-episode
-  `InfrastructureError` subclasses, handle-wrapped `InfrastructureError` with
+- Generators: `st.lists(task_outcome(), min_size=0, max_size=100)`, where `task_outcome()` weights
+  `"ok"` alongside legacy `exc=None` failures, before-episode failures (`InfrastructureError`
+  subclasses, `SandboxStartError` wrapping `TimeoutError`, `asyncio.TimeoutError`,
+  `concurrent.futures.TimeoutError`, or `RpcError`, `RpcError(RESOURCE_EXHAUSTED)`,
+  `RpcError(UNIMPLEMENTED)`, `concurrent.futures.CancelledError`, and non-SDK exceptions),
+  during-episode `InfrastructureError` subclasses, handle-wrapped `InfrastructureError` with
   `__cause__=PermissionDeniedError`, `CommandExecutionError` (including `exit_code=137`),
   `CommandTimeoutError`, `CommandStartError`, `FileNotFoundError`, non-SDK task exceptions
-  (`ValueError`, `RuntimeError`), `asyncio.CancelledError`, and `KeyboardInterrupt`, each paired
-  with arbitrary message strings including misleading keywords (`"no capacity"`, `"crashed"`,
-  `"OOM"`, `STDOUT`/`STDERR` fragments, and secret-like text), plus `target_rate` values in
-  `(0.0, 1.0]`.
+  (`ValueError`, `RuntimeError`), and `asyncio.CancelledError` / `KeyboardInterrupt` in both
+  `before_episode` and `during_episode`, covering all 14 `CLIENT_FAULT_OPERATIONS` and paired with
+  arbitrary message strings including misleading keywords (`"no capacity"`, `"crashed"`, `"OOM"`,
+  `STDOUT`/`STDERR` fragments, and secret-like text), plus `target_rate` values in `(0.0, 1.0]`
+  including forced `exact_rate == target_rate` boundary draws.
 - Test: Hypothesis `test_fault_tier_accounting_properties_ac27` in
   `clients/python/tests/test_observability.py` (#181).
 
