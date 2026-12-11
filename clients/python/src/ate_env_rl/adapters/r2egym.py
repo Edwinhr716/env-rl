@@ -63,6 +63,11 @@ import uuid
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 
+from ate_env_rl.errors import (
+    START_FAILURE_CRASHED,
+    InfrastructureError,
+    SandboxStartError,
+)
 from ate_env_rl.types import EgressPolicy
 
 if TYPE_CHECKING:
@@ -103,6 +108,14 @@ def _as_root(info: tarfile.TarInfo) -> tarfile.TarInfo:
     info.uid = info.gid = 0
     info.uname = info.gname = "root"
     return info
+
+
+def _tar_bytes(src_path: str, arcname: str) -> bytes:
+    """Archive ``src_path`` under ``arcname`` owned by root and return raw bytes."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        tar.add(src_path, arcname=arcname, filter=_as_root)
+    return buf.getvalue()
 
 
 def _import_r2egym():
@@ -216,20 +229,25 @@ def _build_classes() -> tuple[type, type]:
         def __init__(self, handle: Any, *, command=("/bin/bash", "-l"), logger=None, **docker_kwargs):
             self._handle = handle
             self._grading = False
+            self._fatal_error: InfrastructureError | None = None
+            self._fatal_tb: Any = None
+            self._capture_depth = 0
+            self._last_handle_error: BaseException | None = None
             ds = _dataset_row(handle)
             # Check docker_kwargs["environment"] before the base constructor
             # runs its setup commands: a bad value must raise here, with no
             # command sent to the environment.
             _environment_dict(docker_kwargs.get("environment") or {})
-            with _bypassing_kubernetes():
+            with _bypassing_kubernetes(), self._capture_swallowed_errors():
                 super().__init__(
                     ds=ds, docker_image=handle.task.image, command=list(command),
                     logger=logger, backend="kubernetes-sandbox", **docker_kwargs,
                 )
-            # The base start_container swallows errors from the bind hook; a
-            # half-built runtime is worse than an exception.
-            if getattr(self, "container", None) is None or self.container_name != handle.sandbox_id:
-                raise RuntimeError(f"failed to bind environment {handle.sandbox_id!r} into the R2E-Gym runtime")
+                # The base start_container swallows errors from the bind hook; a
+                # half-built runtime is worse than an exception. Raising inside
+                # the capture block ensures bind failure wins over setup errors.
+                if getattr(self, "container", None) is None or self.container_name != handle.sandbox_id:
+                    raise RuntimeError(f"failed to bind environment {handle.sandbox_id!r} into the R2E-Gym runtime")
 
         # --- the four kubernetes-sandbox hooks ------------------------------
         def _start_kubernetes_sandbox(self) -> None:
@@ -257,16 +275,66 @@ def _build_classes() -> tuple[type, type]:
             extra = (getattr(self, "docker_kwargs", None) or {}).get("environment") or {}
             return {"PATH": docker_path, **_environment_dict(extra)}
 
+        @contextlib.contextmanager
+        def _capture_swallowed_errors(self) -> Iterator[None]:
+            """Re-raise the first handle error swallowed by an upstream except block."""
+            if self._capture_depth == 0:
+                self._last_handle_error = None
+            self._capture_depth += 1
+            body_raised = False
+            try:
+                yield
+            except BaseException:
+                body_raised = True
+                if self._capture_depth == 1:
+                    self._last_handle_error = None
+                raise
+            finally:
+                self._capture_depth -= 1
+                if not body_raised and self._capture_depth == 0:
+                    err = self._last_handle_error
+                    self._last_handle_error = None
+                    if err is not None:
+                        raise err
+
+        def _record_handle_error(self, err: BaseException) -> None:
+            # Keep the first error across multi-step upstream blocks (such as
+            # setup_env_*) that swallow exceptions and keep issuing calls.
+            if self._capture_depth > 0 and self._last_handle_error is None:
+                self._last_handle_error = err
+
+        def _check_fatal_error(self) -> None:
+            if self._fatal_error is not None:
+                err = self._fatal_error
+                self._record_handle_error(err)
+                # Keep the original traceback frames from the failing handle
+                # call while resetting context so repeat raises stay bounded.
+                err.__context__ = None
+                raise err.with_traceback(self._fatal_tb)
+
+        def _latch_if_fatal(self, err: InfrastructureError) -> None:
+            # TX-13 latches crashed environments (retryable on a fresh sandbox)
+            # and every retryable == False InfrastructureError (including
+            # CommandStartError and SandboxProtocolError) so the episode stops
+            # issuing calls on this runtime. Trainers classify per-call errors
+            # separately from lost-sandbox faults.
+            if (isinstance(err, SandboxStartError) and err.reason == START_FAILURE_CRASHED) or not err.retryable:
+                self._fatal_error = err
+                self._fatal_tb = err.__traceback__
+
         def _calculate_reward(self, *args, **kwargs):
+            self._check_fatal_error()
             # RepoEnv.compute_reward grades through here: its commands run
             # with phase="grade" and the agent's commands do not.
             self._grading = True
             try:
-                return super()._calculate_reward(*args, **kwargs)
+                with self._capture_swallowed_errors():
+                    return super()._calculate_reward(*args, **kwargs)
             finally:
                 self._grading = False
 
         def _run_kubernetes(self, code, timeout=cmd_timeout, args="", workdir=""):
+            self._check_fatal_error()
             command = f"{code} {args}".strip() if args else code
             # Outside the try: a docker_kwargs["environment"] that became
             # invalid after construction raises TypeError, it is not a
@@ -274,15 +342,20 @@ def _build_classes() -> tuple[type, type]:
             env = self._exec_env()
             try:
                 # check=False: a non-zero exit or a timeout is a result here,
-                # mapped below as R2E-Gym's backends map it; only transport
-                # failures raise.
+                # mapped below as R2E-Gym's backends map it; infrastructure
+                # failures raise InfrastructureError.
                 res = self._handle.exec(
                     command, cwd=workdir or "", env=env, timeout_s=timeout, check=False,
                     phase="grade" if self._grading else None,
                 )
-            except Exception as e:  # transport: unreachable sandbox, gRPC error
+            except InfrastructureError as e:
                 self.logger.error("exec in environment failed: %r", e)
-                return f"Error executing command in environment: {e!r}", "-1"
+                self._record_handle_error(e)
+                self._latch_if_fatal(e)
+                raise
+            except Exception as e:
+                self._record_handle_error(e)
+                raise
             output = (res.stdout or "") + (res.stderr or "")
             if res.timed_out or res.exit_code is None or res.exit_code == 124:
                 self.logger.error("command timed out after %ss", timeout)
@@ -293,6 +366,7 @@ def _build_classes() -> tuple[type, type]:
             return _ANSI.sub("", output), str(res.exit_code)
 
         def _copy_to_container_kubernetes(self, src_path, dest_path) -> None:
+            self._check_fatal_error()
             # A dest_path that ends with "/" names the directory to copy into:
             # the member keeps the source's name (an empty member name makes
             # tar fail).
@@ -302,22 +376,37 @@ def _build_classes() -> tuple[type, type]:
             else:
                 dest_dir = os.path.dirname(dest_path) or "/"
                 arcname = os.path.basename(dest_path)
-            buf = io.BytesIO()
             # Members are owned by root, and the extract does not restore owners:
             # a sandbox root cannot chown to the host uid (tar exits 2).
-            with tarfile.open(fileobj=buf, mode="w") as tar:
-                tar.add(src_path, arcname=arcname, filter=_as_root)
+            # Archive in a helper so the BytesIO buffer is not retained on a
+            # latched exception traceback.
             staged = f"/tmp/ate-env-copy-{uuid.uuid4().hex[:12]}.tar"
-            self._handle.write_file(staged, buf.getvalue())
-            cmd = (
-                f"mkdir -p -- {shlex.quote(dest_dir)} && tar --no-same-owner -xmf {shlex.quote(staged)} "
-                f"-C {shlex.quote(dest_dir)}; rc=$?; rm -f {shlex.quote(staged)}; exit $rc"
-            )
-            res = self._handle.exec(cmd, timeout_s=_COPY_TIMEOUT_S, check=False)
+            try:
+                self._handle.write_file(staged, _tar_bytes(src_path, arcname))
+                cmd = (
+                    f"mkdir -p -- {shlex.quote(dest_dir)} && tar --no-same-owner -xmf {shlex.quote(staged)} "
+                    f"-C {shlex.quote(dest_dir)}; rc=$?; rm -f {shlex.quote(staged)}; exit $rc"
+                )
+                res = self._handle.exec(cmd, timeout_s=_COPY_TIMEOUT_S, check=False)
+            except InfrastructureError as e:
+                self.logger.error("copy %s -> %s failed: %r", src_path, dest_path, e)
+                self._record_handle_error(e)
+                self._latch_if_fatal(e)
+                raise
+            except Exception as e:
+                self._record_handle_error(e)
+                raise
             if res.timed_out:
                 # The guest killed the shell before its rm -f ran.
-                with contextlib.suppress(Exception):
+                try:
                     self._handle.exec(f"rm -f {shlex.quote(staged)}", timeout_s=30, check=False)
+                except InfrastructureError as e:
+                    self.logger.error("cleanup after copy timeout failed: %r", e)
+                    self._record_handle_error(e)
+                    self._latch_if_fatal(e)
+                    raise
+                except Exception:
+                    pass
                 raise RuntimeError(
                     f"copy {src_path} -> {dest_path} timed out after {_COPY_TIMEOUT_S} s"
                 )
@@ -354,6 +443,11 @@ def _build_classes() -> tuple[type, type]:
             self.reward_timeout = reward_timeout
             self.logger.info("Initialized AteEnvRepoEnv: %s image: %s", self.runtime.repo_name, self.runtime.docker_image)
 
+        def run_action(self, action, timeout):
+            """Re-raise handle errors swallowed by RepoEnv.run_action."""
+            with self.runtime._capture_swallowed_errors():
+                return super().run_action(action, timeout)
+
         def reset(self):
             """Soft reset: the binding is checked again, nothing is recreated. For
             a clean episode, release the handle and acquire a new one."""
@@ -366,6 +460,12 @@ def _build_classes() -> tuple[type, type]:
             rt.start_container(rt.docker_image, rt.command, name)
             if getattr(rt, "container", None) is None or rt.container_name != rt._handle.sandbox_id:
                 raise RuntimeError("AteEnvRepoEnv.reset: rebinding the environment failed")
+            # Keep _fatal_error when rebinding the same sandbox, and clear it if
+            # the handle now names a different sandbox.
+            if rt.container_name != name:
+                rt._fatal_error = None
+                rt._fatal_tb = None
+                rt._last_handle_error = None
             self.observation = "Environment reset"
             self.state = None
             self.done = False

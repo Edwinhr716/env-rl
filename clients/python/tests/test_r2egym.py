@@ -30,10 +30,23 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from hypothesis import HealthCheck, example, given, settings
+from hypothesis import strategies as st
 
 import ate_env_rl.adapters
 import ate_env_rl.adapters.r2egym as adapter
-from ate_env_rl import CommandExecutionError, CommandTimeoutError, Task
+from ate_env_rl import (
+    CommandExecutionError,
+    CommandStartError,
+    CommandTimeoutError,
+    ExecResult,
+    InfrastructureError,
+    SandboxProtocolError,
+    SandboxStartError,
+    SandboxUnavailableError,
+    Task,
+)
+from ate_env_rl.errors import START_FAILURE_CRASHED, START_FAILURE_NO_CAPACITY
 from ate_env_rl.types import EgressPolicy, EgressRule, HttpsRule
 
 
@@ -55,7 +68,9 @@ class _Handle:
         self.envs: list[dict | None] = []
         self.phases: list[str | None] = []
         self.files: dict[str, bytes] = {}
-        self.replies: dict[str, _ExecResult] = {}
+        self.write_calls: int = 0
+        self.replies: dict[str, _ExecResult | ExecResult | BaseException] = {}
+        self.write_error: BaseException | None = None
 
     def exec(self, command, cwd="", env=None, timeout_s=None, check=True, phase=None):
         # Mirrors SandboxHandle.exec: with check=True a timeout or a non-zero
@@ -63,9 +78,11 @@ class _Handle:
         self.execs.append((command, cwd, timeout_s))
         self.envs.append(env)
         self.phases.append(phase)
-        res = _ExecResult(0, stdout=f"ran: {command}\n")
+        res: _ExecResult | ExecResult = _ExecResult(0, stdout=f"ran: {command}\n")
         for needle, reply in self.replies.items():
             if needle in command:
+                if isinstance(reply, BaseException):
+                    raise reply
                 res = reply
                 break
         if check and res.timed_out:
@@ -77,6 +94,9 @@ class _Handle:
         return res
 
     def write_file(self, path, content):
+        self.write_calls += 1
+        if self.write_error is not None:
+            raise self.write_error
         self.files[path] = content if isinstance(content, bytes) else content.encode()
 
 
@@ -111,7 +131,11 @@ class _FakeBaseRuntime:
         self.stop_container()
 
     def setup_env(self):
-        self.run("echo setup")
+        # Upstream DockerRuntime.setup_env_* wraps self.run() in except Exception.
+        try:
+            self.run("echo setup")
+        except Exception as e:
+            self.logger.error("Error setting up environment: %r", e)
 
     def run(self, code, timeout=90, args="", workdir=None):
         return self._run_kubernetes(code, timeout, args, workdir=workdir or "/testbed")
@@ -131,7 +155,44 @@ class _FakeBaseRuntime:
         return 1.0 if "ran:" in output else 0.0
 
 
+class _FakeAction:
+    """Minimal stand-in for R2E-Gym's Action passed to RepoEnv.step."""
+
+    def __init__(self, function_name: str, bash_cmd: str):
+        self.function_name = function_name
+        self._bash_cmd = bash_cmd
+
+    def to_bashcmd(self) -> str:
+        return self._bash_cmd
+
+
 class _FakeBaseRepoEnv:
+    def run_action(self, action, timeout):
+        # Mirrors upstream RepoEnv.run_action, which wraps runtime.run() in
+        # a broad except Exception and turns failures into ("", -1, dt).
+        if not action.function_name:
+            return "", 0, 0.0
+        try:
+            allowed_cmds = [x.name for x in self.commands]
+            assert action.function_name in allowed_cmds, f"Invalid Action: {action.function_name}"
+            bash_output, error_code = self.runtime.run(action.to_bashcmd(), timeout=timeout)
+        except Exception as e:
+            self.logger.error("Exception occurred: %s", e)
+            error_code = -1
+            bash_output = ""
+        return bash_output, error_code, 0.0
+
+    def step(self, action, timeout=None):
+        if not timeout:
+            timeout = self.step_timeout
+        bash_output, error_code, total_time = self.run_action(action, timeout=timeout)
+        self.observation = SimpleNamespace(
+            bash_output=bash_output, error_code=error_code, action=action
+        )
+        if "finish" in action.function_name.lower() or "submit" in action.function_name.lower():
+            self.done = True
+        return self.observation, 0, self.done, {"total_time": total_time}
+
     def compute_reward(self, timeout=None):
         return self.runtime._calculate_reward(timeout=timeout or self.reward_timeout)
 
@@ -273,7 +334,7 @@ def test_kubernetes_bypass_is_thread_local_and_holds_no_lock(fake_r2egym):
     assert seen == {"other_thread": "real", "lock_free": True}
 
 
-def test_run_maps_exit_codes_timeouts_and_errors(fake_r2egym):
+def test_run_maps_exit_codes_and_timeouts(fake_r2egym):
     """TX-3: a non-zero exit and a timeout return as R2E-Gym's (output, exit code) result."""
     handle = _Handle()
     handle.replies["ok"] = _ExecResult(0, stdout="\x1b[32mgreen\x1b[0m\r\n")
@@ -288,12 +349,6 @@ def test_run_maps_exit_codes_timeouts_and_errors(fake_r2egym):
     assert rt.run("t124") == ("The command took too long to execute (>90s)", "-1")
     command, cwd, timeout_s = handle.execs[-1]
     assert command == "t124" and cwd == "/testbed" and timeout_s == 90
-
-    def broken(*a, **k):
-        raise ConnectionError("gone")
-
-    handle.exec = broken
-    assert rt.run("x") == ("Error executing command in environment: ConnectionError('gone')", "-1")
 
 
 def test_compute_reward_execs_with_grade_phase(fake_r2egym):
@@ -538,7 +593,7 @@ class _ShellHandle(_Handle):
         super().__init__()
         self.root = str(root)
 
-    def exec(self, command, cwd="", env=None, timeout_s=None, check=True):
+    def exec(self, command, cwd="", env=None, timeout_s=None, check=True, phase=None):
         self.execs.append((command, cwd, timeout_s))
         if command == "echo setup":
             return _ExecResult(0)
@@ -663,3 +718,581 @@ def test_command_files_come_from_the_package_directory(fake_r2egym, monkeypatch)
     monkeypatch.setattr(pkg, "__path__", [], raising=False)
     with pytest.raises(RuntimeError, match="no __file__ and no __path__"):
         adapter.r2egym_command_files()
+
+
+def test_tx11_lost_sandbox_raises_infrastructure_error(fake_r2egym):
+    """TX-11: a command on a lost sandbox raises the SDK's typed InfrastructureError with retryable."""
+    crashed = SandboxStartError("crashed", sandbox_id="sb-1", reason=START_FAILURE_CRASHED)
+    unavail = SandboxUnavailableError("gone", sandbox_id="sb-1", status="grpc UNAVAILABLE")
+    no_cap = SandboxStartError("full", sandbox_id="sb-1", reason=START_FAILURE_NO_CAPACITY)
+    proto = SandboxProtocolError("bad arg", sandbox_id="sb-1")
+    cmd_start = CommandStartError("no bin", sandbox_id="sb-1")
+    non_retryable = InfrastructureError("fatal", sandbox_id="sb-1", retryable=False)
+
+    for err in (unavail, no_cap):
+        handle = _Handle()
+        env = adapter.make_fleet_repo_env(handle)
+        handle.replies["boom"] = err
+        with pytest.raises(type(err)) as exc_info:
+            env.runtime.run("boom")
+        assert exc_info.value is err
+        assert exc_info.value.retryable is True
+        # Retryable non-crashed errors do not latch; a subsequent command still runs.
+        assert env.runtime.run("echo ok") == ("ran: echo ok\n", "0")
+
+    for err, expected_retryable in (
+        (crashed, True),
+        (proto, False),
+        (cmd_start, False),
+        (non_retryable, False),
+    ):
+        handle = _Handle()
+        env = adapter.make_fleet_repo_env(handle)
+        handle.replies["boom"] = err
+        with pytest.raises(type(err)) as exc_info:
+            env.runtime.run("boom")
+        assert exc_info.value is err
+        assert exc_info.value.retryable is expected_retryable
+
+
+def test_tx11_failed_command_in_a_live_sandbox_is_a_result(fake_r2egym):
+    """TX-11, TX-3: non-zero exits and timeouts in a live sandbox return (output, code) results."""
+    handle = _Handle()
+    handle.replies["exit1"] = _ExecResult(1, stdout="oops\n")
+    handle.replies["missing"] = _ExecResult(127, stderr="not found\n")
+    handle.replies["killed"] = _ExecResult(137, stderr="oom\n")
+    handle.replies["slow"] = _ExecResult(None, timed_out=True)
+    handle.replies["t124"] = _ExecResult(124)
+    env = adapter.make_fleet_repo_env(handle)
+    rt = env.runtime
+
+    assert rt.run("exit1") == ("oops\n", "Error: Exit code 1")
+    assert rt.run("missing") == ("not found\n", "Error: Exit code 127")
+    assert rt.run("killed") == ("oom\n", "Error: Exit code 137")
+    assert rt.run("slow", timeout=12) == ("The command took too long to execute (>12s)", "-1")
+    assert rt.run("t124", timeout=30) == ("The command took too long to execute (>30s)", "-1")
+    assert rt.run("echo still-alive") == ("ran: echo still-alive\n", "0")
+
+
+def test_tx12_compute_reward_on_a_lost_sandbox_raises(fake_r2egym, monkeypatch):
+    """TX-12: compute_reward() on a lost sandbox raises InfrastructureError with no reward and resets _grading."""
+    crashed = SandboxStartError("crashed", sandbox_id="sb-1", reason=START_FAILURE_CRASHED)
+    handle = _Handle()
+    env = adapter.make_fleet_repo_env(handle)
+    handle.replies["run_tests.sh"] = crashed
+    with pytest.raises(SandboxStartError) as exc_info:
+        env.compute_reward()
+    assert exc_info.value is crashed
+    assert env.runtime._grading is False
+
+    # Transient SandboxUnavailableError raises during grade, clears _grading, and leaves later commands unphased.
+    unavail = SandboxUnavailableError("unavailable", sandbox_id="sb-1")
+    handle2 = _Handle(sandbox_id="sb-2")
+    env2 = adapter.make_fleet_repo_env(handle2)
+    handle2.replies["run_tests.sh"] = unavail
+    with pytest.raises(SandboxUnavailableError) as exc_info2:
+        env2.compute_reward()
+    assert exc_info2.value is unavail
+    assert env2.runtime._grading is False
+    assert env2.runtime.run("echo after") == ("ran: echo after\n", "0")
+    assert handle2.phases[-2:] == ["grade", None]
+
+    # Even if base _calculate_reward swallows Exception and returns 0.0, compute_reward() re-raises.
+    swallowed = SandboxUnavailableError("swallowed", sandbox_id="sb-swallow")
+    handle_swallow = _Handle(sandbox_id="sb-swallow")
+    env_swallow = adapter.make_fleet_repo_env(handle_swallow)
+    handle_swallow.replies["run_tests.sh"] = swallowed
+
+    def swallowing_calc_reward(self, get_test_output=False, timeout=300):
+        try:
+            self.run("bash /root/run_tests.sh", timeout=timeout)
+        except Exception:
+            return 0.0
+        return 1.0
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fake_r2egym.DockerRuntime, "_calculate_reward", swallowing_calc_reward)
+        with pytest.raises(SandboxUnavailableError) as swallow_exc:
+            env_swallow.compute_reward()
+    assert swallow_exc.value is swallowed
+    assert env_swallow.runtime._grading is False
+    assert env_swallow.runtime._last_handle_error is None
+
+    # fresh_eval_env releases the eval handle when compute_reward() raises.
+    eval_handle = _Handle(sandbox_id="sb-eval")
+    eval_handle.replies["run_tests.sh"] = crashed
+    fleet = SimpleNamespace(acquire=MagicMock(return_value=eval_handle), release=MagicMock())
+    with pytest.raises(SandboxStartError) as exc_info3:
+        with adapter.fresh_eval_env(fleet, _Handle(sandbox_id="sb-agent")) as (_, eval_env):
+            eval_env.compute_reward()
+    assert exc_info3.value is crashed
+    fleet.release.assert_called_once_with(eval_handle)
+
+
+def _is_fatal_error(err: InfrastructureError) -> bool:
+    return (isinstance(err, SandboxStartError) and err.reason == START_FAILURE_CRASHED) or not err.retryable
+
+
+@pytest.mark.parametrize(
+    "err_factory",
+    [
+        lambda: SandboxStartError("crashed", sandbox_id="sb-1", reason=START_FAILURE_CRASHED),
+        lambda: SandboxProtocolError("bad arg", sandbox_id="sb-1"),
+        lambda: CommandStartError("missing bin", sandbox_id="sb-1"),
+        lambda: SandboxUnavailableError("gone", sandbox_id="sb-1", retryable=False),
+        lambda: SandboxStartError(
+            "no cap", sandbox_id="sb-1", reason=START_FAILURE_NO_CAPACITY, retryable=False
+        ),
+    ],
+    ids=[
+        "crashed",
+        "sandbox-protocol",
+        "command-start",
+        "unavailable-non-retryable",
+        "no-capacity-non-retryable",
+    ],
+)
+@pytest.mark.parametrize("trigger", ["run", "compute_reward", "copy_write", "copy_exec", "copy_timeout_cleanup"])
+def test_tx13_no_second_call_to_a_crashed_environment(fake_r2egym, tmp_path, err_factory, trigger):
+    """TX-13: after a crashed or non-retryable InfrastructureError, later calls raise without touching the handle."""
+    err = err_factory()
+    if isinstance(err, SandboxStartError) and err.reason == START_FAILURE_CRASHED:
+        assert err.retryable is True
+    else:
+        assert err.retryable is False
+
+    src = tmp_path / "payload.py"
+    src.write_text("print(1)\n")
+    handle = _Handle()
+    env = adapter.make_fleet_repo_env(handle)
+    rt = env.runtime
+
+    if trigger == "run":
+        handle.replies["trigger-cmd"] = err
+        with pytest.raises(type(err)) as first_exc:
+            rt.run("trigger-cmd")
+    elif trigger == "compute_reward":
+        handle.replies["run_tests.sh"] = err
+        with pytest.raises(type(err)) as first_exc:
+            env.compute_reward()
+    elif trigger == "copy_write":
+        handle.write_error = err
+        with pytest.raises(type(err)) as first_exc:
+            rt.copy_to_container(str(src), "/tmp/payload.py")
+    elif trigger == "copy_exec":
+        handle.replies["-xmf"] = err
+        with pytest.raises(type(err)) as first_exc:
+            rt.copy_to_container(str(src), "/tmp/payload.py")
+    else:
+        handle.replies["-xmf"] = _ExecResult(None, timed_out=True)
+        handle.replies["rm -f /tmp/ate-env-copy-"] = err
+        with pytest.raises(type(err)) as first_exc:
+            rt.copy_to_container(str(src), "/tmp/payload.py")
+
+    assert first_exc.value is err
+    assert rt._grading is False
+
+    execs_before = len(handle.execs)
+    writes_before = handle.write_calls
+    files_before = dict(handle.files)
+    # Clear triggers on the handle to prove the adapter never calls the handle again.
+    handle.replies.clear()
+    handle.write_error = None
+
+    with pytest.raises(type(err)) as run_exc:
+        rt.run("echo should-not-run")
+    assert run_exc.value is err
+
+    with pytest.raises(type(err)) as copy_exc:
+        rt.copy_to_container(str(src), "/tmp/second.py")
+    assert copy_exc.value is err
+
+    with pytest.raises(type(err)) as reward_exc:
+        env.compute_reward()
+    assert reward_exc.value is err
+    assert rt._grading is False
+
+    # reset() rebinds the same handle without clearing _fatal_error.
+    assert env.reset() == "Environment reset"
+    with pytest.raises(type(err)) as post_reset_exc:
+        rt.run("echo after-reset")
+    assert post_reset_exc.value is err
+
+    assert len(handle.execs) == execs_before
+    assert handle.write_calls == writes_before
+    assert handle.files == files_before
+
+
+def _tb_depth(tb) -> int:
+    depth = 0
+    while tb is not None:
+        depth += 1
+        tb = tb.tb_next
+    return depth
+
+
+def _tb_names(tb) -> list[str]:
+    names = []
+    while tb is not None:
+        names.append(tb.tb_frame.f_code.co_name)
+        tb = tb.tb_next
+    return names
+
+
+def test_tx11_step_and_setup_propagate_infrastructure_errors(fake_r2egym, monkeypatch):
+    """TX-11, TX-13: env.step() and setup_env() propagate InfrastructureError past upstream except Exception."""
+    # 1. Setup error swallowed by DockerRuntime.setup_env() still raises out of make_fleet_repo_env
+    #    and preserves the original traceback from handle.exec.
+    setup_err = SandboxStartError("crashed", sandbox_id="sb-1", reason=START_FAILURE_CRASHED)
+    setup_handle = _Handle()
+    setup_handle.replies["echo setup"] = setup_err
+    with pytest.raises(SandboxStartError) as setup_exc:
+        adapter.make_fleet_repo_env(setup_handle)
+    assert setup_exc.value is setup_err
+    assert "exec" in _tb_names(setup_exc.value.__traceback__)
+
+    # 1b. Multi-step setup_env: a retryable error swallowed in step 1 is not erased
+    #     when step 2 succeeds before __init__ returns.
+    def two_step_setup(self):
+        for cmd in ("echo setup-1", "echo setup-2"):
+            try:
+                self.run(cmd)
+            except Exception as e:
+                self.logger.error("Error setting up environment: %r", e)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fake_r2egym.DockerRuntime, "setup_env", two_step_setup)
+        multi_err = SandboxUnavailableError("transient setup loss", sandbox_id="sb-1")
+        multi_handle = _Handle()
+        multi_handle.replies["echo setup-1"] = multi_err
+        with pytest.raises(SandboxUnavailableError) as multi_exc:
+            adapter.make_fleet_repo_env(multi_handle)
+        assert multi_exc.value is multi_err
+        assert [c for c, _, _ in multi_handle.execs] == ["echo setup-1", "echo setup-2"]
+
+    # 2. Retryable InfrastructureError propagates from env.step() with original traceback and without latching.
+    handle = _Handle()
+    env = adapter.make_fleet_repo_env(handle)
+    env.commands = [SimpleNamespace(name="bash")]
+    unavail = SandboxUnavailableError("gone", sandbox_id="sb-1")
+    handle.replies["boom"] = unavail
+    with pytest.raises(SandboxUnavailableError) as step_exc:
+        env.step(_FakeAction("bash", "boom"))
+    assert step_exc.value is unavail
+    assert "exec" in _tb_names(step_exc.value.__traceback__)
+    # Live command failure and invalid actions still return observations as upstream expects.
+    handle.replies["fail"] = _ExecResult(2, stdout="oops\n")
+    obs, reward, done, _ = env.step(_FakeAction("bash", "fail"))
+    assert obs.bash_output == "oops\n" and obs.error_code == "Error: Exit code 2"
+    assert reward == 0 and done is False
+    bad_obs, _, _, _ = env.step(_FakeAction("unknown_tool", "echo nope"))
+    assert bad_obs.bash_output == "" and bad_obs.error_code == -1
+
+    # 3. Fatal agent-phase error (crashed or CommandStartError) latches across step() and compute_reward().
+    for fatal in (
+        SandboxStartError("crashed", sandbox_id="sb-1", reason=START_FAILURE_CRASHED),
+        CommandStartError("missing cwd", sandbox_id="sb-1"),
+    ):
+        h = _Handle()
+        e = adapter.make_fleet_repo_env(h)
+        e.commands = [SimpleNamespace(name="bash")]
+        h.replies["boom"] = fatal
+        with pytest.raises(type(fatal)) as first:
+            e.step(_FakeAction("bash", "boom"))
+        assert first.value is fatal
+        execs_before = len(h.execs)
+        h.replies.clear()
+        step_depths = []
+        for _ in range(3):
+            with pytest.raises(type(fatal)) as second:
+                e.step(_FakeAction("bash", "echo after"))
+            assert second.value is fatal
+            step_depths.append(_tb_depth(second.value.__traceback__))
+        assert len(set(step_depths)) == 1
+        with pytest.raises(type(fatal)) as grade:
+            e.compute_reward()
+        assert grade.value is fatal
+        assert len(h.execs) == execs_before
+
+
+def test_tx13_reset_to_new_sandbox_clears_latch_and_traceback_stays_bounded(fake_r2egym):
+    """TX-13, TX-8: repeated latched raises keep bounded tracebacks; rebinding a new sandbox clears the latch."""
+    crashed = SandboxStartError("crashed", sandbox_id="sb-1", reason=START_FAILURE_CRASHED)
+    handle = _Handle(sandbox_id="sb-1")
+    env = adapter.make_fleet_repo_env(handle)
+    rt = env.runtime
+    handle.replies["boom"] = crashed
+    with pytest.raises(SandboxStartError) as first:
+        rt.run("boom")
+    assert first.value is crashed
+    assert rt._last_handle_error is None
+    handle.replies.clear()
+
+    depths = []
+    for _ in range(5):
+        with pytest.raises(SandboxStartError) as exc:
+            rt.run("echo blocked")
+        assert exc.value is crashed
+        names = _tb_names(exc.value.__traceback__)
+        assert "exec" in names
+        depths.append(_tb_depth(exc.value.__traceback__))
+    assert len(set(depths)) == 1
+
+    # Rebinding the same sandbox keeps the latch.
+    assert env.reset() == "Environment reset"
+    with pytest.raises(SandboxStartError) as same:
+        rt.run("echo still-blocked")
+    assert same.value is crashed
+
+    # Rebinding a different sandbox_id clears the latch so calls reach the new sandbox.
+    handle.sandbox_id = "sb-2"
+    assert env.reset() == "Environment reset"
+    assert rt.container_name == "sb-2"
+    assert rt._fatal_error is None
+    assert rt._fatal_tb is None
+    assert rt.run("echo healthy") == ("ran: echo healthy\n", "0")
+
+
+def test_tx11_non_infrastructure_error_propagates_without_latching(fake_r2egym, tmp_path):
+    """Non-InfrastructureError exceptions from the handle propagate unchanged across all paths without latching."""
+    # 1. Setup path (past setup_env's except Exception).
+    setup_err = RuntimeError("runtime for environment sb-1 is closed")
+    setup_handle = _Handle()
+    setup_handle.replies["echo setup"] = setup_err
+    with pytest.raises(RuntimeError) as setup_exc:
+        adapter.make_fleet_repo_env(setup_handle)
+    assert setup_exc.value is setup_err
+
+    # 2. Direct rt.run and env.step() paths.
+    handle = _Handle()
+    env = adapter.make_fleet_repo_env(handle)
+    env.commands = [SimpleNamespace(name="bash")]
+    rt = env.runtime
+    conn_err = ConnectionError("socket reset")
+    handle.replies["net-fail"] = conn_err
+    with pytest.raises(ConnectionError) as exec_exc:
+        rt.run("net-fail")
+    assert exec_exc.value is conn_err
+    assert rt._fatal_error is None
+
+    closed_err = RuntimeError("runtime closed")
+    handle.replies["closed-fail"] = closed_err
+    with pytest.raises(RuntimeError) as step_exc:
+        env.step(_FakeAction("bash", "closed-fail"))
+    assert step_exc.value is closed_err
+    assert rt._fatal_error is None
+    assert rt.run("echo still-ok") == ("ran: echo still-ok\n", "0")
+
+    # 3. copy_to_container write_file path.
+    src = tmp_path / "payload.py"
+    src.write_text("print(1)\n")
+    write_err = ConnectionError("write reset")
+    handle.write_error = write_err
+    with pytest.raises(ConnectionError) as copy_exc:
+        rt.copy_to_container(str(src), "/tmp/payload.py")
+    assert copy_exc.value is write_err
+    assert rt._fatal_error is None
+    handle.write_error = None
+    assert rt.run("echo still-ok-after-copy") == ("ran: echo still-ok-after-copy\n", "0")
+
+
+def test_tx32_copy_on_a_lost_sandbox_raises_infrastructure_error(fake_r2egym, tmp_path):
+    """TX-32: copy_to_container propagates typed InfrastructureError on write, extract, or timeout cleanup."""
+    src = tmp_path / "x.patch"
+    src.write_text("diff\n")
+
+    # 1. Error during write_file: raises directly and runs no extract exec.
+    unavail = SandboxUnavailableError("write lost", sandbox_id="sb-1")
+    h1 = _Handle()
+    env1 = adapter.make_fleet_repo_env(h1)
+    h1.write_error = unavail
+    execs_before = len(h1.execs)
+    with pytest.raises(SandboxUnavailableError) as exc1:
+        env1.runtime.copy_to_container(str(src), "/tmp/x.patch")
+    assert exc1.value is unavail
+    assert len(h1.execs) == execs_before
+
+    # 2. Error during extract exec: raises directly and sends no rm -f cleanup exec.
+    crashed = SandboxStartError("crashed", sandbox_id="sb-1", reason=START_FAILURE_CRASHED)
+    h2 = _Handle()
+    env2 = adapter.make_fleet_repo_env(h2)
+    h2.replies["-xmf"] = crashed
+    with pytest.raises(SandboxStartError) as exc2:
+        env2.runtime.copy_to_container(str(src), "/tmp/x.patch")
+    assert exc2.value is crashed
+    assert h2.execs[-1][0].startswith("mkdir -p -- /tmp && tar")
+    assert not any(cmd.startswith("rm -f ") for cmd, _, _ in h2.execs)
+
+    # 3. Error during timeout cleanup rm -f: not masked by RuntimeError, and latches if fatal.
+    h3 = _Handle()
+    env3 = adapter.make_fleet_repo_env(h3)
+    h3.replies["-xmf"] = _ExecResult(None, timed_out=True)
+    h3.replies["rm -f /tmp/ate-env-copy-"] = crashed
+    with pytest.raises(SandboxStartError) as exc3:
+        env3.runtime.copy_to_container(str(src), "/tmp/x.patch")
+    assert exc3.value is crashed
+    # Latched from cleanup failure: next call raises without hitting the handle.
+    execs_at_latch = len(h3.execs)
+    with pytest.raises(SandboxStartError) as exc3_next:
+        env3.runtime.run("echo blocked")
+    assert exc3_next.value is crashed
+    assert len(h3.execs) == execs_at_latch
+
+
+_INFRA_CLASSES = st.sampled_from([
+    InfrastructureError,
+    SandboxUnavailableError,
+    SandboxProtocolError,
+    CommandStartError,
+    SandboxStartError,
+])
+_RETRYABLE_OPT = st.sampled_from([None, True, False])
+_START_REASONS = st.one_of(
+    st.none(),
+    st.sampled_from([START_FAILURE_CRASHED, START_FAILURE_NO_CAPACITY]),
+    st.text(min_size=1, max_size=20),
+)
+_OPS = st.sampled_from(["run", "compute_reward", "copy_write", "copy_exec", "copy_timeout_cleanup"])
+_FOLLOWUPS = st.sampled_from(["run", "compute_reward", "copy"])
+_LIVE_RESULTS = st.one_of(
+    st.tuples(st.just(None), st.just(True), st.text(max_size=20), st.text(max_size=20)),
+    st.tuples(st.integers(min_value=0, max_value=255), st.just(False), st.text(max_size=20), st.text(max_size=20)),
+)
+
+
+def _build_infra_error(cls, retryable, reason) -> InfrastructureError:
+    if cls is SandboxStartError:
+        return cls("boom", sandbox_id="sb-prop", retryable=retryable, reason=reason)
+    return cls("boom", sandbox_id="sb-prop", retryable=retryable)
+
+
+@settings(
+    max_examples=200,
+    deadline=None,
+    suppress_health_check=[HealthCheck.function_scoped_fixture],
+)
+@given(
+    cls=_INFRA_CLASSES,
+    retryable=_RETRYABLE_OPT,
+    reason=_START_REASONS,
+    op=_OPS,
+    followup=_FOLLOWUPS,
+    live=_LIVE_RESULTS,
+)
+@example(
+    cls=SandboxStartError,
+    retryable=True,
+    reason=START_FAILURE_CRASHED,
+    op="run",
+    followup="compute_reward",
+    live=(None, True, "", ""),
+)
+@example(
+    cls=SandboxUnavailableError,
+    retryable=None,
+    reason=None,
+    op="copy_timeout_cleanup",
+    followup="run",
+    live=(124, False, "", ""),
+)
+def test_tx33_prop_error_classification_invariants(
+    fake_r2egym, tmp_path, cls, retryable, reason, op, followup, live
+):
+    """TX-33: generated infra errors propagate with retryable and latch iff crashed or non-retryable; live exits/timeouts stay results."""
+    err = _build_infra_error(cls, retryable, reason)
+    expected_retryable = cls.default_retryable if retryable is None else retryable
+    assert err.retryable is expected_retryable
+
+    src = tmp_path / "prop.txt"
+    if not src.exists():
+        src.write_text("prop\n")
+
+    handle = _Handle()
+    env = adapter.make_fleet_repo_env(handle)
+    rt = env.runtime
+
+    if op == "run":
+        handle.replies["op-cmd"] = err
+        with pytest.raises(cls) as exc_info:
+            rt.run("op-cmd")
+    elif op == "compute_reward":
+        handle.replies["run_tests.sh"] = err
+        with pytest.raises(cls) as exc_info:
+            env.compute_reward()
+    elif op == "copy_write":
+        handle.write_error = err
+        with pytest.raises(cls) as exc_info:
+            rt.copy_to_container(str(src), "/tmp/prop.txt")
+    elif op == "copy_exec":
+        handle.replies["-xmf"] = err
+        with pytest.raises(cls) as exc_info:
+            rt.copy_to_container(str(src), "/tmp/prop.txt")
+    else:
+        handle.replies["-xmf"] = _ExecResult(None, timed_out=True)
+        handle.replies["rm -f /tmp/ate-env-copy-"] = err
+        with pytest.raises(cls) as exc_info:
+            rt.copy_to_container(str(src), "/tmp/prop.txt")
+
+    assert exc_info.value is err
+    assert exc_info.value.retryable is expected_retryable
+    if isinstance(err, SandboxStartError):
+        assert exc_info.value.reason == reason
+    assert rt._grading is False
+
+    # Clear scripted errors and check follow-up behavior.
+    handle.replies.clear()
+    handle.write_error = None
+    execs_before = len(handle.execs)
+    writes_before = handle.write_calls
+    files_before = len(handle.files)
+
+    if _is_fatal_error(err):
+        with pytest.raises(cls) as follow_exc:
+            if followup == "run":
+                rt.run("echo follow")
+            elif followup == "compute_reward":
+                env.compute_reward()
+            else:
+                rt.copy_to_container(str(src), "/tmp/follow.txt")
+        assert follow_exc.value is err
+        assert rt._grading is False
+        assert len(handle.execs) == execs_before
+        assert handle.write_calls == writes_before
+        assert len(handle.files) == files_before
+    else:
+        if followup == "run":
+            out, code = rt.run("echo follow")
+            assert code == "0" and "ran: echo follow" in out
+            assert len(handle.execs) == execs_before + 1
+        elif followup == "compute_reward":
+            assert env.compute_reward() == 1.0
+            assert rt._grading is False
+            assert len(handle.execs) == execs_before + 1
+        else:
+            rt.copy_to_container(str(src), "/tmp/follow.txt")
+            assert handle.write_calls == writes_before + 1
+            assert len(handle.files) == files_before + 1
+            assert len(handle.execs) == execs_before + 1
+
+    # In-guest live outcomes always stay (output, exit code) results and never latch _fatal_error.
+    exit_code, timed_out, stdout, stderr = live
+    live_res = ExecResult(exit_code=exit_code, stdout=stdout, stderr=stderr, timed_out=timed_out)
+    live_handle = _Handle()
+    live_env = adapter.make_fleet_repo_env(live_handle)
+    live_handle.replies["live-cmd"] = live_res
+    out, code = live_env.runtime.run("live-cmd", timeout=15)
+    if timed_out or exit_code == 124:
+        assert (out, code) == ("The command took too long to execute (>15s)", "-1")
+    elif exit_code != 0:
+        assert (out, code) == (stdout + stderr, f"Error: Exit code {exit_code}")
+    else:
+        assert (out, code) == (adapter._ANSI.sub("", stdout + stderr), "0")
+    assert live_env.runtime._fatal_error is None
+    assert live_env.runtime.run("echo still-live") == ("ran: echo still-live\n", "0")
+
+    # Live non-zero exits and timeouts during compute_reward() return a float reward and do not raise.
+    live_handle.replies["run_tests.sh"] = live_res
+    reward = live_env.compute_reward()
+    assert isinstance(reward, float)
+    assert live_env.runtime._grading is False
+    assert live_env.runtime._fatal_error is None
