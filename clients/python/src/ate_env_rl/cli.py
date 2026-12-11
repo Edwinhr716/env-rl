@@ -20,7 +20,9 @@ import argparse
 import asyncio
 import json
 import os
+import signal
 import sys
+import threading
 import time
 from collections.abc import Sequence
 from datetime import datetime, timezone
@@ -48,7 +50,6 @@ from .reap import (
     _require_labels_feature,
     _validate_finite_float,
     _validate_min_age,
-    _validate_run_id,
     reap_by_label_async,
     reap_orphans_async,
     verify_by_label_async,
@@ -58,11 +59,42 @@ from .types import ReapReport, TeardownReport
 __all__ = ["main"]
 
 
+class _TerminatedBySignal(BaseException):
+    """Raised by the CLI SIGTERM handler to exit cleanly with status 143."""
+
+
 def _validate_target_and_atespace(endpoint: str, atespace: str) -> None:
     if not isinstance(endpoint, str) or not endpoint.strip():
         raise ValidationError(f"endpoint must be a non-empty str, got {endpoint!r}")
     if not isinstance(atespace, str) or not atespace.strip():
         raise ValidationError(f"atespace must be a non-empty str, got {atespace!r}")
+
+
+def _validate_cli_run_id(flag: str, value: Any, *, repeatable: bool = False) -> str:
+    if not isinstance(value, str) or not _DNS1123_LABEL.fullmatch(value):
+        hint = (
+            f"; pass one run id per {flag} flag (repeatable, not comma-separated)"
+            if repeatable
+            else ""
+        )
+        raise ValidationError(
+            f"{flag} value {value!r} is not a valid DNS-1123 label{hint}"
+        )
+    return value
+
+
+def _validate_cli_owner(flag: str, value: Any, *, repeatable: bool = False) -> str:
+    validate_label_value(flag, value)
+    if "," in value or any(ch.isspace() for ch in value):
+        hint = (
+            f"; pass one owner id per {flag} flag (repeatable, not comma-separated)"
+            if repeatable
+            else ""
+        )
+        raise ValidationError(
+            f"{flag} value {value!r} must not contain commas or whitespace{hint}"
+        )
+    return value
 
 
 def _validate_orphan_cli_args(
@@ -80,21 +112,12 @@ def _validate_orphan_cli_args(
     if run_mode:
         assert alive_runs is not None
         for val in alive_runs:
-            if not _DNS1123_LABEL.fullmatch(val):
-                raise ValidationError(
-                    f"--alive-run value {val!r} is not a valid DNS-1123 label; "
-                    "pass one run id per --alive-run flag (repeatable, not comma-separated)"
-                )
+            _validate_cli_run_id("--alive-run", val, repeatable=True)
     else:
-        _validate_run_id("run_id", run_id)
+        _validate_cli_run_id("--run-id", run_id)
         assert alive_owners is not None
         for val in alive_owners:
-            validate_label_value("--alive-owner", val)
-            if "," in val or any(ch.isspace() for ch in val):
-                raise ValidationError(
-                    f"--alive-owner value {val!r} must not contain commas or whitespace; "
-                    "pass one owner id per --alive-owner flag (repeatable, not comma-separated)"
-                )
+            _validate_cli_owner("--alive-owner", val, repeatable=True)
     _validate_min_age(min_age_s)
 
 
@@ -244,16 +267,16 @@ async def _reap_async(
     as_json: bool,
 ) -> ReapReport:
     _validate_target_and_atespace(endpoint, atespace)
-    _validate_run_id("run_id", run_id)
+    _validate_cli_run_id("--run-id", run_id)
     if owner is not None:
-        validate_label_value("owner", owner)
+        _validate_cli_owner("--owner", owner)
     client = _open_client(endpoint, auth_token_file)
     try:
         if not as_json:
-            owner_part = f" owner={owner}" if owner is not None else ""
+            owner_part = f" owner={owner!r}" if owner is not None else ""
             dry_part = " (dry-run)" if dry_run else ""
             print(
-                f"reap atespace={atespace} run_id={run_id}{owner_part}{dry_part}",
+                f"reap atespace={atespace!r} run_id={run_id!r}{owner_part}{dry_part}",
                 file=sys.stderr,
             )
         return await reap_by_label_async(
@@ -292,7 +315,7 @@ async def _reap_orphans_async(
             )
         else:
             print(
-                f"warning: --alive-owner matched no listed environments in run {run_id}: "
+                f"warning: --alive-owner matched no listed environments in run {run_id!r}: "
                 f"{', '.join(unmatched)}",
                 file=sys.stderr,
             )
@@ -302,12 +325,12 @@ async def _reap_orphans_async(
         if not as_json:
             dry_part = " (dry-run)" if dry_run else ""
             if alive_runs is not None:
-                scope = f"alive_runs={','.join(alive_runs)}"
+                scope = f"alive_runs={list(alive_runs)!r}"
             else:
                 assert alive_owners is not None
-                scope = f"run_id={run_id} alive_owners={','.join(alive_owners)}"
+                scope = f"run_id={run_id!r} alive_owners={list(alive_owners)!r}"
             print(
-                f"reap-orphans atespace={atespace} {scope} min_age_s={min_age_s:g}{dry_part}",
+                f"reap-orphans atespace={atespace!r} {scope} min_age_s={min_age_s:g}{dry_part}",
                 file=sys.stderr,
             )
         return await reap_orphans_async(
@@ -336,9 +359,9 @@ async def _verify_async(
     deadline_s: float | None,
 ) -> TeardownReport:
     _validate_target_and_atespace(endpoint, atespace)
-    _validate_run_id("run_id", run_id)
+    _validate_cli_run_id("--run-id", run_id)
     if owner is not None:
-        validate_label_value("owner", owner)
+        _validate_cli_owner("--owner", owner)
     _validate_finite_float("settle_s", settle_s, allow_zero=True)
     client = _open_client(endpoint, auth_token_file)
     try:
@@ -350,7 +373,12 @@ async def _verify_async(
             settle_s=settle_s,
         )
         if deadline_s is not None:
-            return await asyncio.wait_for(coro, timeout=deadline_s)
+            try:
+                return await asyncio.wait_for(coro, timeout=deadline_s)
+            except TimeoutError as e:
+                raise TimeoutError(
+                    f"verify exceeded --deadline-s ({deadline_s:g} s)"
+                ) from e
         return await coro
     finally:
         await client.close()
@@ -650,6 +678,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     auth_token_file = getattr(args, "auth_token_file", None)
     deadline_s = getattr(args, "deadline_s", None)
 
+    prev_sigterm = None
+    installed_sigterm = False
+    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+        def _handle_sigterm(_signum: int, _frame: Any) -> None:
+            raise _TerminatedBySignal
+
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+        installed_sigterm = True
+
     try:
         _validate_target_and_atespace(endpoint, atespace)
         if deadline_s is not None:
@@ -762,9 +799,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 130
+    except _TerminatedBySignal:
+        print(
+            "terminated by SIGTERM: some deletes may have completed; "
+            "run 'ate-env-fleet verify' to check remaining environments",
+            file=sys.stderr,
+        )
+        return 143
     except (ValidationError, PreflightError, EnvError, TimeoutError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
+    finally:
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, prev_sigterm)
     return 2
 
 
