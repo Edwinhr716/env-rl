@@ -665,7 +665,8 @@ and set `label_environments=True`:
   own unique value. Reusing a bare pod name across container restarts gives both
   the dead and restarted processes the same labels, so `reap_by_label(owner=...)`
   deletes the live worker's sandboxes and `reap_orphans(alive_owners=...)`
-  misses the dead worker's sandboxes.
+  misses the dead worker's sandboxes. A child process created with `os.fork()`
+  inherits the parent fleet's `owner` and must construct its own fleet instance.
 - **In-process vs cross-process teardown:** `fleet.teardown()` remains scoped to
   the environments created by that fleet instance (`owner`), leaving sibling
   owners sharing the same `run_id` untouched. To reap a dead worker or an aborted
@@ -707,7 +708,9 @@ and set `label_environments=True`:
   - `ate-env-fleet check --atespace <a>` (checks both `"labels"` on
     `GetServerInfo` and `ListEnvironments` permission independently)
   - `ate-env-fleet runs --atespace <a> [--json]` (groups fleet-labeled
-    environments by `(run_id, owner)` with count and oldest `create_time`)
+    environments by `(run_id, owner)` with count and oldest `create_time`;
+    text output escapes `\t`, `\r`, and `\n`, and `--json` is recommended for
+    machine parsing)
   - Exit codes: `0` on success (including `--dry-run`), `1` on delete failures
     or surviving environments, `2` on invalid arguments, unsupported server, or
     RPC errors.
