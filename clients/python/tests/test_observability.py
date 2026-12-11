@@ -891,6 +891,7 @@ def _with_cause(exc: BaseException, cause: BaseException) -> BaseException:
 async def test_classify_fault_depends_on_phase_and_error_type_ac26():
     """AC-26.1..AC-26.3: every row of the 16-row table, plus handle/runtime wrapping."""
     import asyncio
+    import concurrent.futures
 
     import grpc
 
@@ -967,6 +968,10 @@ async def test_classify_fault_depends_on_phase_and_error_type_ac26():
             ("tier1_before_episode", "create_timeout"),
         ),
         (
+            _with_cause(SandboxStartError("t"), concurrent.futures.TimeoutError("inner")),
+            ("tier1_before_episode", "create_timeout"),
+        ),
+        (
             _with_cause(
                 SandboxStartError("t"), RpcError("inner", grpc.StatusCode.DEADLINE_EXCEEDED)
             ),
@@ -979,6 +984,7 @@ async def test_classify_fault_depends_on_phase_and_error_type_ac26():
         # Row 8: direct timeout / deadline exceeded.
         (TimeoutError("t"), ("tier1_before_episode", "create_timeout")),
         (asyncio.TimeoutError("t"), ("tier1_before_episode", "create_timeout")),
+        (concurrent.futures.TimeoutError("t"), ("tier1_before_episode", "create_timeout")),
         (
             RpcError("t", grpc.StatusCode.DEADLINE_EXCEEDED),
             ("tier1_before_episode", "create_timeout"),
@@ -1094,6 +1100,21 @@ async def test_classify_fault_depends_on_phase_and_error_type_ac26():
     for exc, expected in during_cases:
         assert classify_fault(exc, "during_episode") == expected, exc
         assert expected in PERMITTED_FAULT_PAIRS
+
+    # Row 14 inspects explicit __cause__ only; implicit __context__ without `from` stays tier 3.
+    for wrapper_cls in (InfrastructureError, SandboxProtocolError):
+        try:
+            try:
+                raise PermissionDeniedError("denied")
+            except PermissionDeniedError:
+                raise wrapper_cls("wrapped without from")
+        except wrapper_cls as implicit_err:
+            assert implicit_err.__cause__ is None
+            assert isinstance(implicit_err.__context__, PermissionDeniedError)
+            assert classify_fault(implicit_err, "during_episode") == (
+                "tier3_during_episode",
+                "other",
+            )
 
     # Verify real SandboxHandle + SubstrateEnvClientRuntime paths keep __cause__ (AC-26.3).
     class _StubEnv:
@@ -1544,6 +1565,11 @@ def test_tier2_omits_example_err_and_tier13_uses_structured_fields_ac23():
     from ate_env_rl.types import ExecResult
 
     secret = "SECRET_TOKEN_XYZ_12345"
+    long_multiline_cls = type(
+        "SandboxUnavailable\n" + "X" * 220 + "Error",
+        (SandboxUnavailableError,),
+        {},
+    )
     rep = RunReport("naive")
     rep.add_task(
         "error",
@@ -1555,7 +1581,7 @@ def test_tier2_omits_example_err_and_tier13_uses_structured_fields_ac23():
     )
     rep.add_task(
         "error",
-        exc=SandboxUnavailableError(f"leaked {secret}", status="grpc\n" + "X" * 250),
+        exc=long_multiline_cls(f"leaked {secret}", status="grpc UNAVAILABLE"),
         phase="before_episode",
     )
     rep.add_task(
@@ -1579,6 +1605,21 @@ def test_tier2_omits_example_err_and_tier13_uses_structured_fields_ac23():
         exc=SandboxStartError(f"leaked {secret}", reason=START_FAILURE_CRASHED),
         phase="during_episode",
     )
+    # Free-text caller-built status/reason strings are rejected by the allowlist.
+    rep.add_task(
+        "error",
+        exc=SandboxUnavailableError(f"leaked {secret}", status=f"free text {secret}\nline2"),
+        phase="during_episode",
+    )
+    rep.add_task(
+        "error",
+        exc=SandboxStartError(
+            f"leaked {secret}",
+            reason=f"custom {secret}",
+            status="grpc RpcError",
+        ),
+        phase="during_episode",
+    )
 
     cats = {(c["tier"], c["category"]): c for c in rep.to_dict()["fault_classification"]["categories"]}
     assert "example_err" not in cats[("tier2_policy", "command_timeout")]
@@ -1590,13 +1631,31 @@ def test_tier2_omits_example_err_and_tier13_uses_structured_fields_ac23():
     assert secret not in t1_timeout and "\n" not in t1_timeout and len(t1_timeout) <= 200
 
     t1_transport = cats[("tier1_before_episode", "transport_error")]["example_err"]
-    assert "SandboxUnavailableError" in t1_transport
+    assert "SandboxUnavailable" in t1_transport
     assert secret not in t1_transport and "\n" not in t1_transport and "\r" not in t1_transport
     assert len(t1_transport) == 200 and t1_transport.endswith("...")
 
     t3_crash = cats[("tier3_during_episode", "sandbox_crash")]["example_err"]
     assert t3_crash == "SandboxStartError(reason=crashed)"
     assert secret not in t3_crash
+
+    t3_other = cats[("tier3_during_episode", "other")]["example_err"]
+    assert t3_other == "SandboxUnavailableError"
+    assert secret not in t3_other
+
+    t3_wake = cats[("tier3_during_episode", "wake_resume_failure")]["example_err"]
+    assert t3_wake == "SandboxStartError(status=grpc RpcError)"
+    assert secret not in t3_wake
+
+    from ate_env_rl.faults import format_fault_detail
+
+    assert (
+        format_fault_detail(
+            SandboxUnavailableError(f"leaked {secret}", status="grpc UNAVAILABLE"),
+            "tier1_before_episode",
+        )
+        == "SandboxUnavailableError(status=grpc UNAVAILABLE)"
+    )
 
 
 async def test_release_errors_excluded_from_fault_tiers_ac23(monkeypatch):
@@ -1667,6 +1726,57 @@ async def test_release_errors_excluded_from_fault_tiers_ac23(monkeypatch):
         {"tier": "tier2_policy", "category": "command_timeout", "dropped": 1}
     ]
 
+    # Async cancellation during release propagates (except Exception only, matching substrate.py):
+    # release_errors stays 0, the succeeded task counts in tasks_ok, and no fault tier is recorded.
+    import asyncio
+
+    cancel_fleet = AsyncSandboxFleet(
+        FleetConfig(
+            backend="mock",
+            strategy="none",
+            observability=ObservabilityConfig(enable_metrics=False),
+        )
+    )
+    cancel_fleet.load_tasks([Task(id="ok-task", image="img")])
+
+    def cancelling_backend_release(instance_id, recycle=False):
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(cancel_fleet.backend, "release", cancelling_backend_release)
+    with pytest.raises(asyncio.CancelledError):
+        await cancel_fleet.run(lambda task, handle: "good", concurrency=1)
+    cd = cancel_fleet.report.to_dict()
+    assert (cd["tasks_ok"], cd["tasks_err"], cd["release_errors"]) == (1, 0, 0)
+    cfc = cd["fault_classification"]
+    assert (cfc["all_rollouts"], cfc["infra_dropped"], cfc["categories"]) == (1, 0, [])
+
+
+def test_fault_names_match_go_report_schema_ac23():
+    """AC-23.1 & AC-23.2: Python tier, category, and block names match Go's report.schema.json."""
+    from pathlib import Path
+
+    from ate_env_rl.faults import FAULT_TIERS, PERMITTED_FAULT_PAIRS
+
+    d = Path(__file__).resolve().parent
+    schema_rel = Path("internal/benchmarking/schema/v1/report.schema.json")
+    while not (d / schema_rel).exists():
+        if d.parent == d:
+            raise RuntimeError(f"repo root not found for {schema_rel}")
+        d = d.parent
+
+    schema = json.loads((d / schema_rel).read_text())
+    defs = schema["$defs"]
+    cat_props = defs["FaultCategorySummary"]["properties"]
+    fc_props = defs["FaultClassification"]["properties"]
+
+    assert list(FAULT_TIERS) == cat_props["tier"]["enum"]
+    assert {cat for _, cat in PERMITTED_FAULT_PAIRS} == set(cat_props["category"]["enum"])
+    assert FAULT_CLASSIFICATION_KEYS == set(fc_props) - {
+        "recovered_retries",
+        "post_rollout_errors",
+    }
+    assert {"tier", "category", "dropped", "example_err"} <= set(cat_props)
+
 
 def test_infra_fault_rate_and_target_boundary_ac24():
     """AC-24.1 & AC-24.2: rounding, strict < on unrounded ratio, target_rate config & validation."""
@@ -1722,6 +1832,16 @@ def test_infra_fault_rate_and_target_boundary_ac24():
     fc_two_thirds = rep_two_thirds.to_dict()["fault_classification"]
     assert fc_two_thirds["infra_fault_rate"] == 0.666667
     assert fc_two_thirds["meets_target"] is True
+
+    # Half-away-from-zero ties match Go's math.Round(exactRate*1e6)/1e6 (not Python half-to-even):
+    # 1/128 = 0.0078125 -> 0.007813, 3/128 = 0.0234375 -> 0.023438.
+    for faults, expected_rate in ((1, 0.007813), (3, 0.023438)):
+        rep_tie = RunReport("naive")
+        for _ in range(128 - faults):
+            rep_tie.add_task("ok")
+        for _ in range(faults):
+            rep_tie.add_task("error", exc=SandboxUnavailableError("u"), phase="before_episode")
+        assert rep_tie.to_dict()["fault_classification"]["infra_fault_rate"] == expected_rate
 
     # Configurable target_rate flows through ObservabilityConfig -> FleetConfig -> Observer -> RunReport.
     cfg = ObservabilityConfig(enable_metrics=False, target_rate=0.05)

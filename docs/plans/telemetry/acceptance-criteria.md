@@ -596,15 +596,16 @@ Conventions:
   `tier3_dropped`, or `infra_dropped`.
 - 23.5: `RunReport.summary()` includes a fault-tier line alongside the existing phase and
   `release_errors` lines.
-- 23.6: `docs/glossary.md` updates the **Fault tiers** entry under `## Benchmark reporting` to name
-  both the benchmark `report.json` and the SDK `RunReport`, including the empty-run `null`
-  difference recorded in [decisions.md](./decisions.md).
+- 23.6: `docs/glossary.md` updates the **Trellis** entry under `## Benchmark reporting` to name both
+  the benchmark `report.json` and the SDK `RunReport`, including the empty-run `null` difference
+  recorded in [decisions.md](./decisions.md).
 - Command: `pytest clients/python/tests/test_observability.py -k ac23` in `$VENV_BASE`.
 - Status: met by #180: `test_run_report_fault_classification_additive_ac23`,
   `test_run_report_direct_caller_fault_tiers_ac23`, `test_task_done_with_exc_requires_phase_ac23`,
   `test_legacy_task_done_without_exc_stays_unclassified_ac23`,
   `test_tier2_omits_example_err_and_tier13_uses_structured_fields_ac23`,
-  `test_release_errors_excluded_from_fault_tiers_ac23`.
+  `test_release_errors_excluded_from_fault_tiers_ac23`,
+  `test_fault_names_match_go_report_schema_ac23`.
 - Properties (proposed): P-25.
 
 ## AC-24: Run report computes infra fault rate and target status, with null on empty runs
@@ -740,7 +741,10 @@ Conventions:
   and `SandboxHandle.read_file_bytes` converts every `NotFoundError` into `FileNotFoundError` (row
   16, `(tier2_policy, nonzero_exit)`), because `NotFoundError` carries no typed field separating a
   missing guest file from a missing environment. Closing both limits depends on `#140` (a typed
-  lost-sandbox error or distinct server signal).
+  lost-sandbox error or distinct server signal). Separately, `concurrent.futures.CancelledError` is
+  distinct from `asyncio.CancelledError` and is not in row 1 (matching `status_of`), so before the
+  episode it falls through to row 11 (`(tier1_before_episode, other)`) and counts in
+  `infra_fault_rate`.
 - Command: `pytest clients/python/tests/test_observability.py -k ac26` in `$VENV_BASE`.
 - Status: met by #180: `test_classify_fault_depends_on_phase_and_error_type_ac26` (covering
   `SandboxStartError` wrapping `TimeoutError`, `asyncio.TimeoutError`,

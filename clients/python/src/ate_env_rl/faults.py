@@ -23,6 +23,7 @@ defined by ``internal/benchmarking/schema/report.go``.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import math
 from typing import Any, Literal
 
@@ -104,8 +105,15 @@ FaultPhase = Literal["before_episode", "during_episode"]
 
 MAX_FAULT_DETAIL_LEN = 200
 
-# Python 3.10 keeps asyncio.TimeoutError separate from builtins.TimeoutError.
-_TIMEOUT_ERRORS = (TimeoutError, asyncio.TimeoutError)
+# Python 3.10 keeps asyncio.TimeoutError and concurrent.futures.TimeoutError
+# separate from builtins.TimeoutError (LoopRunner.run raises the latter).
+_TIMEOUT_ERRORS = (TimeoutError, asyncio.TimeoutError, concurrent.futures.TimeoutError)
+_ALLOWED_START_REASONS: frozenset[str] = frozenset(
+    {START_FAILURE_CRASHED, START_FAILURE_NO_CAPACITY}
+)
+_ALLOWED_STATUS_VALUES: frozenset[str] = frozenset(
+    {f"grpc {code.name}" for code in grpc.StatusCode} | {"grpc RpcError"}
+)
 _POLICY_CAUSE_ERRORS = (
     PermissionDeniedError,
     InvalidArgumentError,
@@ -289,9 +297,11 @@ def classify_fault(exc: BaseException, phase: str) -> tuple[str, str]:
 def format_fault_detail(exc: BaseException, tier: str) -> str | None:
     """Return a single-line structured fault summary (<= 200 chars), or None for tier 2.
 
-    Uses only the exception class name and structured fields (``reason``,
-    ``status``, gRPC ``code``, and ``__cause__`` class and gRPC ``code``).
-    Never reads ``str(exc)`` or ``str(exc.__cause__)``.
+    Uses only the exception class name, allowlisted SDK structured fields
+    (``reason`` in ``START_FAILURE_*``, ``status`` in ``grpc <CODE>`` /
+    ``grpc RpcError``), gRPC ``code``, and ``__cause__`` class and gRPC ``code``.
+    Never reads ``str(exc)``, ``str(exc.__cause__)``, or arbitrary caller-set
+    ``reason`` / ``status`` strings.
     """
     if tier not in FAULT_TIERS:
         raise ValueError(f"tier must be one of {FAULT_TIERS}, got {tier!r}")
@@ -303,15 +313,11 @@ def format_fault_detail(exc: BaseException, tier: str) -> str | None:
     name = _single_line(type(exc).__name__) or "BaseException"
     parts: list[str] = []
 
-    if isinstance(exc, SandboxStartError) and isinstance(exc.reason, str):
-        reason = _single_line(exc.reason)
-        if reason:
-            parts.append(f"reason={reason}")
+    if isinstance(exc, SandboxStartError) and exc.reason in _ALLOWED_START_REASONS:
+        parts.append(f"reason={exc.reason}")
 
-    if isinstance(exc, InfrastructureError) and isinstance(exc.status, str):
-        status = _single_line(exc.status)
-        if status:
-            parts.append(f"status={status}")
+    if isinstance(exc, InfrastructureError) and exc.status in _ALLOWED_STATUS_VALUES:
+        parts.append(f"status={exc.status}")
 
     code_name = _rpc_code_name(exc)
     if code_name:

@@ -126,12 +126,12 @@ for control-plane terms.
 
 ## Benchmark reporting
 
-- **Fault tiers**: The rollout reliability taxonomy shared by benchmark `report.json` and the Python
-  SDK `RunReport` (`fault_classification`). A failed rollout is an infrastructure fault before the
-  episode (tier 1), a policy outcome during it (tier 2), or an infrastructure fault during it (tier
-  3). Only tiers 1 and 3 count in `infra_fault_rate`. On an empty run (`all_rollouts == 0`),
+- **Trellis**: The rollout reliability taxonomy shared by benchmark `report.json` and the Python SDK
+  `RunReport` (`fault_classification`): a failed rollout is an infrastructure fault before the
+  episode (tier 1), a policy outcome during it (tier 2) or an infrastructure fault during it (tier
+  3); only tiers 1 and 3 count in `infra_fault_rate`. On an empty run (`all_rollouts == 0`),
   `report.json` records `infra_fault_rate: 0` and `meets_target: false`, while `RunReport` records
   `null` for both.
-- **Infra fault rate target**: The default reliability target the reports check: fewer than 2% of
-  rollouts dropped by infrastructure faults (`fault_classification.target_rate`, `0.02`,
-  `meets_target`).
+- **M2 (Trellis)**: The Trellis milestone whose target the reports check: fewer than 2% of rollouts
+  dropped by infrastructure faults (`fault_classification.target_rate`, `0.02`, `meets_target`).
+  Distinct from milestone `M2` of `internal/benchmarking/DESIGN.md`.

@@ -215,7 +215,7 @@ rounded `to_dict()` values.
 
 _For any_ sequence of report operations (`add_phase`, `add_task("ok" | other)`, `add_claim`,
 `add_release_error`, warm add and remove), `to_dict()` has exactly the documented keys
-(`strategy, total_s, phases, claims, tasks_ok, tasks_err, release_errors, warm_replicas_total, warm_replicas_peak, environment`).
+(`strategy, total_s, phases, claims, tasks_ok, tasks_err, release_errors, warm_replicas_total, warm_replicas_peak, environment, fault_classification`).
 Each phase's `count` equals the number of `add_phase` calls for it and its `total_s` equals the sum
 of the clamped durations. `tasks_ok + tasks_err` equals the number of `add_task` calls.
 `release_errors` equals the number of `add_release_error` calls, and `summary()` has a
@@ -605,7 +605,7 @@ The requirement numbers the properties validate. Each refines the criterion of t
 | AC-23.3  | Fleet runs and direct callers passing `exc` with a valid `phase` match. Missing `phase` with `exc` raises `ValueError`, and legacy `exc=None` failures stay unclassified.                |
 | AC-23.4  | `release(handle)` runs outside task-status error handling, so `release`-only failures count in `tasks_ok` and `release_errors` only.                                                     |
 | AC-23.5  | `RunReport.summary()` includes a fault-tier line alongside phase and `release_errors` lines.                                                                                             |
-| AC-23.6  | `docs/glossary.md` updates **Fault tiers** to name both `report.json` and `RunReport`, including the empty-run `null` difference.                                                        |
+| AC-23.6  | `docs/glossary.md` updates **Trellis** to name both `report.json` and `RunReport`, including the empty-run `null` difference.                                                            |
 | AC-24.1  | Non-empty runs compute `infra_fault_rate` as `infra_dropped / all_rollouts` rounded to 6 decimal places, excluding `tier2_policy`.                                                       |
 | AC-24.2  | `target_rate` defaults to `0.02`, validates finite `(0.0, 1.0]`, and `meets_target` holds iff unrounded `infra_dropped / all_rollouts < target_rate`.                                    |
 | AC-24.3  | Empty runs (`all_rollouts == 0`) set `infra_fault_rate` and `meets_target` to `None` (`null` in JSON) and print `n/a` in `summary()`.                                                    |

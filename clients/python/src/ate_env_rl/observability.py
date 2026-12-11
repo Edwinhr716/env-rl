@@ -375,7 +375,8 @@ class RunReport:
         infra_dropped = tier1_dropped + tier3_dropped
         if all_rollouts > 0:
             exact_rate = infra_dropped / all_rollouts
-            infra_fault_rate: float | None = round(exact_rate, 6)
+            # Half-away-from-zero rounding to match Go's math.Round(exactRate*1e6)/1e6 (AC-24.1).
+            infra_fault_rate: float | None = math.floor(exact_rate * 1e6 + 0.5) / 1e6
             meets_target: bool | None = exact_rate < target_rate
         else:
             infra_fault_rate = None
