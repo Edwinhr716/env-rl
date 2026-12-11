@@ -30,9 +30,10 @@ both stacks compare side by side:
 
 Labels are bounded: ``phase``, ``backend`` (``substrate`` or ``mock``),
 ``family`` (from :func:`repo_family`, at most :data:`MAX_FAMILIES` distinct
-values per process), ``strategy`` and ``status`` (``ok``, ``error`` or
-``cancelled``). Environment ids, run ids, commands, paths and image tags never
-become labels.
+values per process), ``strategy``, ``status`` (``ok``, ``error`` or
+``cancelled``) and ``state`` (``held`` or ``pooled`` on
+``ate_env_fleet_ttl_lost_environments_total``). Environment ids, run ids,
+commands, paths and image tags never become labels.
 """
 
 from __future__ import annotations
@@ -74,7 +75,7 @@ FLEET_SPAN_PREFIX = "ate_env_fleet"
 # The ate_env_fleet_* collectors on the default registry, created by _ensure_metrics
 # on the first metrics-enabled Observer, never at import.
 PHASE_LATENCY = TASK_LATENCY = RUN_LATENCY = CLAIMS = TASKS = WARM_REPLICAS = None
-RELEASE_FAILURES = None
+RELEASE_FAILURES = TTL_LATE_RENEWALS = TTL_LOST_ENVIRONMENTS = None
 _METRICS_READY = False
 _METRICS_LOCK = threading.Lock()
 # Collector sets for caller-supplied registries, held weakly so that each set
@@ -139,6 +140,20 @@ def _build_collectors(prom: Any, registry: Any) -> SimpleNamespace:
             ["backend"],
             **reg,
         ),
+        ttl_late_renewals=_metric(
+            prom.Counter,
+            "ate_env_fleet_ttl_late_renewals_total",
+            "Environment TTL renewals that started or finished past 2*TTL/3",
+            ["backend"],
+            **reg,
+        ),
+        ttl_lost_environments=_metric(
+            prom.Counter,
+            "ate_env_fleet_ttl_lost_environments_total",
+            "Owned environments reported NotFound while tracked for TTL renewal",
+            ["backend", "state"],
+            **reg,
+        ),
     )
 
 
@@ -150,6 +165,7 @@ def _ensure_metrics(registry: Any = None) -> SimpleNamespace | None:
     """
     global _METRICS_READY, PHASE_LATENCY, TASK_LATENCY, RUN_LATENCY
     global CLAIMS, TASKS, WARM_REPLICAS, RELEASE_FAILURES
+    global TTL_LATE_RENEWALS, TTL_LOST_ENVIRONMENTS
     prom = _load_prom()
     if prom is None:
         log_missing_extra()
@@ -168,6 +184,8 @@ def _ensure_metrics(registry: Any = None) -> SimpleNamespace | None:
             )
             CLAIMS, TASKS, WARM_REPLICAS = c.claims, c.tasks, c.warm_replicas
             RELEASE_FAILURES = c.release_failures
+            TTL_LATE_RENEWALS = c.ttl_late_renewals
+            TTL_LOST_ENVIRONMENTS = c.ttl_lost_environments
             _METRICS_READY = True
         return SimpleNamespace(
             phase_latency=PHASE_LATENCY,
@@ -177,6 +195,8 @@ def _ensure_metrics(registry: Any = None) -> SimpleNamespace | None:
             tasks=TASKS,
             warm_replicas=WARM_REPLICAS,
             release_failures=RELEASE_FAILURES,
+            ttl_late_renewals=TTL_LATE_RENEWALS,
+            ttl_lost_environments=TTL_LOST_ENVIRONMENTS,
         )
 
 
@@ -265,6 +285,9 @@ class RunReport:
     release_errors: int = 0
     warm_total: int = 0
     peak_warm: int = 0
+    ttl_late_renewals: int = 0
+    ttl_lost_held: int = 0
+    ttl_lost_pooled: int = 0
     environment: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     ORDER = (
@@ -307,6 +330,17 @@ class RunReport:
     def add_release_error(self) -> None:
         self.release_errors += 1
 
+    def add_ttl_late_renewal(self) -> None:
+        self.ttl_late_renewals += 1
+
+    def add_ttl_lost(self, state: str) -> None:
+        if state == "held":
+            self.ttl_lost_held += 1
+        elif state == "pooled":
+            self.ttl_lost_pooled += 1
+        else:
+            raise ValueError(f"TTL lost state must be 'held' or 'pooled', got {state!r}")
+
     def _ordered(self) -> list[tuple[str, list[float]]]:
         names = list(self.ORDER) + [p for p in self.phases if p not in self.ORDER]
         return [(p, self.phases[p]) for p in names if p in self.phases]
@@ -341,6 +375,11 @@ class RunReport:
             "warm_replicas_total": self.warm_total,
             "warm_replicas_peak": self.peak_warm,
             "environment": self.environment,
+            "ttl": {
+                "late_renewals": self.ttl_late_renewals,
+                "lost_held": self.ttl_lost_held,
+                "lost_pooled": self.ttl_lost_pooled,
+            },
         }
 
     @staticmethod
@@ -382,6 +421,11 @@ class RunReport:
             lines.append(
                 f"  release_errors={self.release_errors}  (failed deletes; "
                 "environments may have leaked)"
+            )
+        if self.ttl_late_renewals or self.ttl_lost_held or self.ttl_lost_pooled:
+            lines.append(
+                f"  ttl: late_renewals={self.ttl_late_renewals}  "
+                f"lost_held={self.ttl_lost_held}  lost_pooled={self.ttl_lost_pooled}"
             )
         return "\n".join(lines)
 
@@ -447,6 +491,8 @@ class Observer:
             )
             self._claims, self._tasks, self._warm_replicas = c.claims, c.tasks, c.warm_replicas
             self._release_failures = c.release_failures
+            self._ttl_late_renewals = c.ttl_late_renewals
+            self._ttl_lost_environments = c.ttl_lost_environments
         if isinstance(self, _NullObserver):
             self.tracer = None
         else:
@@ -585,6 +631,24 @@ class Observer:
         if self._in_run and self.report is not None:
             with self._lock:
                 self.report.add_release_error()
+
+    def ttl_late_renewal(self, backend: str) -> None:
+        """Record a TTL renewal that started or completed past 2*TTL/3."""
+        if self.metrics:
+            self._ttl_late_renewals.labels(backend=backend).inc()
+        if self._in_run and self.report is not None:
+            with self._lock:
+                self.report.add_ttl_late_renewal()
+
+    def ttl_lost(self, backend: str, state: str) -> None:
+        """Record an owned environment reported NotFound while tracked for TTL."""
+        if state not in ("held", "pooled"):
+            raise ValueError(f"TTL lost state must be 'held' or 'pooled', got {state!r}")
+        if self.metrics:
+            self._ttl_lost_environments.labels(backend=backend, state=state).inc()
+        if self._in_run and self.report is not None:
+            with self._lock:
+                self.report.add_ttl_lost(state)
 
     # The warm-replica gauge is shared by every Observer in the process, so
     # each one moves it by its own deltas (inc/dec) instead of setting it to

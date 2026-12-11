@@ -65,6 +65,9 @@ from .types import (
 
 logger = logging.getLogger("ate_env_rl.fleet")
 
+# Warn when 3 * N / time_to_live_s exceeds half the default single-replica 50 QPS store limit.
+TTL_WARN_WRITES_PER_SECOND: float = 25.0
+
 # A warm pool of the fleet: an image and an egress policy key (FL-22).
 _Pool = tuple[str, "EgressPolicy | None"]
 
@@ -315,6 +318,10 @@ class SandboxFleet:
         self._preflight_for: frozenset[str] | None = None
 
         self._active_handles: dict[int, SandboxHandle] = {}
+        self._ttl_ready = False
+        self._ttl_lock = threading.Lock()
+        self._in_run_ttl_scope = False
+        self._ttl_warned_in_run = False
 
         # Initialize Backend Driver
         if driver is not None:
@@ -550,10 +557,69 @@ class SandboxFleet:
         with self._lock:
             return dict(self._pool_tally), dict(self._pool_policies)
 
+    def _ensure_time_to_live(self) -> None:
+        ttl = self.config.time_to_live_s
+        if ttl is None or self._ttl_ready:
+            return
+        with self._ttl_lock:
+            if self._ttl_ready:
+                return
+            if not (
+                hasattr(self.backend, "check_time_to_live")
+                and hasattr(self.backend, "configure_time_to_live")
+            ):
+                raise PreflightError(
+                    f"{type(self.backend).__name__} does not support time_to_live_s"
+                )
+            try:
+                self.backend.check_time_to_live()
+                self.backend.configure_time_to_live(ttl)
+            except NotImplementedError as e:
+                raise PreflightError(str(e)) from e
+            self._ttl_ready = True
+
+    def _ttl_preflight_check(self) -> PreflightCheck:
+        if not (
+            hasattr(self.backend, "check_time_to_live")
+            and hasattr(self.backend, "configure_time_to_live")
+        ):
+            return PreflightCheck(
+                "time_to_live",
+                "failed",
+                f"{type(self.backend).__name__} does not support time_to_live_s",
+            )
+        try:
+            self.backend.check_time_to_live()
+        except Exception as e:
+            return PreflightCheck("time_to_live", "failed", str(e))
+        return PreflightCheck("time_to_live", "ok")
+
+    def _warn_ttl_capacity(self, n: int) -> None:
+        ttl = self.config.time_to_live_s
+        if ttl is None or n <= 0:
+            return
+        if self._in_run_ttl_scope and self._ttl_warned_in_run:
+            return
+        rate = 3.0 * n / ttl
+        if rate > TTL_WARN_WRITES_PER_SECOND:
+            if self._in_run_ttl_scope:
+                self._ttl_warned_in_run = True
+            logger.warning(
+                "Configured time_to_live_s=%.1fs across %d environments implies ~%.1f "
+                "renewal writes/s, exceeding the %.0f writes/s target (assuming one "
+                "default ate-env-api replica at 50 QPS). Increase time_to_live_s, "
+                "reduce concurrency/warm replicas, or scale ate-env-api",
+                ttl,
+                n,
+                rate,
+                TTL_WARN_WRITES_PER_SECOND,
+            )
+
     def preflight(self) -> None:
         """Run backend connectivity, permissions, and capacity checks."""
         with self._obs.phase("preflight", backend=self.backend_label):
             self.backend.preflight()
+            self._ensure_time_to_live()
 
     def preflight_report(self, strict: bool = False) -> PreflightReport:
         """Check the backend and return a PreflightReport (FL-1, FL-2).
@@ -562,10 +628,12 @@ class SandboxFleet:
         Substrate: ate-env-api answers, accepts the token and answers a get
         in the atespace). When it passes and the backend offers them, the
         checks of each loaded image's derived template and golden, and of
-        the placement domains, follow. A failed check is reported, not
-        raised; ``strict=True`` raises PreflightError naming the failed
-        checks. ``preflight()``, which ``setup()`` and ``run()`` call, stays
-        the connectivity check alone and raises as before.
+        the placement domains, follow; when ``time_to_live_s`` is set, a
+        ``time_to_live`` check verifies ``GetServerInfo`` support as well. A
+        failed check is reported, not raised; ``strict=True`` raises
+        PreflightError naming the failed checks. ``preflight()``, which
+        ``setup()`` and ``run()`` call, runs the connectivity check and,
+        when configured, the TTL capability check, raising on failure.
 
         The observer records the call as the phase ``preflight_report``,
         apart from ``preflight()``'s ``preflight``: ``error`` when
@@ -579,6 +647,15 @@ class SandboxFleet:
                 checks += self.backend.preflight_checks(images)
             elif checks[0].status != "ok":
                 checks += _skipped_checks(images, "the connectivity check failed")
+            if self.config.time_to_live_s is not None:
+                if checks[0].status != "ok":
+                    checks.append(
+                        PreflightCheck(
+                            "time_to_live", "skipped", "the connectivity check failed"
+                        )
+                    )
+                else:
+                    checks.append(self._ttl_preflight_check())
             return _report(checks, strict)
 
     def plan(self) -> FleetPlan:
@@ -639,6 +716,9 @@ class SandboxFleet:
         if self.config.preflight and self._tasks:
             self._preflight_images(None)
         plan = self.plan()
+        self._warn_ttl_capacity(
+            max(self.config.max_concurrent, sum(e.replicas for e in plan.entries))
+        )
         self._warm_many(
             [(e.image, e.egress_policy, e.template_id, e.rootfs_image, e.replicas)
              for e in plan.entries],
@@ -679,6 +759,8 @@ class SandboxFleet:
             sized = {pool: replicas for pool in keys}
         else:
             sized = self._size_pools(self._pool_counts()[0], keys)
+        if any(rep > 0 for rep in sized.values()):
+            self._ensure_time_to_live()
         self._set_warm_targets(sized)
         work = []
         for pool in keys:
@@ -691,6 +773,8 @@ class SandboxFleet:
     ) -> None:
         """Warm (image, egress policy, template, rootfs_image, replicas) items,
         warm_parallelism at a time."""
+        if any(w[4] > 0 for w in work):
+            self._ensure_time_to_live()
         self._set_warm_targets(
             {(img, _egress_policy_key(policy)): rep for img, policy, _, _, rep in work}
         )
@@ -752,6 +836,8 @@ class SandboxFleet:
         """
         replicas = max(0, int(replicas))
         egress_policy = self._effective_policy(egress_policy)
+        if replicas > 0:
+            self._ensure_time_to_live()
         self._set_warm_targets({(image, _egress_policy_key(egress_policy)): replicas})
         egress = _egress_kwargs(egress_policy)
         template_id, rootfs_image = self._ensure_template_for_image(image)
@@ -885,6 +971,7 @@ class SandboxFleet:
             return self._acquire_task(task_obj, timeout_s)
 
     def _acquire_task(self, task_obj: Task, timeout_s: float | None) -> SandboxHandle:
+        self._ensure_time_to_live()
         # ttfi starts when the caller asked for a sandbox: before the strategy's
         # slot wait, which ran already and left its length in the context.
         acquire_started_at = time.monotonic() - (current_slot_wait_s.get() or 0.0)
@@ -1066,14 +1153,23 @@ class SandboxFleet:
         with self._obs.run(self.config.strategy, backend=self.backend_label) as report:
             self.report = report
             report.environment = self.describe_environment(concurrency=max(1, c))
+            self._in_run_ttl_scope = True
+            self._ttl_warned_in_run = False
             try:
                 if self.config.preflight:
                     self._preflight_images(report)
+                if self.config.strategy == "none" and self._tasks:
+                    self._ensure_time_to_live()
+                    with self._lock:
+                        warm = sum(self._warm_targets.values())
+                    self._warn_ttl_capacity(max(max(1, c), warm))
                 # The strategy can call setup() (naive does): the pass stays
                 # reusable until the strategy ends, so setup() does not make
                 # a second one when this one was short or had nothing to warm.
                 results = strat_fn(self, process_fn, max(1, c))
             finally:
+                self._in_run_ttl_scope = False
+                self._ttl_warned_in_run = False
                 if self.config.preflight:
                     self._preflight_spent()
         logger.debug("\n%s", report.summary())

@@ -7,6 +7,18 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `FleetConfig.time_to_live_s` (`clients/python`): sets an environment time to
+  live (minimum 90 s, `ate_env_rl.config.MIN_TIME_TO_LIVE_S`) on every cold
+  and warm create and renews owned environments (active, warm-pooled, and
+  during `suspend`) in the background on a staggered `T / 3` schedule with
+  jittered capped backoff retries. `preflight()`, `setup()`,
+  `preflight_report()`, and the first create or warm require `GetServerInfo`
+  to list `time_to_live` (`ate-env-api --environment-store=configmaps`). Adds
+  the `ate_env_fleet_ttl_late_renewals_total` and
+  `ate_env_fleet_ttl_lost_environments_total` Prometheus counters and the
+  additive `"ttl"` object (`late_renewals`, `lost_held`, `lost_pooled`) in
+  `RunReport.to_dict()` (docs/plans/fleet-sdk/time-to-live.md, FL-36 to FL-52,
+  #132).
 - `ate-env manifest` takes `--router-pool-size` and `--reactive-wake` and
   renders `ate-env-api`'s `-router-pool-size` and `-reactive-wake` from them.
   A deployment from the manifest can now pool its router connections and

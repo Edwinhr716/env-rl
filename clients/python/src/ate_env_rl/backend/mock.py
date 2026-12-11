@@ -20,6 +20,7 @@ import uuid
 from collections.abc import Sequence
 from typing import Any
 
+from ..config import validate_time_to_live_s
 from ..errors import SandboxStartError
 from ..telemetry import metrics
 from ..telemetry.trace_recorder import current_slot_wait_s, is_measure_mode
@@ -40,18 +41,36 @@ class MockBackendDriver(BackendDriver):
 
     backend_name = "mock"
 
-    def __init__(self, fail_preflight: bool = False, fail_acquire: bool = False):
+    def __init__(
+        self,
+        fail_preflight: bool = False,
+        fail_acquire: bool = False,
+        *,
+        time_to_live_s: float | None = None,
+    ):
         self.fail_preflight = fail_preflight
         self.fail_acquire = fail_acquire
+        self._time_to_live_s = validate_time_to_live_s(time_to_live_s, allow_none=True)
         self.templates: dict[str, EnvironmentSpec] = {}
         # Keyed by template, (template, image), or (template, image, policy
         # key) for a pool with an egress policy.
         self.warm_pools: dict[Any, int] = collections.defaultdict(int)
+        self.warm_pool_ttls: dict[Any, float] = {}
         self.instances: dict[str, RawSandboxInstance] = {}
         self.reaped_runs: set[str] = set()
         # run id -> the instances its reaps targeted and no verify has read as
         # gone (verify_teardown), for the last REAP_TARGET_RUNS runs.
         self.reap_targets: dict[str, list[str]] = {}
+
+    @property
+    def time_to_live_s(self) -> float | None:
+        return self._time_to_live_s
+
+    def check_time_to_live(self) -> None:
+        return None
+
+    def configure_time_to_live(self, time_to_live_s: float) -> None:
+        self._time_to_live_s = validate_time_to_live_s(time_to_live_s, allow_none=False)
 
     def preflight_checks(self, images: Sequence[str]) -> list[PreflightCheck]:
         """The mock serves every image and has room: each check is ok."""
@@ -112,10 +131,18 @@ class MockBackendDriver(BackendDriver):
             self._observe("warm_remove", -delta)
         if isinstance(key, tuple) and len(key) == 3:
             self.warm_pools[key] = replicas
+            if replicas > 0 and self._time_to_live_s is not None:
+                self.warm_pool_ttls[key] = self._time_to_live_s
+            elif replicas == 0:
+                self.warm_pool_ttls.pop(key, None)
             return
         self.warm_pools[template_id] = replicas
         if rootfs_image is not None:
             self.warm_pools[(template_id, rootfs_image)] = replicas
+        if replicas > 0 and self._time_to_live_s is not None:
+            self.warm_pool_ttls[key] = self._time_to_live_s
+        elif replicas == 0:
+            self.warm_pool_ttls.pop(key, None)
 
     def unwarm_pool(
         self,
@@ -125,6 +152,7 @@ class MockBackendDriver(BackendDriver):
     ) -> None:
         key = self._key(template_id, rootfs_image, egress_policy)
         self._observe("warm_remove", self.warm_pools.get(key, 0))
+        self.warm_pool_ttls.pop(key, None)
         if isinstance(key, tuple) and len(key) == 3:
             self.warm_pools.pop(key, None)
             return
@@ -176,6 +204,8 @@ class MockBackendDriver(BackendDriver):
         }
         if rootfs_image is not None:
             metadata["rootfs_image"] = rootfs_image
+        if self._time_to_live_s is not None:
+            metadata["time_to_live_s"] = self._time_to_live_s
         inst = RawSandboxInstance(
             instance_id=inst_id,
             endpoint=f"http://127.0.0.1:8000/{inst_id}",
