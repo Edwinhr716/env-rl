@@ -41,10 +41,10 @@ Conventions:
 | AC-20 | CI verifies the Dafny models with the documented counts                                               | follow-up                          | pass: `Dafny models` job, `hack/verify/dafny.py`                                                                                                      |
 | AC-21 | `ate_env_client_grade_seconds` records only `exec(..., phase="grade")`                                | #90                                | met by #90: 21.1 to 21.4, `*grade*` tests in four files (see below)                                                                                   |
 | AC-22 | One post-run `bench measure` reads the histograms over the run window                                 | #108                               | met by #108: `TestMeasureWindow*`, `TestPrometheusScraperRange*`, `TestDefaultPromQueriesRange*`, `TestWithWindow*`                                   |
-| AC-23 | `RunReport` counts failed tasks by fault tier additively, with Go tier and category names             | follow-up                          | open                                                                                                                                                  |
-| AC-24 | `RunReport` gives `infra_fault_rate`, `target_rate` and `meets_target`. Empty runs set rate to `null` | follow-up                          | open                                                                                                                                                  |
+| AC-23 | `RunReport` counts failed tasks by fault tier additively, with Go tier and category names             | #180                               | met by #180: 23.1 to 23.6 (`test_observability.py`, `test_release_errors.py`)                                                                         |
+| AC-24 | `RunReport` gives `infra_fault_rate`, `target_rate` and `meets_target`. Empty runs set rate to `null` | #180                               | met by #180: 24.1 to 24.3 (`test_observability.py`)                                                                                                   |
 | AC-25 | Fault tier and closed category appear on traces and metrics for fleet runs and direct callers         | follow-up                          | open                                                                                                                                                  |
-| AC-26 | Ordered table classifies by phase and typed error only. Task user errors and cancels are tier 2       | follow-up                          | open                                                                                                                                                  |
+| AC-26 | Ordered table classifies by phase and typed error only. Task user errors and cancels are tier 2       | #180                               | met by #180: 26.1 to 26.3 (`test_observability.py`)                                                                                                   |
 | AC-27 | Hypothesis property test checks fault-tier accounting and closed metric labels (`P-25`)               | follow-up                          | open                                                                                                                                                  |
 
 ## AC-1: Base install carries no telemetry dependency
@@ -133,13 +133,13 @@ Conventions:
 - Command: `pytest clients/python/tests/test_observability.py -k "report or phase_stats_consistent"`
   and `pytest clients/python/tests/test_release_errors.py -k report`.
 - Expected: `to_dict()` keys are exactly
-  `strategy, total_s, phases, claims, tasks_ok, tasks_err, release_errors, warm_replicas_total, warm_replicas_peak, environment`;
-  `phases` holds `count, total_s, max_s` per phase; `summary()` prints one row per phase in
-  `RunReport.ORDER` and a `TOTAL` row, with the rounded `to_dict()` values; negative durations clamp
-  to 0, so every phase keeps `0 <= max_s <= total_s <= count * max_s`, in `phases` and in the
-  rounded `to_dict()` values; each `add_release_error()` adds 1 to `release_errors`, and `summary()`
-  prints a `release_errors=N` line while it is nonzero; `write()` produces the `.txt` and `.json`
-  pair without overwriting.
+  `strategy, total_s, phases, claims, tasks_ok, tasks_err, release_errors, warm_replicas_total, warm_replicas_peak, environment, fault_classification`
+  (`fault_classification` added by `AC-23`); `phases` holds `count, total_s, max_s` per phase;
+  `summary()` prints one row per phase in `RunReport.ORDER` and a `TOTAL` row, with the rounded
+  `to_dict()` values; negative durations clamp to 0, so every phase keeps
+  `0 <= max_s <= total_s <= count * max_s`, in `phases` and in the rounded `to_dict()` values; each
+  `add_release_error()` adds 1 to `release_errors`, and `summary()` prints a `release_errors=N` line
+  while it is nonzero; `write()` produces the `.txt` and `.json` pair without overwriting.
 - Pass rule: assertions hold.
   `test_release_errors.py::test_failed_delete_does_not_raise_and_is_counted` checks the
   `release_errors=N` summary line.
@@ -596,13 +596,11 @@ Conventions:
   `tier3_dropped`, or `infra_dropped`.
 - 23.5: `RunReport.summary()` includes a fault-tier line alongside the existing phase and
   `release_errors` lines.
-- 23.6: `docs/glossary.md` updates the **Trellis** entry under `## Benchmark reporting` to name both
-  the benchmark `report.json` and the SDK `RunReport`, including the empty-run `null` difference
-  recorded in [decisions.md](./decisions.md).
-- Command:
-  `pytest clients/python/tests/test_observability.py -k "fault_tier or fault_classification"` in
-  `$VENV_BASE`.
-- Status: open (follow-up). Planned tests: `test_run_report_fault_classification_additive_ac23`,
+- 23.6: `docs/glossary.md` updates the **Fault tiers** entry under `## Benchmark reporting` to name
+  both the benchmark `report.json` and the SDK `RunReport`, including the empty-run `null`
+  difference recorded in [decisions.md](./decisions.md).
+- Command: `pytest clients/python/tests/test_observability.py -k ac23` in `$VENV_BASE`.
+- Status: met by #180: `test_run_report_fault_classification_additive_ac23`,
   `test_run_report_direct_caller_fault_tiers_ac23`, `test_task_done_with_exc_requires_phase_ac23`,
   `test_legacy_task_done_without_exc_stays_unclassified_ac23`,
   `test_tier2_omits_example_err_and_tier13_uses_structured_fields_ac23`,
@@ -624,9 +622,8 @@ Conventions:
   and `fault_classification.meets_target` is `None` (`null` in JSON). Empty runs never report `0`,
   `0.0`, `NaN`, or `True`. `RunReport.summary()` prints `n/a` for the rate when `all_rollouts == 0`.
   [decisions.md](./decisions.md) records this difference from Go's `0` and `false`.
-- Command: `pytest clients/python/tests/test_observability.py -k "fault_rate or meets_target"` in
-  `$VENV_BASE`.
-- Status: open (follow-up). Planned tests: `test_infra_fault_rate_and_target_boundary_ac24`,
+- Command: `pytest clients/python/tests/test_observability.py -k ac24` in `$VENV_BASE`.
+- Status: met by #180: `test_infra_fault_rate_and_target_boundary_ac24`,
   `test_empty_run_report_has_null_infra_fault_rate_ac24`.
 - Properties (proposed): P-25.
 
@@ -744,14 +741,14 @@ Conventions:
   16, `(tier2_policy, nonzero_exit)`), because `NotFoundError` carries no typed field separating a
   missing guest file from a missing environment. Closing both limits depends on `#140` (a typed
   lost-sandbox error or distinct server signal).
-- Command: `pytest clients/python/tests/test_observability.py -k classify_fault` in `$VENV_BASE`.
-- Status: open (follow-up). Planned tests:
-  `test_classify_fault_depends_on_phase_and_error_type_ac26` (covering `SandboxStartError` wrapping
-  `TimeoutError`, `asyncio.TimeoutError`, `RpcError(DEADLINE_EXCEEDED)`, and
-  `RpcError(UNAVAILABLE)`, `RpcError(RESOURCE_EXHAUSTED)` and `RpcError(UNIMPLEMENTED)` plus non-SDK
-  exceptions in `before_episode`, `SandboxHandle.read_file_bytes` raising `FileNotFoundError`, and
-  handle-wrapped `InfrastructureError` or `SandboxProtocolError` with
-  `__cause__=PermissionDeniedError`), `test_classify_fault_ignores_error_message_text_ac26`,
+- Command: `pytest clients/python/tests/test_observability.py -k ac26` in `$VENV_BASE`.
+- Status: met by #180: `test_classify_fault_depends_on_phase_and_error_type_ac26` (covering
+  `SandboxStartError` wrapping `TimeoutError`, `asyncio.TimeoutError`,
+  `RpcError(DEADLINE_EXCEEDED)`, and `RpcError(UNAVAILABLE)`, `RpcError(RESOURCE_EXHAUSTED)` and
+  `RpcError(UNIMPLEMENTED)` plus non-SDK exceptions in `before_episode`,
+  `SandboxHandle.read_file_bytes` raising `FileNotFoundError`, and handle-wrapped
+  `InfrastructureError` or `SandboxProtocolError` with `__cause__=PermissionDeniedError`),
+  `test_classify_fault_ignores_error_message_text_ac26`,
   `test_user_exceptions_and_cancellations_are_tier2_policy_ac26`.
 - Properties (proposed): P-25.
 

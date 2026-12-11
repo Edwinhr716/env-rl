@@ -39,7 +39,7 @@ from ate_env_rl.telemetry import metrics as client_metrics
 
 REPORT_KEYS = {
     "strategy", "total_s", "phases", "claims", "tasks_ok", "tasks_err", "release_errors",
-    "warm_replicas_total", "warm_replicas_peak", "environment",
+    "warm_replicas_total", "warm_replicas_peak", "environment", "fault_classification",
 }
 MOCK_RUN_PHASES = {
     "preflight", "plan", "ensure_template", "warm_pool", "acquire", "process", "release",
@@ -62,8 +62,8 @@ def _mock_fleet(strategy="sliding", n_tasks=8, images=2, **kw):
 
 def test_observability_config_defaults_and_validation():
     cfg = ObservabilityConfig()
-    assert (cfg.enable_metrics, cfg.enable_tracing, cfg.trace_service_name) == (
-        None, False, "ate-env-fleet")
+    assert (cfg.enable_metrics, cfg.enable_tracing, cfg.trace_service_name, cfg.target_rate) == (
+        None, False, "ate-env-fleet", 0.02)
     with pytest.raises(ValidationError, match="metrics_port"):
         ObservabilityConfig(metrics_port=1)
     with pytest.raises(ValidationError):
@@ -71,7 +71,11 @@ def test_observability_config_defaults_and_validation():
     fc = FleetConfig.from_dict({"observability": {"enable_metrics": False}})
     assert fc.observability == ObservabilityConfig(enable_metrics=False)
     assert fc.to_dict()["observability"] == {
-        "enable_metrics": False, "enable_tracing": False, "trace_service_name": "ate-env-fleet"}
+        "enable_metrics": False,
+        "enable_tracing": False,
+        "trace_service_name": "ate-env-fleet",
+        "target_rate": 0.02,
+    }
     json.dumps(fc.to_dict())
     assert FleetConfig.from_dict(fc.to_dict()) == fc
 
@@ -94,7 +98,7 @@ def test_report_shape_and_summary_order():
     assert d["phases"]["process"] == {"count": 2, "total_s": 2.0, "max_s": 1.5}
     assert (d["claims"], d["tasks_ok"], d["tasks_err"]) == (1, 1, 1)
     rows = [line.split()[0] for line in rep.summary().splitlines()[1:]
-            if line.strip() and not line.strip().startswith(("-", "claims="))]
+            if line.strip() and not line.strip().startswith(("-", "claims=", "faults:"))]
     assert rows == ["preflight", "plan", "ensure_template", "warm_pool", "acquire", "process",
                     "recycle", "release", "teardown", "custom", "TOTAL"]
 
@@ -174,7 +178,7 @@ def test_report_summary_order_has_reap():
     for name in ("teardown", "reap", "release"):
         rep.add_phase(name, 0.5)
     rows = [line.split()[0] for line in rep.summary().splitlines()[1:]
-            if line.strip() and not line.strip().startswith(("-", "claims="))]
+            if line.strip() and not line.strip().startswith(("-", "claims=", "faults:"))]
     assert rows == ["release", "reap", "teardown", "TOTAL"]
 
 
@@ -861,3 +865,923 @@ def test_registry_new_custom_registry_gets_its_own_collectors():
         gc.collect()
     # CPython reuses the freed id almost every time, so the loop hit the reuse case.
     assert len(seen_ids) < 50
+
+
+# --- Fault classification (AC-23, AC-24, AC-26) ---------------------------- #
+
+
+FAULT_CLASSIFICATION_KEYS = {
+    "all_rollouts",
+    "infra_dropped",
+    "tier1_dropped",
+    "tier2_policy",
+    "tier3_dropped",
+    "infra_fault_rate",
+    "target_rate",
+    "meets_target",
+    "categories",
+}
+
+
+def _with_cause(exc: BaseException, cause: BaseException) -> BaseException:
+    exc.__cause__ = cause
+    return exc
+
+
+async def test_classify_fault_depends_on_phase_and_error_type_ac26():
+    """AC-26.1..AC-26.3: every row of the 16-row table, plus handle/runtime wrapping."""
+    import asyncio
+
+    import grpc
+
+    from ate_env_rl.backend.mock import MockBackendDriver
+    from ate_env_rl.errors import (
+        START_FAILURE_CRASHED,
+        START_FAILURE_NO_CAPACITY,
+        CommandExecutionError,
+        CommandStartError,
+        CommandTimeoutError,
+        EnvError,
+        FailedPreconditionError,
+        InfrastructureError,
+        InvalidArgumentError,
+        NotFoundError,
+        PermissionDeniedError,
+        PreflightError,
+        ProcessExitedError,
+        RpcError,
+        SandboxProtocolError,
+        SandboxStartError,
+        SandboxUnavailableError,
+    )
+    from ate_env_rl.faults import (
+        DEFAULT_INFRA_FAULT_RATE_TARGET,
+        PERMITTED_FAULT_PAIRS,
+        classify_fault,
+    )
+    from ate_env_rl.handle import SandboxHandle
+    from ate_env_rl.runtime.substrate_env_client import SubstrateEnvClientRuntime
+    from ate_env_rl.types import ExecResult
+
+    assert DEFAULT_INFRA_FAULT_RATE_TARGET == 0.02
+    assert len(PERMITTED_FAULT_PAIRS) == 13
+
+    for bad_phase in (None, "", "after_episode", "teardown", 123, []):
+        with pytest.raises(ValueError, match="phase"):
+            classify_fault(RuntimeError("x"), bad_phase)  # type: ignore[arg-type]
+
+    oom_res = ExecResult(exit_code=137, stdout="", stderr="", timed_out=False)
+    nonzero_res = ExecResult(exit_code=2, stdout="", stderr="", timed_out=False)
+    timed_out_res = ExecResult(exit_code=None, stdout="", stderr="", timed_out=True)
+
+    # Rows 1-6 apply in both phases.
+    any_phase_cases = [
+        (asyncio.CancelledError(), ("tier2_policy", "nonzero_exit")),
+        (KeyboardInterrupt(), ("tier2_policy", "nonzero_exit")),
+        (CommandTimeoutError("t", result=timed_out_res), ("tier2_policy", "command_timeout")),
+        (CommandTimeoutError("t"), ("tier2_policy", "command_timeout")),
+        (CommandExecutionError("oom", result=oom_res), ("tier2_policy", "guest_oom")),
+        (CommandExecutionError("fail", result=nonzero_res), ("tier2_policy", "nonzero_exit")),
+        (CommandExecutionError("fail", result=None), ("tier2_policy", "nonzero_exit")),
+        (CommandExecutionError("fail", result=timed_out_res), ("tier2_policy", "nonzero_exit")),
+        (CommandStartError("no bin"), ("tier2_policy", "nonzero_exit")),
+        (
+            SandboxStartError("full", reason=START_FAILURE_NO_CAPACITY),
+            ("tier1_before_episode", "no_capacity"),
+        ),
+    ]
+    for exc, expected in any_phase_cases:
+        assert classify_fault(exc, "before_episode") == expected
+        assert classify_fault(exc, "during_episode") == expected
+        assert expected in PERMITTED_FAULT_PAIRS
+
+    # Rows 7-11 (before_episode).
+    before_cases = [
+        # Row 7: SandboxStartError (reason is None) wrapping timeout / deadline.
+        (
+            _with_cause(SandboxStartError("t"), TimeoutError("inner")),
+            ("tier1_before_episode", "create_timeout"),
+        ),
+        (
+            _with_cause(SandboxStartError("t"), asyncio.TimeoutError("inner")),
+            ("tier1_before_episode", "create_timeout"),
+        ),
+        (
+            _with_cause(
+                SandboxStartError("t"), RpcError("inner", grpc.StatusCode.DEADLINE_EXCEEDED)
+            ),
+            ("tier1_before_episode", "create_timeout"),
+        ),
+        (
+            SandboxStartError("t", status="grpc DEADLINE_EXCEEDED"),
+            ("tier1_before_episode", "create_timeout"),
+        ),
+        # Row 8: direct timeout / deadline exceeded.
+        (TimeoutError("t"), ("tier1_before_episode", "create_timeout")),
+        (asyncio.TimeoutError("t"), ("tier1_before_episode", "create_timeout")),
+        (
+            RpcError("t", grpc.StatusCode.DEADLINE_EXCEEDED),
+            ("tier1_before_episode", "create_timeout"),
+        ),
+        (
+            SandboxUnavailableError("t", status="grpc DEADLINE_EXCEEDED"),
+            ("tier1_before_episode", "create_timeout"),
+        ),
+        # Row 9: SandboxStartError (reason is None) wrapping UNAVAILABLE.
+        (
+            _with_cause(SandboxStartError("u"), RpcError("inner", grpc.StatusCode.UNAVAILABLE)),
+            ("tier1_before_episode", "transport_error"),
+        ),
+        (
+            SandboxStartError("u", status="grpc UNAVAILABLE"),
+            ("tier1_before_episode", "transport_error"),
+        ),
+        # Row 10: non-deadline SandboxUnavailableError or UNAVAILABLE RpcError.
+        (SandboxUnavailableError("u"), ("tier1_before_episode", "transport_error")),
+        (
+            SandboxUnavailableError("u", status="grpc INTERNAL"),
+            ("tier1_before_episode", "transport_error"),
+        ),
+        (RpcError("u", grpc.StatusCode.UNAVAILABLE), ("tier1_before_episode", "transport_error")),
+        # Row 11: catch-all before_episode (including crashed reason, other RpcErrors, non-SDK).
+        (
+            SandboxStartError("c", reason=START_FAILURE_CRASHED),
+            ("tier1_before_episode", "other"),
+        ),
+        (
+            SandboxStartError("c", reason=START_FAILURE_CRASHED, status="grpc DEADLINE_EXCEEDED"),
+            ("tier1_before_episode", "other"),
+        ),
+        (SandboxStartError("other"), ("tier1_before_episode", "other")),
+        (
+            RpcError("quota", grpc.StatusCode.RESOURCE_EXHAUSTED),
+            ("tier1_before_episode", "other"),
+        ),
+        (RpcError("unimpl", grpc.StatusCode.UNIMPLEMENTED), ("tier1_before_episode", "other")),
+        (PreflightError("pf"), ("tier1_before_episode", "other")),
+        (SandboxProtocolError("proto"), ("tier1_before_episode", "other")),
+        (EnvError("env"), ("tier1_before_episode", "other")),
+        (ValueError("non-sdk"), ("tier1_before_episode", "other")),
+        (RuntimeError("non-sdk"), ("tier1_before_episode", "other")),
+    ]
+    for exc, expected in before_cases:
+        assert classify_fault(exc, "before_episode") == expected, exc
+        assert expected in PERMITTED_FAULT_PAIRS
+
+    # Rows 12-16 (during_episode).
+    during_cases = [
+        # Row 12: crashed during episode.
+        (
+            SandboxStartError("crashed", reason=START_FAILURE_CRASHED),
+            ("tier3_during_episode", "sandbox_crash"),
+        ),
+        # Row 13: any other SandboxStartError during episode.
+        (SandboxStartError("wake failed"), ("tier3_during_episode", "wake_resume_failure")),
+        (
+            SandboxStartError("wake failed", reason="other-reason"),
+            ("tier3_during_episode", "wake_resume_failure"),
+        ),
+        # Row 14: handle-wrapped InfrastructureError / SandboxProtocolError with policy __cause__.
+        (
+            _with_cause(InfrastructureError("perm"), PermissionDeniedError("denied")),
+            ("tier2_policy", "nonzero_exit"),
+        ),
+        (
+            _with_cause(SandboxProtocolError("perm"), PermissionDeniedError("denied")),
+            ("tier2_policy", "nonzero_exit"),
+        ),
+        (
+            _with_cause(SandboxProtocolError("bad arg"), InvalidArgumentError("bad")),
+            ("tier2_policy", "nonzero_exit"),
+        ),
+        (
+            _with_cause(InfrastructureError("precond"), FailedPreconditionError("state")),
+            ("tier2_policy", "nonzero_exit"),
+        ),
+        (
+            _with_cause(SandboxProtocolError("exited"), ProcessExitedError("gone")),
+            ("tier2_policy", "nonzero_exit"),
+        ),
+        # Row 14 exclusions: SandboxUnavailableError and PreflightError stay tier 3.
+        (
+            _with_cause(SandboxUnavailableError("unavail"), PermissionDeniedError("denied")),
+            ("tier3_during_episode", "other"),
+        ),
+        (
+            _with_cause(PreflightError("pf"), PermissionDeniedError("denied")),
+            ("tier3_during_episode", "other"),
+        ),
+        # Row 15: remaining InfrastructureError and RpcError during episode.
+        (InfrastructureError("infra"), ("tier3_during_episode", "other")),
+        (SandboxUnavailableError("gone"), ("tier3_during_episode", "other")),
+        (SandboxProtocolError("proto"), ("tier3_during_episode", "other")),
+        (PreflightError("pf"), ("tier3_during_episode", "other")),
+        (RpcError("unavail", grpc.StatusCode.UNAVAILABLE), ("tier3_during_episode", "other")),
+        (
+            RpcError("deadline", grpc.StatusCode.DEADLINE_EXCEEDED),
+            ("tier3_during_episode", "other"),
+        ),
+        # Row 16: catch-all during episode (policy / user exceptions).
+        (FileNotFoundError("/missing"), ("tier2_policy", "nonzero_exit")),
+        (NotFoundError("missing"), ("tier2_policy", "nonzero_exit")),
+        (InvalidArgumentError("bad"), ("tier2_policy", "nonzero_exit")),
+        (PermissionDeniedError("denied"), ("tier2_policy", "nonzero_exit")),
+        (FailedPreconditionError("state"), ("tier2_policy", "nonzero_exit")),
+        (ProcessExitedError("exited"), ("tier2_policy", "nonzero_exit")),
+        (TimeoutError("user timeout"), ("tier2_policy", "nonzero_exit")),
+        (ValueError("bad value"), ("tier2_policy", "nonzero_exit")),
+    ]
+    for exc, expected in during_cases:
+        assert classify_fault(exc, "during_episode") == expected, exc
+        assert expected in PERMITTED_FAULT_PAIRS
+
+    # Verify real SandboxHandle + SubstrateEnvClientRuntime paths keep __cause__ (AC-26.3).
+    class _StubEnv:
+        _client = None
+
+        async def read_file_bytes(self, path: str) -> bytes:
+            if path == "/missing":
+                raise NotFoundError("no such file")
+            if path == "/denied":
+                raise PermissionDeniedError("outside workspace")
+            raise InvalidArgumentError("bad path")
+
+        async def write_file(self, path: str, data: bytes) -> None:
+            raise PermissionDeniedError("read-only")
+
+        async def shell(self, command: str, **kwargs):
+            raise PermissionDeniedError("blocked")
+
+    runtime = SubstrateEnvClientRuntime("sb-1", env=_StubEnv())  # type: ignore[arg-type]
+    handle = SandboxHandle(
+        sandbox_id="sb-1",
+        endpoint="localhost:7777",
+        task=Task(id="t1", image="img"),
+        run_id="run-1",
+        backend=MockBackendDriver(),
+        runtime=runtime,
+    )
+
+    with pytest.raises(FileNotFoundError) as fnf:
+        await handle.read_file_bytes_async("/missing")
+    assert classify_fault(fnf.value, "during_episode") == ("tier2_policy", "nonzero_exit")
+
+    with pytest.raises(InfrastructureError) as read_perm:
+        await handle.read_file_bytes_async("/denied")
+    assert isinstance(read_perm.value.__cause__, PermissionDeniedError)
+    assert classify_fault(read_perm.value, "during_episode") == ("tier2_policy", "nonzero_exit")
+
+    with pytest.raises(SandboxProtocolError) as read_bad:
+        await handle.read_file_bytes_async("/bad")
+    assert isinstance(read_bad.value.__cause__, InvalidArgumentError)
+    assert classify_fault(read_bad.value, "during_episode") == ("tier2_policy", "nonzero_exit")
+
+    with pytest.raises(InfrastructureError) as write_perm:
+        await handle.write_file_async("/ro", b"x")
+    assert isinstance(write_perm.value.__cause__, PermissionDeniedError)
+    assert classify_fault(write_perm.value, "during_episode") == ("tier2_policy", "nonzero_exit")
+
+    with pytest.raises(SandboxProtocolError) as exec_perm:
+        await handle.exec_async("echo hi")
+    assert isinstance(exec_perm.value.__cause__, PermissionDeniedError)
+    assert classify_fault(exec_perm.value, "during_episode") == ("tier2_policy", "nonzero_exit")
+
+
+def test_classify_fault_ignores_error_message_text_ac26():
+    """AC-26.3: mutating only str(exc) never changes (tier, category) or structured detail."""
+    import grpc
+
+    from ate_env_rl.errors import (
+        START_FAILURE_CRASHED,
+        START_FAILURE_NO_CAPACITY,
+        CommandExecutionError,
+        InfrastructureError,
+        PermissionDeniedError,
+        RpcError,
+        SandboxStartError,
+        SandboxUnavailableError,
+    )
+    from ate_env_rl.faults import classify_fault, format_fault_detail
+    from ate_env_rl.types import ExecResult
+
+    misleading_messages = [
+        "",
+        "no capacity available START_FAILURE_NO_CAPACITY",
+        "sandbox crashed START_FAILURE_CRASHED actor_state_crashed",
+        "command timed out exit 137 OOM-kill killed",
+        "rpc error: code = DEADLINE_EXCEEDED UNAVAILABLE connection refused",
+        "STDOUT: secret=tok_live_9999\nSTDERR: /etc/shadow",
+    ]
+    factories = [
+        ("before_episode", lambda m: SandboxStartError(m, reason=START_FAILURE_NO_CAPACITY)),
+        (
+            "before_episode",
+            lambda m: _with_cause(SandboxStartError(m), TimeoutError(m)),
+        ),
+        (
+            "before_episode",
+            lambda m: _with_cause(SandboxStartError(m), RpcError(m, grpc.StatusCode.UNAVAILABLE)),
+        ),
+        ("before_episode", lambda m: SandboxUnavailableError(m, status="grpc UNAVAILABLE")),
+        ("before_episode", lambda m: RpcError(m, grpc.StatusCode.RESOURCE_EXHAUSTED)),
+        ("before_episode", lambda m: ValueError(m)),
+        ("during_episode", lambda m: SandboxStartError(m, reason=START_FAILURE_CRASHED)),
+        ("during_episode", lambda m: SandboxStartError(m)),
+        (
+            "during_episode",
+            lambda m: _with_cause(InfrastructureError(m), PermissionDeniedError(m)),
+        ),
+        ("during_episode", lambda m: InfrastructureError(m, status="grpc INTERNAL")),
+        (
+            "during_episode",
+            lambda m: CommandExecutionError(
+                m, result=ExecResult(exit_code=1, stdout=m, stderr=m, timed_out=False)
+            ),
+        ),
+        (
+            "during_episode",
+            lambda m: CommandExecutionError(
+                m, result=ExecResult(exit_code=137, stdout=m, stderr=m, timed_out=False)
+            ),
+        ),
+        ("during_episode", lambda m: RuntimeError(m)),
+    ]
+
+    for phase, make_exc in factories:
+        baseline_exc = make_exc("plain message")
+        expected_pair = classify_fault(baseline_exc, phase)
+        expected_detail = format_fault_detail(baseline_exc, expected_pair[0])
+        for msg in misleading_messages:
+            mutated = make_exc(msg)
+            got_pair = classify_fault(mutated, phase)
+            got_detail = format_fault_detail(mutated, got_pair[0])
+            assert got_pair == expected_pair
+            assert got_detail == expected_detail
+            if got_detail is not None:
+                assert "tok_live_9999" not in got_detail
+                assert "/etc/shadow" not in got_detail
+
+
+async def test_user_exceptions_and_cancellations_are_tier2_policy_ac26():
+    """AC-26.2: user exceptions during_episode and cancellations are tier 2 policy."""
+    import asyncio
+
+    from ate_env_rl.faults import classify_fault, format_fault_detail
+
+    for exc in (ValueError("bad"), KeyError("k"), RuntimeError("boom"), ZeroDivisionError("0")):
+        tier, cat = classify_fault(exc, "during_episode")
+        assert (tier, cat) == ("tier2_policy", "nonzero_exit")
+        assert format_fault_detail(exc, tier) is None
+
+    for exc in (asyncio.CancelledError(), KeyboardInterrupt()):
+        for phase in ("before_episode", "during_episode"):
+            assert classify_fault(exc, phase) == ("tier2_policy", "nonzero_exit")
+            assert format_fault_detail(exc, "tier2_policy") is None
+
+    # Cancelled AsyncSandboxFleet.run records task in tier2_policy (not infra_dropped).
+    fleet = AsyncSandboxFleet(
+        FleetConfig(
+            backend="mock",
+            strategy="naive",
+            observability=ObservabilityConfig(enable_metrics=False),
+        )
+    )
+    fleet.load_tasks([Task(id="t0", image="img")])
+    started = asyncio.Event()
+
+    async def straggler(task, handle):
+        started.set()
+        await asyncio.sleep(10)
+
+    run_task = asyncio.ensure_future(fleet.run(straggler))
+    await asyncio.wait_for(started.wait(), timeout=5)
+    run_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run_task
+
+    fc = fleet.report.to_dict()["fault_classification"]
+    assert (fc["all_rollouts"], fc["infra_dropped"], fc["tier2_policy"]) == (1, 0, 1)
+    assert fc["infra_fault_rate"] == 0.0
+    assert fc["meets_target"] is True
+    assert fc["categories"] == [
+        {"tier": "tier2_policy", "category": "nonzero_exit", "dropped": 1}
+    ]
+
+
+async def test_run_report_fault_classification_additive_ac23(monkeypatch):
+    """AC-23.1..AC-23.5: sync and async fleet.run() emit additive fault_classification."""
+    from ate_env_rl.errors import (
+        START_FAILURE_CRASHED,
+        START_FAILURE_NO_CAPACITY,
+        CommandExecutionError,
+        CommandTimeoutError,
+        SandboxStartError,
+        SandboxUnavailableError,
+    )
+    from ate_env_rl.faults import PERMITTED_FAULT_PAIRS
+    from ate_env_rl.types import ExecResult
+
+    tasks = [Task(id=f"t{i}", image="img") for i in range(7)]
+
+    def _make_acquire_error(task_id: str) -> Exception | None:
+        if task_id == "t0":
+            return SandboxStartError("no room", reason=START_FAILURE_NO_CAPACITY)
+        if task_id == "t1":
+            return _with_cause(SandboxStartError("slow"), TimeoutError("deadline"))  # type: ignore[return-value]
+        return None
+
+    def _process(task, handle):
+        if task.id == "t2":
+            raise CommandTimeoutError(
+                "cmd timeout",
+                result=ExecResult(exit_code=None, stdout="s", stderr="e", timed_out=True),
+            )
+        if task.id == "t3":
+            raise CommandExecutionError(
+                "oom",
+                result=ExecResult(exit_code=137, stdout="s", stderr="e", timed_out=False),
+            )
+        if task.id == "t4":
+            raise SandboxStartError("died", reason=START_FAILURE_CRASHED)
+        if task.id == "t5":
+            raise SandboxUnavailableError("lost", status="grpc UNAVAILABLE")
+        return "ok"
+
+    def _assert_report(rep: RunReport) -> None:
+        d = rep.to_dict()
+        assert set(d) == REPORT_KEYS
+        assert (d["tasks_ok"], d["tasks_err"]) == (1, 6)
+        fc = d["fault_classification"]
+        assert set(fc) == FAULT_CLASSIFICATION_KEYS
+        assert fc["all_rollouts"] == 7
+        assert fc["tier1_dropped"] == 2
+        assert fc["tier2_policy"] == 2
+        assert fc["tier3_dropped"] == 2
+        assert fc["infra_dropped"] == 4
+        assert fc["infra_dropped"] == fc["tier1_dropped"] + fc["tier3_dropped"]
+        assert fc["tier1_dropped"] + fc["tier2_policy"] + fc["tier3_dropped"] == d["tasks_err"]
+        assert fc["infra_fault_rate"] == round(4 / 7, 6)
+        assert fc["target_rate"] == 0.02
+        assert fc["meets_target"] is False
+
+        cats = fc["categories"]
+        pairs = [(c["tier"], c["category"]) for c in cats]
+        assert pairs == sorted(pairs)
+        assert all(p in PERMITTED_FAULT_PAIRS for p in pairs)
+        assert sum(c["dropped"] for c in cats) == 6
+        assert pairs == [
+            ("tier1_before_episode", "create_timeout"),
+            ("tier1_before_episode", "no_capacity"),
+            ("tier2_policy", "command_timeout"),
+            ("tier2_policy", "guest_oom"),
+            ("tier3_during_episode", "other"),
+            ("tier3_during_episode", "sandbox_crash"),
+        ]
+        # Round-trip JSON cleanly.
+        assert json.loads(json.dumps(d)) == d
+        summary = rep.summary()
+        assert "faults: infra_fault_rate=" in summary
+        assert "tier1=2" in summary and "tier2_policy=2" in summary and "tier3=2" in summary
+        assert "FAIL" in summary
+
+    # Sync SandboxFleet.run
+    sync_fleet = SandboxFleet(
+        FleetConfig(
+            backend="mock",
+            strategy="none",
+            observability=ObservabilityConfig(enable_metrics=False),
+        )
+    )
+    sync_fleet.load_tasks(tasks)
+    real_sync_acquire = sync_fleet.acquire
+
+    def flaky_sync_acquire(task, timeout_s=None):
+        err = _make_acquire_error(task.id)
+        if err is not None:
+            raise err
+        return real_sync_acquire(task, timeout_s=timeout_s)
+
+    monkeypatch.setattr(sync_fleet, "acquire", flaky_sync_acquire)
+    sync_results = sync_fleet.run(_process, concurrency=2)
+    assert sync_results[6] == "ok"
+    assert all(isinstance(sync_results[i], Exception) for i in range(6))
+    _assert_report(sync_fleet.report)
+
+    # Async AsyncSandboxFleet.run: during-episode failures complete and populate fault_classification.
+    async_fleet = AsyncSandboxFleet(
+        FleetConfig(
+            backend="mock",
+            strategy="none",
+            observability=ObservabilityConfig(enable_metrics=False),
+        )
+    )
+    async_fleet.load_tasks(tasks[2:])
+    async_results = await async_fleet.run(_process, concurrency=2)
+    assert async_results[4] == "ok"
+    assert all(isinstance(async_results[i], Exception) for i in range(4))
+    ad = async_fleet.report.to_dict()
+    assert set(ad) == REPORT_KEYS
+    assert (ad["tasks_ok"], ad["tasks_err"]) == (1, 4)
+    afc = ad["fault_classification"]
+    assert set(afc) == FAULT_CLASSIFICATION_KEYS
+    assert (afc["all_rollouts"], afc["tier1_dropped"], afc["tier2_policy"], afc["tier3_dropped"]) == (
+        5, 0, 2, 2
+    )
+    assert afc["infra_dropped"] == 2
+    assert afc["infra_fault_rate"] == round(2 / 5, 6)
+    assert afc["meets_target"] is False
+    assert [(c["tier"], c["category"]) for c in afc["categories"]] == [
+        ("tier2_policy", "command_timeout"),
+        ("tier2_policy", "guest_oom"),
+        ("tier3_during_episode", "other"),
+        ("tier3_during_episode", "sandbox_crash"),
+    ]
+
+    # Async AsyncSandboxFleet.run: acquire failure still propagates while recording tier 1 fault.
+    for task_id, expected_cat in (("t0", "no_capacity"), ("t1", "create_timeout")):
+        fail_fleet = AsyncSandboxFleet(
+            FleetConfig(
+                backend="mock",
+                strategy="none",
+                observability=ObservabilityConfig(enable_metrics=False),
+            )
+        )
+        fail_fleet.load_tasks([Task(id=task_id, image="img")])
+
+        async def flaky_async_acquire(task, timeout_s=None):
+            raise _make_acquire_error(task.id)  # type: ignore[misc]
+
+        monkeypatch.setattr(fail_fleet, "acquire", flaky_async_acquire)
+        with pytest.raises(SandboxStartError):
+            await fail_fleet.run(_process, concurrency=1)
+        ffc = fail_fleet.report.to_dict()["fault_classification"]
+        assert (ffc["all_rollouts"], ffc["tier1_dropped"], ffc["infra_dropped"]) == (1, 1, 1)
+        assert ffc["infra_fault_rate"] == 1.0
+        assert ffc["meets_target"] is False
+        assert [(c["tier"], c["category"], c["dropped"]) for c in ffc["categories"]] == [
+            ("tier1_before_episode", expected_cat, 1)
+        ]
+
+
+def test_run_report_direct_caller_fault_tiers_ac23():
+    """AC-23.3: direct Observer.task_done and RunReport.add_task populate fault_classification."""
+    import asyncio
+
+    from ate_env_rl.errors import (
+        START_FAILURE_CRASHED,
+        CommandStartError,
+        SandboxStartError,
+        SandboxUnavailableError,
+    )
+
+    obs = Observer(ObservabilityConfig(enable_metrics=False))
+    direct = RunReport("naive")
+    calls = [
+        ("ok", None, None),
+        ("error", SandboxUnavailableError("net", status="grpc UNAVAILABLE"), "before_episode"),
+        ("error", CommandStartError("missing bin"), "during_episode"),
+        ("cancelled", asyncio.CancelledError(), "during_episode"),
+        ("error", SandboxStartError("boom", reason=START_FAILURE_CRASHED), "during_episode"),
+    ]
+    with obs.run("naive") as via_obs:
+        for st_val, exc, phase in calls:
+            obs.task_done("mock", "fam", st_val, 0.2, exc=exc, phase=phase)
+            direct.add_task(st_val, exc=exc, phase=phase)
+
+    assert via_obs.to_dict()["fault_classification"] == direct.to_dict()["fault_classification"]
+    fc = via_obs.to_dict()["fault_classification"]
+    assert fc["all_rollouts"] == 5
+    assert fc["tier1_dropped"] == 1
+    assert fc["tier2_policy"] == 2
+    assert fc["tier3_dropped"] == 1
+    assert fc["infra_dropped"] == 2
+    assert fc["infra_fault_rate"] == 0.4
+    assert fc["meets_target"] is False
+
+
+def test_task_done_with_exc_requires_phase_ac23():
+    """AC-23.3: invalid phase with exc raises ValueError with zero side effects."""
+    import asyncio
+
+    rep = RunReport("naive")
+    rep.add_task("ok")
+    before_report = rep.to_dict()
+
+    for bad_phase in (None, "", "invalid", "teardown"):
+        with pytest.raises(ValueError, match="phase"):
+            rep.add_task("error", exc=ValueError("boom"), phase=bad_phase)
+        assert rep.to_dict() == before_report
+
+    with pytest.raises(ValueError, match="phase"):
+        rep.add_task("cancelled", exc=asyncio.CancelledError(), phase=None)
+    assert rep.to_dict() == before_report
+
+    # Observer.task_done validates BEFORE modifying metrics or report (inside and outside run).
+    try:
+        import prometheus_client as prom
+    except ImportError:
+        prom = None
+
+    reg = prom.CollectorRegistry() if prom is not None else None
+    obs = Observer(ObservabilityConfig(enable_metrics=prom is not None), registry=reg)
+
+    with pytest.raises(ValueError, match="phase"):
+        obs.task_done("mock", "fam", "error", 0.5, exc=RuntimeError("boom"), phase=None)
+
+    with obs.run("naive") as run_rep:
+        with pytest.raises(ValueError, match="phase"):
+            obs.task_done("mock", "fam", "error", 0.5, exc=RuntimeError("boom"), phase=None)
+        with pytest.raises(ValueError, match="phase"):
+            obs.task_done("mock", "fam", "error", 0.5, exc=RuntimeError("boom"), phase="bogus")
+        assert (run_rep.tasks_ok, run_rep.tasks_err) == (0, 0)
+        assert run_rep.to_dict()["fault_classification"]["all_rollouts"] == 0
+
+    if reg is not None:
+        assert reg.get_sample_value(
+            "ate_env_fleet_tasks_total", {"strategy": "naive", "status": "error"}
+        ) is None
+        assert reg.get_sample_value(
+            "ate_env_fleet_tasks_total", {"strategy": "-", "status": "error"}
+        ) is None
+        assert reg.get_sample_value(
+            "ate_env_fleet_task_latency_seconds_count",
+            {"strategy": "naive", "backend": "mock", "family": "fam", "status": "error"},
+        ) is None
+
+
+def test_legacy_task_done_without_exc_stays_unclassified_ac23():
+    """AC-23.3: status != 'ok' with exc=None increments tasks_err and stays unclassified."""
+    obs = Observer(ObservabilityConfig(enable_metrics=False))
+    with obs.run("naive") as rep:
+        obs.task_done("mock", "fam", "ok", 0.1)
+        obs.task_done("mock", "fam", "error", 0.2)
+        obs.task_done("mock", "fam", "cancelled", 0.3)
+
+    d = rep.to_dict()
+    assert (d["tasks_ok"], d["tasks_err"]) == (1, 2)
+    fc = d["fault_classification"]
+    assert fc["all_rollouts"] == 3
+    assert fc["tier1_dropped"] == 0
+    assert fc["tier2_policy"] == 0
+    assert fc["tier3_dropped"] == 0
+    assert fc["infra_dropped"] == 0
+    assert fc["categories"] == []
+    assert fc["tier1_dropped"] + fc["tier2_policy"] + fc["tier3_dropped"] < d["tasks_err"]
+
+
+def test_tier2_omits_example_err_and_tier13_uses_structured_fields_ac23():
+    """AC-23.2: tier 2 omits example_err; tier 1/3 use structured fields (<=200 chars, 1 line)."""
+    import grpc
+
+    from ate_env_rl.errors import (
+        START_FAILURE_CRASHED,
+        CommandExecutionError,
+        CommandTimeoutError,
+        RpcError,
+        SandboxStartError,
+        SandboxUnavailableError,
+    )
+    from ate_env_rl.types import ExecResult
+
+    secret = "SECRET_TOKEN_XYZ_12345"
+    rep = RunReport("naive")
+    rep.add_task(
+        "error",
+        exc=_with_cause(
+            SandboxStartError(f"leaked {secret}\nline2"),
+            RpcError(f"cause {secret}", grpc.StatusCode.DEADLINE_EXCEEDED),
+        ),
+        phase="before_episode",
+    )
+    rep.add_task(
+        "error",
+        exc=SandboxUnavailableError(f"leaked {secret}", status="grpc\n" + "X" * 250),
+        phase="before_episode",
+    )
+    rep.add_task(
+        "error",
+        exc=CommandTimeoutError(
+            f"cmd {secret}\nSTDOUT: {secret}",
+            result=ExecResult(exit_code=None, stdout=secret, stderr=secret, timed_out=True),
+        ),
+        phase="during_episode",
+    )
+    rep.add_task(
+        "error",
+        exc=CommandExecutionError(
+            f"cmd {secret}",
+            result=ExecResult(exit_code=1, stdout=secret, stderr=secret, timed_out=False),
+        ),
+        phase="during_episode",
+    )
+    rep.add_task(
+        "error",
+        exc=SandboxStartError(f"leaked {secret}", reason=START_FAILURE_CRASHED),
+        phase="during_episode",
+    )
+
+    cats = {(c["tier"], c["category"]): c for c in rep.to_dict()["fault_classification"]["categories"]}
+    assert "example_err" not in cats[("tier2_policy", "command_timeout")]
+    assert "example_err" not in cats[("tier2_policy", "nonzero_exit")]
+
+    t1_timeout = cats[("tier1_before_episode", "create_timeout")]["example_err"]
+    assert "SandboxStartError" in t1_timeout
+    assert "RpcError" in t1_timeout and "DEADLINE_EXCEEDED" in t1_timeout
+    assert secret not in t1_timeout and "\n" not in t1_timeout and len(t1_timeout) <= 200
+
+    t1_transport = cats[("tier1_before_episode", "transport_error")]["example_err"]
+    assert "SandboxUnavailableError" in t1_transport
+    assert secret not in t1_transport and "\n" not in t1_transport and "\r" not in t1_transport
+    assert len(t1_transport) == 200 and t1_transport.endswith("...")
+
+    t3_crash = cats[("tier3_during_episode", "sandbox_crash")]["example_err"]
+    assert t3_crash == "SandboxStartError(reason=crashed)"
+    assert secret not in t3_crash
+
+
+async def test_release_errors_excluded_from_fault_tiers_ac23(monkeypatch):
+    """AC-23.4: release-only failures count in tasks_ok + release_errors, never fault tiers."""
+    from ate_env_rl.errors import CommandTimeoutError
+    from ate_env_rl.types import ExecResult
+
+    # Sync SandboxFleet: release raises on success and on process_fn failure.
+    sync_fleet = SandboxFleet(
+        FleetConfig(
+            backend="mock",
+            strategy="none",
+            observability=ObservabilityConfig(enable_metrics=False),
+        )
+    )
+    sync_fleet.load_tasks([Task(id="ok-task", image="img"), Task(id="fail-task", image="img")])
+
+    def failing_sync_release(handle):
+        raise RuntimeError("release exploded")
+
+    monkeypatch.setattr(sync_fleet, "release", failing_sync_release)
+
+    def process(task, handle):
+        if task.id == "fail-task":
+            raise CommandTimeoutError(
+                "timed out",
+                result=ExecResult(exit_code=None, stdout="", stderr="", timed_out=True),
+            )
+        return "good"
+
+    sync_res = sync_fleet.run(process, concurrency=1)
+    assert sync_res[0] == "good"
+    assert isinstance(sync_res[1], CommandTimeoutError)
+    d = sync_fleet.report.to_dict()
+    assert (d["tasks_ok"], d["tasks_err"], d["release_errors"]) == (1, 1, 2)
+    fc = d["fault_classification"]
+    assert (fc["all_rollouts"], fc["infra_dropped"], fc["tier1_dropped"]) == (2, 0, 0)
+    assert (fc["tier2_policy"], fc["tier3_dropped"]) == (1, 0)
+    assert fc["tier1_dropped"] + fc["tier2_policy"] + fc["tier3_dropped"] == d["tasks_err"]
+    assert fc["categories"] == [
+        {"tier": "tier2_policy", "category": "command_timeout", "dropped": 1}
+    ]
+
+    # Async AsyncSandboxFleet: release_async raises on success and on process_fn failure.
+    async_fleet = AsyncSandboxFleet(
+        FleetConfig(
+            backend="mock",
+            strategy="none",
+            observability=ObservabilityConfig(enable_metrics=False),
+        )
+    )
+    async_fleet.load_tasks([Task(id="ok-task", image="img"), Task(id="fail-task", image="img")])
+
+    def failing_backend_release(instance_id, recycle=False):
+        raise RuntimeError("async release exploded")
+
+    monkeypatch.setattr(async_fleet.backend, "release", failing_backend_release)
+    async_res = await async_fleet.run(process, concurrency=2)
+    assert async_res[0] == "good"
+    assert isinstance(async_res[1], CommandTimeoutError)
+    ad = async_fleet.report.to_dict()
+    assert (ad["tasks_ok"], ad["tasks_err"], ad["release_errors"]) == (1, 1, 2)
+    afc = ad["fault_classification"]
+    assert (afc["all_rollouts"], afc["infra_dropped"], afc["tier1_dropped"]) == (2, 0, 0)
+    assert (afc["tier2_policy"], afc["tier3_dropped"]) == (1, 0)
+    assert afc["tier1_dropped"] + afc["tier2_policy"] + afc["tier3_dropped"] == ad["tasks_err"]
+    assert afc["categories"] == [
+        {"tier": "tier2_policy", "category": "command_timeout", "dropped": 1}
+    ]
+
+
+def test_infra_fault_rate_and_target_boundary_ac24():
+    """AC-24.1 & AC-24.2: rounding, strict < on unrounded ratio, target_rate config & validation."""
+    from ate_env_rl.errors import CommandExecutionError, SandboxUnavailableError
+    from ate_env_rl.types import ExecResult
+
+    # Default target_rate = 0.02: 2/100 fails strict <, 1/100 passes.
+    rep_at_bound = RunReport("naive")
+    for _ in range(98):
+        rep_at_bound.add_task("ok")
+    for _ in range(2):
+        rep_at_bound.add_task("error", exc=SandboxUnavailableError("u"), phase="before_episode")
+    fc_bound = rep_at_bound.to_dict()["fault_classification"]
+    assert fc_bound["infra_fault_rate"] == 0.02
+    assert fc_bound["target_rate"] == 0.02
+    assert fc_bound["meets_target"] is False
+
+    rep_under = RunReport("naive")
+    for _ in range(94):
+        rep_under.add_task("ok")
+    for _ in range(5):
+        # Tier 2 policy errors never enter infra_dropped.
+        rep_under.add_task(
+            "error",
+            exc=CommandExecutionError(
+                "exit 1", result=ExecResult(exit_code=1, stdout="", stderr="", timed_out=False)
+            ),
+            phase="during_episode",
+        )
+    rep_under.add_task("error", exc=SandboxUnavailableError("u"), phase="before_episode")
+    fc_under = rep_under.to_dict()["fault_classification"]
+    assert fc_under["all_rollouts"] == 100
+    assert fc_under["infra_dropped"] == 1
+    assert fc_under["tier2_policy"] == 5
+    assert fc_under["infra_fault_rate"] == 0.01
+    assert fc_under["meets_target"] is True
+
+    # Rounding to 6 decimals and strict < evaluated on the UNROUNDED ratio:
+    # 1/3 = 0.3333333... > 0.333333 (even though round(1/3, 6) == 0.333333 -> False).
+    rep_third = RunReport("naive", target_rate=0.333333)
+    rep_third.add_task("ok")
+    rep_third.add_task("ok")
+    rep_third.add_task("error", exc=SandboxUnavailableError("u"), phase="before_episode")
+    fc_third = rep_third.to_dict()["fault_classification"]
+    assert fc_third["infra_fault_rate"] == 0.333333
+    assert fc_third["meets_target"] is False
+
+    # 2/3 = 0.6666666... < 0.666667 (even though round(2/3, 6) == 0.666667 -> True).
+    rep_two_thirds = RunReport("naive", target_rate=0.666667)
+    rep_two_thirds.add_task("ok")
+    rep_two_thirds.add_task("error", exc=SandboxUnavailableError("u"), phase="before_episode")
+    rep_two_thirds.add_task("error", exc=SandboxUnavailableError("u"), phase="during_episode")
+    fc_two_thirds = rep_two_thirds.to_dict()["fault_classification"]
+    assert fc_two_thirds["infra_fault_rate"] == 0.666667
+    assert fc_two_thirds["meets_target"] is True
+
+    # Configurable target_rate flows through ObservabilityConfig -> FleetConfig -> Observer -> RunReport.
+    cfg = ObservabilityConfig(enable_metrics=False, target_rate=0.05)
+    assert cfg.target_rate == 0.05
+    assert ObservabilityConfig(target_rate=1).target_rate == 1.0
+    assert RunReport("naive", target_rate=1).target_rate == 1.0
+    fleet = _mock_fleet("none", n_tasks=2, observability=cfg)
+    fleet.run(lambda task, handle: "ok")
+    assert fleet.report.to_dict()["fault_classification"]["target_rate"] == 0.05
+
+    # Invalid target_rate values raise ValueError on both RunReport and ObservabilityConfig.
+    for bad in (0.0, -0.01, 1.0001, float("nan"), float("inf"), float("-inf"), True, False, "0.02"):
+        with pytest.raises(ValueError):
+            RunReport("naive", target_rate=bad)  # type: ignore[arg-type]
+        with pytest.raises(ValidationError):
+            ObservabilityConfig(target_rate=bad)  # type: ignore[arg-type]
+
+
+async def test_empty_run_report_has_null_infra_fault_rate_ac24():
+    """AC-24.3: empty runs report null infra_fault_rate and meets_target, and 'n/a' in summary."""
+    rep = RunReport("naive")
+    d = rep.to_dict()
+    fc = d["fault_classification"]
+    assert fc["all_rollouts"] == 0
+    assert fc["infra_dropped"] == 0
+    assert fc["infra_fault_rate"] is None
+    assert fc["meets_target"] is None
+    assert fc["categories"] == []
+    round_tripped = json.loads(json.dumps(d))["fault_classification"]
+    assert round_tripped["infra_fault_rate"] is None
+    assert round_tripped["meets_target"] is None
+    summary = rep.summary()
+    assert "infra_fault_rate=n/a" in summary
+    assert "PASS" not in summary
+
+    # Sync and async fleet runs with zero tasks.
+    sync_fleet = SandboxFleet(
+        FleetConfig(
+            backend="mock",
+            strategy="none",
+            observability=ObservabilityConfig(enable_metrics=False),
+        )
+    )
+    assert sync_fleet.run(lambda task, handle: None) == []
+    sfc = sync_fleet.report.to_dict()["fault_classification"]
+    assert sfc["all_rollouts"] == 0
+    assert sfc["infra_fault_rate"] is None
+    assert sfc["meets_target"] is None
+    assert "infra_fault_rate=n/a" in sync_fleet.report.summary()
+
+    async_fleet = AsyncSandboxFleet(
+        FleetConfig(
+            backend="mock",
+            strategy="none",
+            observability=ObservabilityConfig(enable_metrics=False),
+        )
+    )
+    assert await async_fleet.run(lambda task, handle: None) == []
+    afc = async_fleet.report.to_dict()["fault_classification"]
+    assert afc["all_rollouts"] == 0
+    assert afc["infra_fault_rate"] is None
+    assert afc["meets_target"] is None
+    assert "infra_fault_rate=n/a" in async_fleet.report.summary()

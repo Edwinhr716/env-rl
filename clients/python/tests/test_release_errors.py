@@ -132,6 +132,8 @@ async def test_fleet_run_report_and_metric_show_failed_releases(fake_stack):
         await fleet.run(lambda task, handle: None)
         assert fleet.report.release_errors == 3
         assert fleet.report.tasks_ok == 3  # the work itself succeeded
+        fc = fleet.report.to_dict()["fault_classification"]
+        assert (fc["all_rollouts"], fc["infra_dropped"], fc["categories"]) == (3, 0, [])
         after = prom.REGISTRY.get_sample_value(
             "ate_env_fleet_release_failures_total", {"backend": "substrate"})
         assert after - before == 3

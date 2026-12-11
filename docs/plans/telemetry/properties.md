@@ -605,7 +605,7 @@ The requirement numbers the properties validate. Each refines the criterion of t
 | AC-23.3  | Fleet runs and direct callers passing `exc` with a valid `phase` match. Missing `phase` with `exc` raises `ValueError`, and legacy `exc=None` failures stay unclassified.                |
 | AC-23.4  | `release(handle)` runs outside task-status error handling, so `release`-only failures count in `tasks_ok` and `release_errors` only.                                                     |
 | AC-23.5  | `RunReport.summary()` includes a fault-tier line alongside phase and `release_errors` lines.                                                                                             |
-| AC-23.6  | `docs/glossary.md` updates **Trellis** to name both `report.json` and `RunReport`, including the empty-run `null` difference.                                                            |
+| AC-23.6  | `docs/glossary.md` updates **Fault tiers** to name both `report.json` and `RunReport`, including the empty-run `null` difference.                                                        |
 | AC-24.1  | Non-empty runs compute `infra_fault_rate` as `infra_dropped / all_rollouts` rounded to 6 decimal places, excluding `tier2_policy`.                                                       |
 | AC-24.2  | `target_rate` defaults to `0.02`, validates finite `(0.0, 1.0]`, and `meets_target` holds iff unrounded `infra_dropped / all_rollouts < target_rate`.                                    |
 | AC-24.3  | Empty runs (`all_rollouts == 0`) set `infra_fault_rate` and `meets_target` to `None` (`null` in JSON) and print `n/a` in `summary()`.                                                    |

@@ -53,6 +53,15 @@ from types import SimpleNamespace
 from typing import Any
 
 from .config import ObservabilityConfig, TracerConfig
+from .faults import (
+    DEFAULT_INFRA_FAULT_RATE_TARGET,
+    FAULT_TIER_BEFORE_EPISODE,
+    FAULT_TIER_DURING_EPISODE,
+    FAULT_TIER_POLICY,
+    classify_fault,
+    format_fault_detail,
+    validate_target_rate,
+)
 from .telemetry import metrics as _client_metrics
 from .telemetry.metrics import (
     SEC_BUCKETS,
@@ -266,6 +275,12 @@ class RunReport:
     warm_total: int = 0
     peak_warm: int = 0
     environment: dict[str, dict[str, Any]] = field(default_factory=dict)
+    target_rate: float = DEFAULT_INFRA_FAULT_RATE_TARGET
+    _fault_counts: dict[tuple[str, str], int] = field(default_factory=dict, init=False, repr=False)
+    _fault_examples: dict[tuple[str, str], str] = field(default_factory=dict, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self.target_rate = validate_target_rate(self.target_rate)
 
     ORDER = (
         "preflight",
@@ -295,17 +310,88 @@ class RunReport:
         c[1] += dur
         c[2] = max(c[2], dur)
 
-    def add_task(self, status: str) -> None:
+    def add_task(
+        self,
+        status: str,
+        *,
+        exc: BaseException | None = None,
+        phase: str | None = None,
+    ) -> None:
+        """Record one task outcome and optionally classify its failure.
+
+        When ``status != "ok"`` and ``exc is not None``, ``phase`` must be
+        ``"before_episode"`` or ``"during_episode"``; invalid phases raise
+        ``ValueError`` before modifying any report counter.
+        """
+        fault: tuple[str, str] | None = None
+        detail: str | None = None
+        if status != "ok" and exc is not None:
+            fault = classify_fault(exc, phase)  # type: ignore[arg-type]
+            detail = format_fault_detail(exc, fault[0])
         if status == "ok":
             self.tasks_ok += 1
         else:
             self.tasks_err += 1
+            if fault is not None:
+                self._fault_counts[fault] = self._fault_counts.get(fault, 0) + 1
+                if detail is not None and fault not in self._fault_examples:
+                    self._fault_examples[fault] = detail
 
     def add_claim(self) -> None:
         self.claims += 1
 
     def add_release_error(self) -> None:
         self.release_errors += 1
+
+    @property
+    def fault_classification(self) -> dict[str, Any]:
+        """Three-tier rollout reliability summary (AC-23, AC-24)."""
+        target_rate = validate_target_rate(self.target_rate)
+        tier1_dropped = 0
+        tier2_policy = 0
+        tier3_dropped = 0
+        categories: list[dict[str, Any]] = []
+        for (tier, category), dropped in sorted(self._fault_counts.items()):
+            if dropped <= 0:
+                continue
+            if tier == FAULT_TIER_BEFORE_EPISODE:
+                tier1_dropped += dropped
+            elif tier == FAULT_TIER_POLICY:
+                tier2_policy += dropped
+            elif tier == FAULT_TIER_DURING_EPISODE:
+                tier3_dropped += dropped
+            entry: dict[str, Any] = {
+                "tier": tier,
+                "category": category,
+                "dropped": dropped,
+            }
+            if tier != FAULT_TIER_POLICY:
+                example = self._fault_examples.get((tier, category))
+                if example:
+                    entry["example_err"] = example
+            categories.append(entry)
+
+        all_rollouts = self.tasks_ok + self.tasks_err
+        infra_dropped = tier1_dropped + tier3_dropped
+        if all_rollouts > 0:
+            exact_rate = infra_dropped / all_rollouts
+            infra_fault_rate: float | None = round(exact_rate, 6)
+            meets_target: bool | None = exact_rate < target_rate
+        else:
+            infra_fault_rate = None
+            meets_target = None
+
+        return {
+            "all_rollouts": all_rollouts,
+            "infra_dropped": infra_dropped,
+            "tier1_dropped": tier1_dropped,
+            "tier2_policy": tier2_policy,
+            "tier3_dropped": tier3_dropped,
+            "infra_fault_rate": infra_fault_rate,
+            "target_rate": target_rate,
+            "meets_target": meets_target,
+            "categories": categories,
+        }
 
     def _ordered(self) -> list[tuple[str, list[float]]]:
         names = list(self.ORDER) + [p for p in self.phases if p not in self.ORDER]
@@ -341,6 +427,7 @@ class RunReport:
             "warm_replicas_total": self.warm_total,
             "warm_replicas_peak": self.peak_warm,
             "environment": self.environment,
+            "fault_classification": self.fault_classification,
         }
 
     @staticmethod
@@ -378,6 +465,23 @@ class RunReport:
             f"  claims={self.claims}  tasks={self.tasks_ok}ok/{self.tasks_err}err"
             f"  warm_replicas total={self.warm_total} peak={self.peak_warm}"
         )
+        fc = self.fault_classification
+        target_pct = f"{fc['target_rate'] * 100:g}%"
+        if fc["all_rollouts"] == 0:
+            lines.append(
+                f"  faults: infra_fault_rate=n/a (target <{target_pct})"
+                f"  tier1={fc['tier1_dropped']}  tier2_policy={fc['tier2_policy']}"
+                f"  tier3={fc['tier3_dropped']}"
+            )
+        else:
+            verdict = "PASS" if fc["meets_target"] else "FAIL"
+            lines.append(
+                f"  faults: infra_fault_rate={fc['infra_fault_rate'] * 100:.2f}%"
+                f" ({fc['infra_dropped']}/{fc['all_rollouts']},"
+                f" target <{target_pct}: {verdict})"
+                f"  tier1={fc['tier1_dropped']}  tier2_policy={fc['tier2_policy']}"
+                f"  tier3={fc['tier3_dropped']}"
+            )
         if self.release_errors:
             lines.append(
                 f"  release_errors={self.release_errors}  (failed deletes; "
@@ -526,7 +630,7 @@ class Observer:
                 )
             self._in_run = True
             self._strategy = strategy
-            report = self.report = RunReport(strategy)
+            report = self.report = RunReport(strategy, target_rate=self.config.target_rate)
         start = time.monotonic()
         status = "ok"
         try:
@@ -555,12 +659,25 @@ class Observer:
         """Flush aggregated step-boundary summary events for measure mode."""
         return _client_metrics.flush_step_events(step=step, events_path=events_path)
 
-    def task_done(self, backend: str, family: str, status: str, seconds: float) -> None:
+    def task_done(
+        self,
+        backend: str,
+        family: str,
+        status: str,
+        seconds: float,
+        *,
+        exc: BaseException | None = None,
+        phase: str | None = None,
+    ) -> None:
         """Record one finished task that took ``seconds``.
 
         Durations come from a monotonic clock; a negative value is clamped
-        to 0.
+        to 0. When ``status != "ok"`` and ``exc is not None``, ``phase`` must
+        be ``"before_episode"`` or ``"during_episode"``; invalid phases raise
+        ``ValueError`` before modifying any counter or report field.
         """
+        if status != "ok" and exc is not None:
+            classify_fault(exc, phase)  # type: ignore[arg-type]
         seconds = max(0.0, seconds)
         if self.metrics:
             self._task_latency.labels(
@@ -569,7 +686,7 @@ class Observer:
             self._tasks.labels(strategy=self._strategy, status=status).inc()
         if self._in_run and self.report is not None:
             with self._lock:
-                self.report.add_task(status)
+                self.report.add_task(status, exc=exc, phase=phase)
 
     def claim(self, backend: str, status: str = "ok") -> None:
         if self.metrics:

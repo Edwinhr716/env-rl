@@ -30,6 +30,7 @@ from typing import Any
 
 from .config import FleetConfig
 from .errors import PreflightError
+from .faults import FAULT_PHASE_BEFORE_EPISODE, FAULT_PHASE_DURING_EPISODE
 from .fleet import SandboxFleet, _egress_kwargs, _report, _skipped_checks, _wait_args
 from .handle import SandboxHandle
 from .observability import Observer, RunReport, repo_family
@@ -788,29 +789,58 @@ class AsyncSandboxFleet:
                 start = time.monotonic()
                 slot_token = current_slot_wait_s.set(max(0.0, start - wait_start))
                 status = "ok"
+                task_exc: BaseException | None = None
+                task_phase: str | None = None
                 try:
                     with task_context(
                         run_id=self._fleet.run_id,
                         instance=task.id,
                         image=task.image,
                     ):
-                        handle = await self.acquire(task)
                         try:
-                            with obs.phase("process", backend=backend, family=family):
-                                res = await self._call_process_fn(process_fn, task, handle)
-                            results[idx] = res
-                            await _release(handle)
-                        except Exception as e:
-                            status = "error"
-                            logger.error("Async execution failed for task %s: %s", task.id, e)
-                            await _release(handle)
-                            results[idx] = e
-                except BaseException as e:
-                    status = status_of(e)
-                    raise
+                            handle = await self.acquire(task)
+                        except BaseException as e:
+                            status = status_of(e)
+                            task_exc = e
+                            task_phase = FAULT_PHASE_BEFORE_EPISODE
+                            raise
+                        try:
+                            try:
+                                with obs.phase("process", backend=backend, family=family):
+                                    res = await self._call_process_fn(process_fn, task, handle)
+                                results[idx] = res
+                            except Exception as e:
+                                status = status_of(e)
+                                task_exc = e
+                                task_phase = FAULT_PHASE_DURING_EPISODE
+                                logger.error("Async execution failed for task %s: %s", task.id, e)
+                                results[idx] = e
+                            except BaseException as e:
+                                status = status_of(e)
+                                task_exc = e
+                                task_phase = FAULT_PHASE_DURING_EPISODE
+                                raise
+                        finally:
+                            try:
+                                await _release(handle)
+                            except Exception as rel_err:
+                                obs.release_failed(backend)
+                                logger.warning(
+                                    "Failed to release sandbox %s for task %s: %s",
+                                    handle.sandbox_id,
+                                    task.id,
+                                    rel_err,
+                                )
                 finally:
                     current_slot_wait_s.reset(slot_token)
-                    obs.task_done(backend, family, status, time.monotonic() - start)
+                    obs.task_done(
+                        backend,
+                        family,
+                        status,
+                        time.monotonic() - start,
+                        exc=task_exc,
+                        phase=task_phase,
+                    )
 
         strategy = self.config.strategy
         with obs.run(strategy, backend=backend) as report:
