@@ -23,6 +23,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
 
+from .faults import FAULT_PHASE_BEFORE_EPISODE, FAULT_PHASE_DURING_EPISODE
 from .handle import SandboxHandle
 from .observability import null_observer, repo_family
 from .telemetry.metrics import status_of
@@ -53,24 +54,62 @@ def process_parallel(
         slot_wait = max(0.0, start - enqueued_at) if enqueued_at is not None else 0.0
         slot_token = current_slot_wait_s.set(slot_wait)
         status = "ok"
+        task_exc: BaseException | None = None
+        task_phase: str | None = None
         try:
             with task_context(
                 run_id=getattr(fleet, "run_id", None),
                 instance=task.id,
                 image=task.image,
             ):
-                handle = fleet.acquire(task)
                 try:
-                    with obs.phase("process", backend=backend, family=family):
-                        return process_fn(task, handle)
+                    handle = fleet.acquire(task)
+                except BaseException as e:
+                    status = status_of(e)
+                    task_exc = e
+                    task_phase = FAULT_PHASE_BEFORE_EPISODE
+                    raise
+                try:
+                    try:
+                        with obs.phase("process", backend=backend, family=family):
+                            return process_fn(task, handle)
+                    except BaseException as e:
+                        status = status_of(e)
+                        task_exc = e
+                        task_phase = FAULT_PHASE_DURING_EPISODE
+                        raise
                 finally:
-                    fleet.release(handle)
-        except BaseException as e:
-            status = status_of(e)
-            raise
+                    try:
+                        fleet.release(handle)
+                    except Exception as rel_err:
+                        obs.release_failed(backend)
+                        logger.warning(
+                            "Failed to release sandbox %s for task %s: %s",
+                            getattr(handle, "sandbox_id", handle),
+                            task.id,
+                            rel_err,
+                        )
         finally:
             current_slot_wait_s.reset(slot_token)
-            obs.task_done(backend, family, status, time.monotonic() - start)
+            dur = time.monotonic() - start
+            try:
+                obs.task_done(
+                    backend,
+                    family,
+                    status,
+                    dur,
+                    exc=task_exc,
+                    phase=task_phase,
+                )
+            except Exception as obs_err:
+                if task_exc is None:
+                    raise
+                logger.warning(
+                    "Failed to classify fault for task %s; recording unclassified: %s",
+                    task.id,
+                    obs_err,
+                )
+                obs.task_done(backend, family, status, dur)
 
     if concurrency <= 1:
         for i, t in enumerate(tasks):

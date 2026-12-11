@@ -213,6 +213,7 @@ fleet.report.write(os.environ["REPORT_DIR"])   # <strategy>_<n>tasks_<YYYYMMDD-H
   ----------------------------------------
   TOTAL                 24.87s
   claims=200  tasks=200ok/0err  warm_replicas total=0 peak=0
+  faults: infra_fault_rate=0.00% (0/200, target <2%: PASS)  tier1=0  tier2_policy=0  tier3=0
 ```
 
 ```json
@@ -223,9 +224,21 @@ fleet.report.write(os.environ["REPORT_DIR"])   # <strategy>_<n>tasks_<YYYYMMDD-H
   "claims": 200,
   "tasks_ok": 200,
   "tasks_err": 0,
+  "release_errors": 0,
   "warm_replicas_total": 0,
   "warm_replicas_peak": 0,
-  "environment": {"substrate": {"atespace": "ate-env", "endpoint": "localhost:7777", "...": "..."}}
+  "environment": {"substrate": {"atespace": "ate-env", "endpoint": "localhost:7777", "...": "..."}},
+  "fault_classification": {
+    "all_rollouts": 200,
+    "infra_dropped": 0,
+    "tier1_dropped": 0,
+    "tier2_policy": 0,
+    "tier3_dropped": 0,
+    "infra_fault_rate": 0.0,
+    "target_rate": 0.02,
+    "meets_target": true,
+    "categories": []
+  }
 }
 ```
 

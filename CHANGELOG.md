@@ -7,6 +7,19 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- Python SDK fault tiers and `infra_fault_rate` reporting (`ate_env_rl.faults`,
+  `RunReport.fault_classification`, `ObservabilityConfig.target_rate`):
+  `RunReport.to_dict()` adds `fault_classification` with the three fault tiers
+  (`tier1_before_episode`, `tier2_policy`, `tier3_during_episode`), the thirteen
+  Go benchmark `(tier, category)` pairs, structured-only `example_err` on tier 1
+  and tier 3 (omitted on tier 2), half-away-from-zero 6-decimal
+  `infra_fault_rate`, validated `target_rate` (default `0.02`, finite
+  `(0.0, 1.0]`), strict `<` `meets_target`, `null` for `infra_fault_rate` and
+  `meets_target` on empty runs, and a fault-tier line in `RunReport.summary()`.
+  `classify_fault(exc, phase)` classifies failures strictly by phase
+  (`before_episode` or `during_episode`) and typed exception / `__cause__`
+  without reading `str(exc)` (docs/plans/telemetry/acceptance-criteria.md,
+  AC-23, AC-24, AC-26, #141).
 - E2B classes (`integrations/e2b`): map `create(timeout=...)`,
   `connect(timeout=...)`, `set_timeout(...)`, `pause()`, and `get_info()` /
   `list()` (`started_at`, `end_at`) onto `ate-env-api`'s environment time to
@@ -447,6 +460,17 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- Python fleet `release` error isolation and `Observer.task_done` keywords: in
+  `SandboxFleet.run` and `AsyncSandboxFleet.run`, `release(handle)` now runs
+  outside the task-status error handler so a task whose `process_fn` succeeds
+  and fails only in `release` counts in `tasks_ok` and `release_errors` (never
+  in `tasks_err` or `fault_classification`), and `SandboxFleet.run` returns the
+  task's result instead of the release exception. `Observer.task_done` and
+  `RunReport.add_task` now accept optional keyword-only `exc` and `phase`
+  arguments (`phase` is required whenever `status != "ok"` and
+  `exc is not None`, validated before mutating counters); `Observer` subclasses
+  that override `task_done` must accept `exc` and `phase`
+  (docs/plans/telemetry/acceptance-criteria.md, AC-23.3, AC-23.4, #141).
 - `swebench-loader run -schedule`: honor per-task `ScheduledTask.Trajectory`
   YAML files from the sibling `trajectories/<name>.yaml` directory next to
   `schedule.json` (precedence over `-trajectory`, trimmed lookup,

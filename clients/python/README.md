@@ -1070,6 +1070,12 @@ by the driver, so `teardown()` (the run's reap) tries the delete again and
 raises `InfrastructureError` if it still fails. An environment that is
 already gone (NotFound) counts as released.
 
+`fault_classification` groups failed tasks into the three fault tiers
+(`tier1_before_episode`, `tier2_policy`, `tier3_during_episode`) and computes
+`infra_fault_rate` against `ObservabilityConfig.target_rate` (default `0.02`,
+`null` on empty runs). Teardown failures stay in `release_errors` and never
+enter `fault_classification`.
+
 `write` never overwrites a report: when the name is taken (another report in
 the same second, for example from a Ray worker that shares the directory), it
 appends `-1`, `-2`, ... Runs on one fleet do not overlap: a second `run()`

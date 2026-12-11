@@ -24,6 +24,7 @@ from typing import Any, Literal
 from google.protobuf import json_format
 
 from ._gen.ateenv.v1alpha import env_pb2
+from .faults import DEFAULT_INFRA_FAULT_RATE_TARGET, validate_target_rate
 from .types import (
     EgressPolicy,
     _egress_policy_from_pb,
@@ -242,12 +243,15 @@ class ObservabilityConfig:
     with enable_metrics=False.
     enable_tracing emits ``ate_env_fleet.<phase>`` spans and turns on client
     tracing under trace_service_name (needs the ``tracing`` extra).
+    target_rate sets the infrastructure fault-rate threshold on ``RunReport``
+    (finite float in ``(0.0, 1.0]``, default ``0.02``).
     Unknown fields are rejected.
     """
 
     enable_metrics: bool | None = None
     enable_tracing: bool = False
     trace_service_name: str = "ate-env-fleet"
+    target_rate: float = DEFAULT_INFRA_FAULT_RATE_TARGET
 
     def __init__(self, **kwargs: Any):
         _init_fields(self, kwargs)
@@ -262,6 +266,11 @@ class ObservabilityConfig:
             raise ValidationError(
                 f"trace_service_name must be a non-empty str, got {self.trace_service_name!r}"
             )
+        try:
+            validated_target = validate_target_rate(self.target_rate)
+        except ValueError as e:
+            raise ValidationError(str(e)) from e
+        object.__setattr__(self, "target_rate", validated_target)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ObservabilityConfig:
