@@ -240,15 +240,20 @@ dependencies (matching `AGENTS.md`).
   capped at `RENEWAL_MAX_BACKOFF_S = 5.0` seconds, strictly less than `MIN_TIME_TO_LIVE_S / 3`).
   Each backoff delay is jittered uniformly in `[0.5 * delay, delay]` (staying at or below `5.0` s).
   Retries continue at jittered `5.0` s indefinitely until a renewal succeeds, returns
-  `NotFoundError`, or the id leaves the renewal set. When consecutive failures reach
-  `min(max_inflight, N)` across at least `min(max_inflight, N)` distinct failing environments
-  (minimum 2), the controller also enters a fleet-wide shared outage backoff (one probe in flight at
-  a time, choosing the ready entry with the fewest consecutive failures and breaking ties by
-  earliest deadline, using the same jittered `1 s, 2 s, 4 s, 5 s` schedule) so a fast outage or
-  permanent error (`UNIMPLEMENTED`, `FailedPreconditionError`) drops fleet retry traffic below 1
-  RPC/s instead of multiplying the steady-state rate while preventing isolated broken environments
-  from starving healthy ones; the first successful renewal clears the shared backoff immediately and
-  resumes full concurrency.
+  `NotFoundError`, or the id leaves the renewal set. An isolated environment hitting a permanent
+  non-`NotFoundError` error (such as `UNIMPLEMENTED` or `FailedPreconditionError`) therefore keeps
+  retrying at roughly 0.27 RPC/s with one rate-limited fleet `WARNING` per `T / 3` until removed,
+  which is acceptable at single-environment volume. When `min(max_inflight, N)` (minimum 2) distinct
+  environments fail without an intervening success, counting only each environment's first failure
+  unless no renewal across the fleet has succeeded within `2T / 3`, the controller enters a
+  fleet-wide shared outage backoff (one probe in flight at a time, choosing the ready entry with the
+  fewest consecutive failures and breaking ties by live deadline ahead of already-expired entries
+  and then earliest deadline, using the same jittered `1 s, 2 s, 4 s, 5 s` schedule). That drops
+  full-outage retry traffic below 1 RPC/s instead of multiplying the steady-state rate while
+  preventing permanently failing environments from re-triggering backoff and starving healthy ones.
+  The first successful renewal (or `NotFoundError`) clears the shared backoff immediately, resumes
+  full concurrency, and marks tracked environments so their next post-recovery renewal re-staggers
+  across `[T / 6, T / 3)` instead of staying locked in phase across later `T / 3` cycles.
 - Failure logs are rate-limited at the fleet level: the driver logs the first failure immediately,
   then emits at most one fleet-level summary `WARNING` per `T / 3` interval (reporting the number of
   failing environments, total failed attempts since the last summary, and one representative error,

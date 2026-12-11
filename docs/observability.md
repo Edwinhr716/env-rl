@@ -171,6 +171,12 @@ Collectors register on the first metrics-enabled `Observer`, never at import,
 and the NeMo Gym provider never creates one, so a provider process has no
 Prometheus side effects.
 
+During a fleet-wide renewal outage, `ate_env_fleet_ttl_late_renewals_total`
+(and `RunReport.ttl_late_renewals`) can lag behind the total number of overdue
+environments: shared outage backoff probes one environment at a time, so the
+remaining overdue environments record their late event when renewals resume
+after recovery.
+
 ### The cardinality rule
 
 Labels carry a bounded vocabulary only:
