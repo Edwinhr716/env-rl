@@ -103,7 +103,31 @@ def _validate_finite_float(
     return float(value)
 
 
-def _validate_alive_collection(name: str, values: Any) -> frozenset[str]:
+def _validate_run_id(name: str, value: Any) -> str:
+    checked = validate_label_value(name, value)
+    if not checked.strip():
+        raise ValidationError(f"{name} must not be whitespace-only, got {value!r}")
+    return checked
+
+
+def _validate_min_age(value: Any) -> tuple[float, timedelta]:
+    min_age_s = _validate_finite_float("min_age_s", value, allow_zero=True)
+    try:
+        min_age = timedelta(seconds=min_age_s)
+    except OverflowError as e:
+        raise ValidationError(
+            f"min_age_s must fit in datetime.timedelta "
+            f"(below {timedelta.max.total_seconds()} s), got {value!r}"
+        ) from e
+    return min_age_s, min_age
+
+
+def _validate_alive_collection(
+    name: str,
+    values: Any,
+    *,
+    validator: Callable[[str, Any], str] = validate_label_value,
+) -> frozenset[str]:
     if isinstance(values, (str, bytes, bytearray)) or not isinstance(values, Iterable):
         raise ValidationError(
             f"{name} must be a non-empty collection of strings, not {type(values).__name__}"
@@ -111,18 +135,38 @@ def _validate_alive_collection(name: str, values: Any) -> frozenset[str]:
     items = list(values)
     if not items:
         raise ValidationError(f"{name} must not be empty")
-    return frozenset(validate_label_value(f"{name} entry", item) for item in items)
+    return frozenset(validator(f"{name} entry", item) for item in items)
 
 
-async def _require_labels_feature(client: Client) -> None:
+def _matches_selector(env: EnvironmentInfo, selector: Mapping[str, str]) -> bool:
+    return all(env.labels.get(k) == v for k, v in selector.items())
+
+
+async def _require_labels_feature(
+    client: Client,
+    *,
+    deadline: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> None:
+    call_timeout: float | None = None
+    if deadline is not None:
+        remaining = deadline - clock()
+        if remaining <= 0:
+            raise TimeoutError("Timed out before GetServerInfo")
+        call_timeout = remaining
     try:
-        info = await client.server_info()
+        if call_timeout is not None:
+            info = await client.server_info(timeout=call_timeout)
+        else:
+            info = await client.server_info()
     except RpcError as e:
         if e.code == grpc.StatusCode.UNIMPLEMENTED:
             raise PreflightError(
                 "Server does not support environment labels "
                 "(enable --environment-store=configmaps)"
             ) from e
+        if e.code == grpc.StatusCode.DEADLINE_EXCEEDED:
+            raise TimeoutError(f"GetServerInfo exceeded deadline: {e}") from e
         raise
     if "labels" not in info.features:
         raise PreflightError(
@@ -257,10 +301,20 @@ async def reap_by_label_async(
     """Async counterpart to :func:`reap_by_label` accepting an endpoint or existing ``Client``.
 
     Do not pass ``auth_token`` when ``endpoint`` is already a ``Client``.
+
+    The pre-delete label check inspects the labels returned by ``ListEnvironments``.
+    ``DeleteEnvironment`` has no UID precondition, so an environment recreated with the
+    same ID between list and delete would be deleted.
+
+    This function does not check that the target owner is dead. Stop the owner before
+    calling. ``deadline_s`` bounds ``GetServerInfo``, ``ListEnvironments``, and
+    ``DeleteEnvironment`` RPCs. For recovery after a hard kill, reap, call
+    :func:`verify_by_label_async` with ``settle_s`` (recommended ``5.0`` s), and reap
+    again if late environments appear.
     """
     _validate_endpoint(endpoint, auth_token)
     _validate_atespace(atespace)
-    validate_label_value("run_id", run_id)
+    _validate_run_id("run_id", run_id)
     if owner is not None:
         validate_label_value("owner", owner)
     _validate_bool("dry_run", dry_run)
@@ -276,7 +330,7 @@ async def reap_by_label_async(
         selector[FLEET_OWNER_LABEL] = owner
 
     async def _run(client: Client) -> ReapReport:
-        await _require_labels_feature(client)
+        await _require_labels_feature(client, deadline=deadline, clock=clock)
         envs = await _list_all_pages(
             client,
             atespace=atespace,
@@ -286,11 +340,7 @@ async def reap_by_label_async(
             clock=clock,
         )
         matched_ids = list(
-            dict.fromkeys(
-                env.id
-                for env in envs
-                if all(env.labels.get(k) == v for k, v in selector.items())
-            )
+            dict.fromkeys(env.id for env in envs if _matches_selector(env, selector))
         )
         return await _delete_matched(
             client,
@@ -319,6 +369,16 @@ def reap_by_label(
     deadline_s: float | None = None,
 ) -> ReapReport:
     """Reap all environments matching ``run_id`` (and optional ``owner``) by label.
+
+    The pre-delete label check inspects the labels returned by ``ListEnvironments``.
+    ``DeleteEnvironment`` has no UID precondition, so an environment recreated with the
+    same ID between list and delete would be deleted.
+
+    This function does not check that the target owner is dead. Stop the owner before
+    calling. ``deadline_s`` bounds ``GetServerInfo``, ``ListEnvironments``, and
+    ``DeleteEnvironment`` RPCs. For recovery after a hard kill, reap, call
+    :func:`verify_by_label` with ``settle_s`` (recommended ``5.0`` s), and reap again if
+    late environments appear.
 
     Call :func:`reap_by_label_async` instead when inside a running event loop.
     """
@@ -358,6 +418,17 @@ async def reap_orphans_async(
     """Async counterpart to :func:`reap_orphans` accepting an endpoint or existing ``Client``.
 
     Do not pass ``auth_token`` when ``endpoint`` is already a ``Client``.
+
+    The pre-delete label check inspects the labels returned by ``ListEnvironments``.
+    ``DeleteEnvironment`` has no UID precondition, so an environment recreated with the
+    same ID between list and delete would be deleted.
+
+    Age filtering compares the caller's UTC clock against each environment's server
+    ``create_time``. Collect ``alive_runs`` or ``alive_owners`` less than ``min_age_s``
+    before calling, and keep clock skew below ``min_age_s``. ``deadline_s`` bounds
+    ``GetServerInfo``, ``ListEnvironments``, and ``DeleteEnvironment`` RPCs. For
+    recovery after a hard kill, reap, call :func:`verify_by_label_async` with
+    ``settle_s`` (recommended ``5.0`` s), and reap again if late environments appear.
     """
     _validate_endpoint(endpoint, auth_token)
     _validate_atespace(atespace)
@@ -368,16 +439,18 @@ async def reap_orphans_async(
             "Pass either alive_runs (run mode) or both run_id and alive_owners (owner mode)"
         )
     if run_mode:
-        alive_set = _validate_alive_collection("alive_runs", alive_runs)
+        alive_set = _validate_alive_collection(
+            "alive_runs", alive_runs, validator=_validate_run_id
+        )
         selector: dict[str, str] | None = None
         page_size = _UNFILTERED_PAGE_SIZE
     else:
-        validate_label_value("run_id", run_id)
+        _validate_run_id("run_id", run_id)
         alive_set = _validate_alive_collection("alive_owners", alive_owners)
         selector = {FLEET_RUN_ID_LABEL: run_id}  # type: ignore[dict-item]
         page_size = _SELECTOR_PAGE_SIZE
 
-    min_age_s = _validate_finite_float("min_age_s", min_age_s, allow_zero=True)
+    min_age_s, min_age = _validate_min_age(min_age_s)
     _validate_bool("dry_run", dry_run)
     _validate_positive_int("concurrency", concurrency)
     delete_timeout_s = _validate_finite_float("delete_timeout_s", delete_timeout_s)
@@ -389,10 +462,9 @@ async def reap_orphans_async(
     now = _now() if _now is not None else datetime.now(timezone.utc)
     if now.tzinfo is None:
         now = now.replace(tzinfo=timezone.utc)
-    min_age = timedelta(seconds=min_age_s)
 
     async def _run(client: Client) -> ReapReport:
-        await _require_labels_feature(client)
+        await _require_labels_feature(client, deadline=deadline, clock=clock)
         envs = await _list_all_pages(
             client,
             atespace=atespace,
@@ -456,6 +528,17 @@ def reap_orphans(
 ) -> ReapReport:
     """Sweep orphaned fleet-labeled environments while sparing live runs or owners.
 
+    The pre-delete label check inspects the labels returned by ``ListEnvironments``.
+    ``DeleteEnvironment`` has no UID precondition, so an environment recreated with the
+    same ID between list and delete would be deleted.
+
+    Age filtering compares the caller's UTC clock against each environment's server
+    ``create_time``. Collect ``alive_runs`` or ``alive_owners`` less than ``min_age_s``
+    before calling, and keep clock skew below ``min_age_s``. ``deadline_s`` bounds
+    ``GetServerInfo``, ``ListEnvironments``, and ``DeleteEnvironment`` RPCs. For
+    recovery after a hard kill, reap, call :func:`verify_by_label` with ``settle_s``
+    (recommended ``5.0`` s), and reap again if late environments appear.
+
     Call :func:`reap_orphans_async` instead when inside a running event loop.
     """
     _validate_sync_endpoint(endpoint, "reap_orphans_async")
@@ -492,10 +575,17 @@ async def verify_by_label_async(
     """Async counterpart to :func:`verify_by_label` accepting an endpoint or existing ``Client``.
 
     Do not pass ``auth_token`` when ``endpoint`` is already a ``Client``.
+
+    Returned environments are filtered against the selector labels before reporting
+    survivors. For recovery after a hard kill, run :func:`reap_by_label_async`, call
+    ``verify_by_label_async`` with ``settle_s`` (recommended ``5.0`` s), and reap again
+    if late environments appear. ``GetServerInfo`` and ``ListEnvironments`` calls have
+    no built-in RPC timeout. Wrap this coroutine in ``asyncio.wait_for`` to bound an
+    unresponsive server.
     """
     _validate_endpoint(endpoint, auth_token)
     _validate_atespace(atespace)
-    validate_label_value("run_id", run_id)
+    _validate_run_id("run_id", run_id)
     if owner is not None:
         validate_label_value("owner", owner)
     settle_s = _validate_finite_float("settle_s", settle_s, allow_zero=True)
@@ -520,10 +610,11 @@ async def verify_by_label_async(
                 deadline=None,
                 clock=clock,
             )
-            if envs:
+            matched = [e for e in envs if _matches_selector(e, selector)]
+            if matched:
                 seen: set[str] = set()
                 unique_envs: list[EnvironmentInfo] = []
-                for e in envs:
+                for e in matched:
                     if e.id not in seen:
                         seen.add(e.id)
                         unique_envs.append(e)
@@ -556,6 +647,13 @@ def verify_by_label(
     poll_s: float = _DEFAULT_VERIFY_POLL_S,
 ) -> TeardownReport:
     """Verify no environments matching ``run_id`` (and optional ``owner``) remain.
+
+    Returned environments are filtered against the selector labels before reporting
+    survivors. For recovery after a hard kill, run :func:`reap_by_label`, call
+    ``verify_by_label`` with ``settle_s`` (recommended ``5.0`` s), and reap again if
+    late environments appear. ``GetServerInfo`` and ``ListEnvironments`` calls have no
+    built-in RPC timeout. Use :func:`verify_by_label_async` with ``asyncio.wait_for``
+    when a wall-clock bound is needed against an unresponsive server.
 
     Call :func:`verify_by_label_async` instead when inside a running event loop.
     """

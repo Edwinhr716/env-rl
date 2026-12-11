@@ -118,7 +118,11 @@ class AsyncSandboxFleet:
 
     @property
     def owner(self) -> str | None:
-        """Owner identity for this fleet instance when ``label_environments=True``."""
+        """Owner identity for this fleet instance when ``label_environments=True``.
+
+        A child process created with ``os.fork()`` inherits the parent fleet's
+        ``owner`` and must construct its own fleet instance.
+        """
         return self._fleet.owner
 
     @property

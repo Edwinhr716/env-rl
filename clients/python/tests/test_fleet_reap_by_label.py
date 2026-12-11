@@ -22,6 +22,7 @@ import json
 import logging
 import math
 import re
+import time
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from typing import Any, TypeVar
@@ -85,7 +86,7 @@ class _StubClient(Client):
         self._list_fn = list_fn
         self._delete_fn = delete_fn
 
-    async def server_info(self) -> ServerInfo:
+    async def server_info(self, *, timeout=None) -> ServerInfo:
         return ServerInfo("stub", "0", "0", ("labels",))
 
     async def list_environments(
@@ -537,7 +538,8 @@ async def test_fl66_reap_by_label_validates_args_before_rpc(fake_stack):
     client, fakes = fake_stack
     fakes.environments.environment_store = True
     bad_cases: list[dict[str, Any]] = [
-        {"run_id": ""}, {"run_id": 123}, {"run_id": "x" * 257}, {"run_id": "é" * 129}, {"run_id": "bad\ud800id"},
+        {"run_id": ""}, {"run_id": " "}, {"run_id": "\t"}, {"run_id": 123}, {"run_id": "x" * 257},
+        {"run_id": "é" * 129}, {"run_id": "bad\ud800id"},
         {"run_id": "ok", "owner": ""}, {"run_id": "ok", "owner": 42}, {"run_id": "ok", "owner": "x" * 257},
         {"run_id": "ok", "concurrency": 0}, {"run_id": "ok", "concurrency": True},
         {"run_id": "ok", "delete_timeout_s": 0}, {"run_id": "ok", "delete_timeout_s": -1.0},
@@ -653,9 +655,28 @@ async def test_fl68_reap_by_label_timeout_deadline_and_idempotent_rerun(fake_sta
 
     for i in range(120):
         fakes.environments.seed_env(f"p-{i:03d}", labels={FLEET_RUN_ID_LABEL: "r-page-to", FLEET_OWNER_LABEL: "o1"})
-    ticks = iter([0.0, 0.2, 2.0])
+    before_pages = len(fakes.environments.list_page_sizes)
+    ticks = iter([0.0, 0.1, 0.2, 2.0])
     with pytest.raises(TimeoutError):
         await reap_by_label_async(client, "r-page-to", deadline_s=1.0, _clock=lambda: next(ticks))
+    assert len(fakes.environments.list_page_sizes) == before_pages + 1
+
+    # deadline_s also bounds GetServerInfo on the wire for both reap functions.
+    fakes.environments.server_info_timeouts.clear()
+    fakes.environments.server_info_delay_s = 0.5
+    try:
+        for call in (
+            lambda: reap_by_label_async(client, "r-si-to", deadline_s=0.1),
+            lambda: reap_orphans_async(client, alive_runs=["r-live"], deadline_s=0.1),
+        ):
+            t0 = time.monotonic()
+            with pytest.raises(TimeoutError):
+                await call()
+            assert time.monotonic() - t0 < 0.4
+        assert len(fakes.environments.server_info_timeouts) == 2
+        assert all(t is not None and 0 < t <= 0.2 for t in fakes.environments.server_info_timeouts)
+    finally:
+        fakes.environments.server_info_delay_s = 0.0
 
     fakes.environments.list_fail_code = grpc.StatusCode.DEADLINE_EXCEEDED
     with pytest.raises(TimeoutError):
@@ -724,14 +745,20 @@ async def test_fl70_reap_orphans_rejects_unsafe_arguments(fake_stack):
     fakes.environments.environment_store = True
     bad_cases: list[dict[str, Any]] = [
         {}, {"alive_runs": [], "run_id": None}, {"alive_runs": "run-1"}, {"alive_runs": b"run-1"},
-        {"alive_runs": [""]}, {"alive_runs": [123]}, {"alive_runs": ["x" * 257]}, {"alive_runs": ["é" * 129]},
-        {"alive_owners": ["o1"]}, {"run_id": "", "alive_owners": ["o1"]}, {"run_id": "x" * 257, "alive_owners": ["o1"]},
+        {"alive_runs": [""]}, {"alive_runs": [" "]}, {"alive_runs": ["\t"]}, {"alive_runs": [123]},
+        {"alive_runs": ["x" * 257]}, {"alive_runs": ["é" * 129]},
+        {"alive_owners": ["o1"]}, {"run_id": "", "alive_owners": ["o1"]},
+        {"run_id": " ", "alive_owners": ["o1"]}, {"run_id": "\t", "alive_owners": ["o1"]},
+        {"run_id": "x" * 257, "alive_owners": ["o1"]},
         {"run_id": "r1", "alive_owners": []}, {"run_id": "r1", "alive_owners": "owner-1"}, {"run_id": "r1", "alive_owners": b"owner-1"},
         {"run_id": "r1", "alive_owners": [""]}, {"run_id": "r1", "alive_owners": ["x" * 257]},
         {"alive_runs": ["r1"], "run_id": "r1", "alive_owners": ["o1"]}, {"alive_runs": ["r1"], "run_id": "r1"},
         {"alive_runs": ["r1"], "min_age_s": -1.0}, {"alive_runs": ["r1"], "min_age_s": True},
         {"alive_runs": ["r1"], "min_age_s": "60"}, {"alive_runs": ["r1"], "min_age_s": math.nan},
-        {"alive_runs": ["r1"], "min_age_s": math.inf}, {"alive_runs": ["r1"], "delete_timeout_s": 0.0},
+        {"alive_runs": ["r1"], "min_age_s": math.inf}, {"alive_runs": ["r1"], "min_age_s": 1e14},
+        {"alive_runs": ["r1"], "min_age_s": 1e20},
+        {"alive_runs": ["r1"], "min_age_s": timedelta.max.total_seconds()},
+        {"alive_runs": ["r1"], "delete_timeout_s": 0.0},
         {"alive_runs": ["r1"], "deadline_s": -1.0},
     ]
     await _assert_invalid_before_rpc(fakes, reap_orphans_async, reap_orphans, client, bad_cases)
@@ -780,6 +807,20 @@ async def test_fl71_reap_orphans_owner_mode_dry_run_and_unsupported_server(fake_
     real = await reap_orphans_async(client, run_id="r1", alive_owners=["o-live"], _now=lambda: now)
     assert real.ok and real.deleted == ("r1-dead-old",)
     assert {eid for (_, eid) in fakes.environments.environments} == {"r1-live", "r1-dead-young", "r2-dead-old"}
+
+    # Client-side run check in owner mode spares another run even if the server ignores the selector.
+    other_run_env = fakes.environments.environments[("ate-env", "r2-dead-old")]
+    fakes.environments.deleted_call_ids.clear()
+    fakes.environments.list_override_envs = [other_run_env]
+    try:
+        mismatch_rep = await reap_orphans_async(
+            client, run_id="r1", alive_owners=["o-live"], _now=lambda: now
+        )
+        assert mismatch_rep == ReapReport()
+        assert fakes.environments.deleted_call_ids == []
+        assert ("ate-env", "r2-dead-old") in fakes.environments.environments
+    finally:
+        fakes.environments.list_override_envs = None
 
     fakes.environments.environment_store = False
     with pytest.raises(PreflightError) as err:
@@ -868,7 +909,8 @@ async def test_fl73_verify_by_label_validates_and_checks_survivors(fake_stack):
     client, fakes = fake_stack
     fakes.environments.environment_store = True
     bad_cases: list[dict[str, Any]] = [
-        {"run_id": ""}, {"run_id": 1}, {"run_id": "x" * 257}, {"run_id": "r1", "owner": ""},
+        {"run_id": ""}, {"run_id": " "}, {"run_id": "\t"}, {"run_id": 1}, {"run_id": "x" * 257},
+        {"run_id": "r1", "owner": ""},
         {"run_id": "r1", "owner": "x" * 257}, {"run_id": "r1", "settle_s": -0.1}, {"run_id": "r1", "settle_s": True},
         {"run_id": "r1", "settle_s": math.nan}, {"run_id": "r1", "poll_s": 0.0}, {"run_id": "r1", "poll_s": -1.0},
         {"run_id": "r1", "poll_s": math.inf}, {"run_id": "r1", "poll_s": False},
@@ -895,6 +937,23 @@ async def test_fl73_verify_by_label_validates_and_checks_survivors(fake_stack):
     )
     clean_rep = await verify_by_label_async(client, "r-missing")
     assert clean_rep == TeardownReport(checked=0) and clean_rep.clean
+
+    # Client-side selector filter ignores environments from other runs/owners returned by a non-conforming server.
+    s1_env = fakes.environments.environments[("ate-env", "s1")]
+    s2_env = fakes.environments.environments[("ate-env", "s2")]
+    other_env = fakes.environments.environments[("ate-env", "other-run")]
+    missing_run_env = fakes.environments.seed_env("no-run", labels={FLEET_OWNER_LABEL: "o1"})
+    fakes.environments.list_override_envs = [other_env, s2_env, missing_run_env]
+    try:
+        only_unmatched = await verify_by_label_async(client, "r1", owner="o1")
+        assert only_unmatched == TeardownReport(checked=0) and only_unmatched.clean
+        fakes.environments.list_override_envs = [s1_env, other_env, s2_env, missing_run_env]
+        mixed = await verify_by_label_async(client, "r1", owner="o1")
+        assert mixed == TeardownReport(
+            checked=1, surviving=("s1",), by_status={EnvironmentStatus.RUNNING: 1}
+        )
+    finally:
+        fakes.environments.list_override_envs = None
 
 
 async def test_fl73_verify_by_label_settle_catches_late_appearance():

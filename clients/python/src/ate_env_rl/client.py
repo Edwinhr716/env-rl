@@ -1114,16 +1114,24 @@ class Client:
                 raise map_rpc_error(e) from e
         return [_egress_host_check_from_pb(r) for r in resp.results]
 
-    async def server_info(self) -> ServerInfo:
+    async def server_info(
+        self,
+        *,
+        timeout: float | timedelta | None = None,
+    ) -> ServerInfo:
         """Return the server's implementation, version and optional features.
 
         A server that predates GetServerInfo raises RpcError with code
-        UNIMPLEMENTED.
+        UNIMPLEMENTED. ``timeout`` (seconds or timedelta) bounds the RPC on
+        the wire.
         """
+        rpc_timeout = _grpc_timeout(timeout)
         with self._rpc_span("get_server_info", "GetServerInfo", dict):
             try:
                 resp = await self._environments.GetServerInfo(
-                    env_pb2.GetServerInfoRequest(), metadata=self._auth_metadata()
+                    env_pb2.GetServerInfoRequest(),
+                    metadata=self._auth_metadata(),
+                    timeout=rpc_timeout,
                 )
             except grpc.RpcError as e:
                 raise map_rpc_error(e) from e

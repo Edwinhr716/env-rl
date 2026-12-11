@@ -118,6 +118,8 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         self.egress_wait_delay = 0.0
         self.server_info_calls = 0
         self.server_info_unimplemented = False
+        self.server_info_delay_s = 0.0
+        self.server_info_timeouts: list[float | None] = []
         self.list_page_sizes: list[int] = []
         self.list_selectors: list[dict[str, str]] = []
         self.list_timeouts: list[float | None] = []
@@ -831,6 +833,9 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
 
     async def GetServerInfo(self, request, context):
         self.server_info_calls += 1
+        self.server_info_timeouts.append(context.time_remaining())
+        if self.server_info_delay_s > 0:
+            await asyncio.sleep(self.server_info_delay_s)
         if self.server_info_unimplemented:
             await context.abort(grpc.StatusCode.UNIMPLEMENTED, "GetServerInfo is unimplemented")
         return env_pb2.GetServerInfoResponse(

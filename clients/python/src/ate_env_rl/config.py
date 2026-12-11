@@ -372,6 +372,9 @@ class FleetConfig:
     # claim) reports the same run id on its handles, spans and run report.
     # Set label_environments=True to send ate-env.dev/run-id, ate-env.dev/owner,
     # and custom labels to ate-env-api (requires --environment-store=configmaps).
+    # When owner is None with label_environments=True, each fleet generates a
+    # random owner-<12 hex> id. A child created with os.fork() keeps its
+    # parent fleet's owner and must construct its own fleet instance.
     run_id: str | None = None
     label_environments: bool = False
     owner: str | None = None

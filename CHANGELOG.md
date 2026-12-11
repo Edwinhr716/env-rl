@@ -10,8 +10,9 @@ user needs to know across them.
 - `clients/python`: opt-in `FleetConfig.label_environments` and `owner`,
   `SandboxFleet` and `AsyncSandboxFleet` `run_id` and `owner` properties,
   `reap_by_label`, `reap_orphans`, and `verify_by_label` (sync and async)
-  with `ReapReport`, and `timeout` on `Client.list_environments` and
-  `Client.delete` (`docs/plans/fleet-sdk/reap-by-label.md`, #137).
+  with `ReapReport`, and `timeout` on `Client.server_info`,
+  `Client.list_environments`, and `Client.delete`
+  (`docs/plans/fleet-sdk/reap-by-label.md`, #137).
 - `ate-env manifest --api-authz-policy-file` deploys `ate-env-api` with a
   per-caller authorization policy. It reads a local YAML or JSON file,
   validates it as `ate-env-api` does at start (`CA-7`), fails with no output
