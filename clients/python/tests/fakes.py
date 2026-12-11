@@ -120,10 +120,12 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         self.server_info_unimplemented = False
         self.server_info_delay_s = 0.0
         self.server_info_timeouts: list[float | None] = []
+        self.required_auth_token: str | None = None
         self.list_page_sizes: list[int] = []
         self.list_selectors: list[dict[str, str]] = []
         self.list_timeouts: list[float | None] = []
         self.list_fail_code: grpc.StatusCode | None = None
+        self.list_permission_denied_atespaces: set[str] = set()
         self.list_override_envs: list[env_pb2.Environment] | None = None
         self.last_suspend_request: env_pb2.SuspendEnvironmentRequest | None = None
         # Whether the server runs with the environment store (EM-H: one switch
@@ -185,6 +187,14 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         # before its placement; creates hand the domain's nodes out round-robin.
         self.first_node_creates = 0
 
+    async def _check_auth(self, context) -> None:
+        if self.required_auth_token is None:
+            return
+        want = f"Bearer {self.required_auth_token}"
+        vals = [v for k, v in (context.invocation_metadata() or ()) if k == "authorization"]
+        if vals != [want]:
+            await context.abort(grpc.StatusCode.UNAUTHENTICATED, "bad token")
+
     def seed_env(
         self,
         env_id: str,
@@ -212,6 +222,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         return env
 
     async def CreateEnvironment(self, request, context):
+        await self._check_auth(context)
         self.call_log.append("create")
         self.last_create_request = request
         atespace = request.atespace or "ate-env"
@@ -406,6 +417,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         env.crash_reason = reason
 
     async def GetEnvironment(self, request, context):
+        await self._check_auth(context)
         environment = await self._lookup(request, context)
         return env_pb2.GetEnvironmentResponse(environment=environment)
 
@@ -456,6 +468,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
                 )
 
     async def ListEnvironments(self, request, context):
+        await self._check_auth(context)
         # Mirror ate-env-api: validate page_size, statuses, label_selector,
         # then store check; without label_selector, one page of the atespace
         # in id order with offset token; with label_selector, sorted ID match
@@ -464,6 +477,11 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         self.list_selectors.append(dict(request.label_selector))
         self.list_timeouts.append(context.time_remaining())
         atespace = request.atespace or "ate-env"
+        if atespace in self.list_permission_denied_atespaces:
+            await context.abort(
+                grpc.StatusCode.PERMISSION_DENIED,
+                f"atespace {atespace!r} is not in -list-environments-atespaces",
+            )
         if self.list_fail_code is not None:
             await context.abort(self.list_fail_code, f"injected ListEnvironments failure: {self.list_fail_code.name}")
         if request.page_size < 0:
@@ -552,6 +570,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         return env_pb2.SuspendEnvironmentResponse()
 
     async def DeleteEnvironment(self, request, context):
+        await self._check_auth(context)
         self.deleted_call_ids.append(request.id)
         self.delete_timeouts.append(context.time_remaining())
         self._active_deletes += 1
@@ -832,6 +851,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         yield env_pb2.WarmImageEvent(coverage=coverage)
 
     async def GetServerInfo(self, request, context):
+        await self._check_auth(context)
         self.server_info_calls += 1
         self.server_info_timeouts.append(context.time_remaining())
         if self.server_info_delay_s > 0:
