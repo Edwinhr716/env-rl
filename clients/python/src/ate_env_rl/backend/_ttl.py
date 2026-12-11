@@ -86,6 +86,9 @@ def _safe_cancel_task(task: asyncio.Task[Any]) -> None:
 
 
 def _is_loop_shutting_down(loop: asyncio.AbstractEventLoop) -> bool:
+    # _executor_shutdown_called is a private CPython BaseEventLoop attribute;
+    # alternative event loop implementations without it fall back to the
+    # _INJECTED_CANCEL_RESTART_DELAY_S (50 ms) deferred-restart timer.
     return loop.is_closed() or bool(getattr(loop, "_executor_shutdown_called", False))
 
 
@@ -199,9 +202,11 @@ class _TtlRenewalController:
         self._last_failure_error: str = ""
         self._last_late_warn_at: float | None = None
         self._late_since_warn: int = 0
-        self._fleet_consecutive_failures: int = 0
+        self._fleet_outage_failing_ids: set[str] = set()
         self._fleet_outage_probes: int = 0
         self._fleet_backoff_until: float = 0.0
+        self._last_success_at: float | None = None
+        self._restagger_ids: set[str] = set()
         self._min_pool_teardown_gen: int = 0
         self._min_run_teardown_gen: dict[str, int] = {}
         self._min_evicted_run_teardown_gen: int = 0
@@ -263,29 +268,32 @@ class _TtlRenewalController:
             return self._runner
 
     def _reset_fleet_backoff_on_loop(self) -> None:
-        self._fleet_consecutive_failures = 0
+        self._fleet_outage_failing_ids.clear()
         self._fleet_outage_probes = 0
         self._fleet_backoff_until = 0.0
 
+    def _on_server_reachable_on_loop(self, now: float) -> None:
+        if self._is_fleet_backoff_active():
+            self._restagger_ids.update(self._entries.keys())
+        self._last_success_at = now
+        self._reset_fleet_backoff_on_loop()
+
     def _is_fleet_backoff_active(self) -> bool:
         threshold = min(self._max_inflight, len(self._entries))
-        return (
-            threshold >= 2
-            and len(self._failing_ids) >= threshold
-            and self._fleet_consecutive_failures >= threshold
-        )
+        return threshold >= 2 and len(self._fleet_outage_failing_ids) >= threshold
 
-    def _pick_outage_probe_on_loop(self) -> _RenewalEntry | None:
+    def _pick_outage_probe_on_loop(self, now: float) -> _RenewalEntry | None:
         """Select one ready entry to probe while fleet outage backoff is active.
 
         Prefers entries with the fewest consecutive failures (breaking ties by
-        earliest expiration deadline, next due time, and actor id) so permanently
-        broken actors cannot monopolize the single probe slot and starve healthy
+        still-live entries ahead of already-expired ones, then earliest
+        expiration deadline, next due time, and actor id) so permanently broken
+        actors cannot monopolize the single probe slot and starve healthy
         environments after a transient outage.
         """
         valid: list[tuple[float, float, str, int]] = []
         best_idx = -1
-        best_key: tuple[int, float, float, str] | None = None
+        best_key: tuple[int, bool, float, float, str] | None = None
         best_entry: _RenewalEntry | None = None
         for item in self._ready_heap:
             deadline, due_at, aid, gen = item
@@ -294,7 +302,7 @@ class _TtlRenewalController:
                 continue
             idx = len(valid)
             valid.append(item)
-            key = (entry.consecutive_failures, deadline, due_at, aid)
+            key = (entry.consecutive_failures, deadline <= now, deadline, due_at, aid)
             if best_key is None or key < best_key:
                 best_key = key
                 best_idx = idx
@@ -463,7 +471,7 @@ class _TtlRenewalController:
                 if not (fleet_backoff_active and now < self._fleet_backoff_until):
                     if fleet_backoff_active:
                         if len(inflight) < effective_max_inflight:
-                            entry = self._pick_outage_probe_on_loop()
+                            entry = self._pick_outage_probe_on_loop(now)
                             if entry is not None:
                                 entry.in_flight = True
                                 t = loop.create_task(
@@ -567,6 +575,8 @@ class _TtlRenewalController:
                 )
                 self._entries.pop(entry.actor_id, None)
                 self._failing_ids.discard(entry.actor_id)
+                self._fleet_outage_failing_ids.discard(entry.actor_id)
+                self._restagger_ids.discard(entry.actor_id)
                 self._reset_failure_log_if_clear()
                 return
             start_time = self._clock()
@@ -583,9 +593,10 @@ class _TtlRenewalController:
             except NotFoundError:
                 if self._entries.get(entry.actor_id) is not entry:
                     return
-                self._reset_fleet_backoff_on_loop()
+                self._on_server_reachable_on_loop(self._clock())
                 self._entries.pop(entry.actor_id, None)
                 self._failing_ids.discard(entry.actor_id)
+                self._restagger_ids.discard(entry.actor_id)
                 self._reset_failure_log_if_clear()
                 self._log_lost_env(entry.actor_id, entry.state)
                 self._safe_observe("ttl_lost", entry.state)
@@ -618,7 +629,12 @@ class _TtlRenewalController:
                     err_text,
                 )
                 self._failing_ids.add(entry.actor_id)
-                self._fleet_consecutive_failures += 1
+                no_recent_success = (
+                    self._last_success_at is None
+                    or (end_time - self._last_success_at) > threshold
+                )
+                if entry.consecutive_failures == 1 or no_recent_success:
+                    self._fleet_outage_failing_ids.add(entry.actor_id)
                 if self._is_fleet_backoff_active() and end_time >= self._fleet_backoff_until:
                     self._fleet_outage_probes += 1
                     fleet_base = min(
@@ -654,11 +670,16 @@ class _TtlRenewalController:
             end_time = self._clock()
             elapsed = end_time - entry.last_renewed_at
             is_late = (started_late or elapsed > threshold) and not entry.late_recorded
+            self._on_server_reachable_on_loop(end_time)
             entry.last_renewed_at = start_time
-            entry.next_due_at = max(end_time, start_time + entry.ttl_s / 3.0)
+            if entry.actor_id in self._restagger_ids:
+                self._restagger_ids.discard(entry.actor_id)
+                next_delay = entry.ttl_s / 6.0 + self._rng.random() * (entry.ttl_s / 6.0)
+            else:
+                next_delay = entry.ttl_s / 3.0
+            entry.next_due_at = max(end_time, start_time + next_delay)
             entry.consecutive_failures = 0
             self._consecutive_task_crashes = 0
-            self._reset_fleet_backoff_on_loop()
             entry.late_recorded = False
             if entry.actor_id in self._failing_ids:
                 self._failing_ids.discard(entry.actor_id)
@@ -903,6 +924,8 @@ class _TtlRenewalController:
             run_id=run_id if state == "held" else None,
         )
         self._entries[actor_id] = entry
+        self._fleet_outage_failing_ids.discard(actor_id)
+        self._restagger_ids.discard(actor_id)
         self._schedule_entry_on_loop(entry)
         self._ensure_task_on_loop()
         self._wake_on_loop()
@@ -1010,6 +1033,8 @@ class _TtlRenewalController:
     ) -> _RenewalEntry | None:
         entry = self._entries.pop(actor_id, None)
         self._failing_ids.discard(actor_id)
+        self._fleet_outage_failing_ids.discard(actor_id)
+        self._restagger_ids.discard(actor_id)
         self._reset_failure_log_if_clear()
         if cancel_if_empty:
             self._cancel_task_if_empty_on_loop()
@@ -1159,6 +1184,8 @@ class _TtlRenewalController:
         if entry is None:
             return
         self._failing_ids.discard(actor_id)
+        self._fleet_outage_failing_ids.discard(actor_id)
+        self._restagger_ids.discard(actor_id)
         self._reset_failure_log_if_clear()
         self._log_lost_env(actor_id, "pooled")
         self._safe_observe("ttl_lost", "pooled")
@@ -1186,6 +1213,8 @@ class _TtlRenewalController:
         for actor_id in actor_ids:
             self._entries.pop(actor_id, None)
             self._failing_ids.discard(actor_id)
+            self._fleet_outage_failing_ids.discard(actor_id)
+            self._restagger_ids.discard(actor_id)
         self._reset_failure_log_if_clear()
         task = self._cancel_task_if_empty_on_loop()
         if task is not None:
@@ -1199,6 +1228,8 @@ class _TtlRenewalController:
         for actor_id in actor_ids:
             self._entries.pop(actor_id, None)
             self._failing_ids.discard(actor_id)
+            self._fleet_outage_failing_ids.discard(actor_id)
+            self._restagger_ids.discard(actor_id)
         self._reset_failure_log_if_clear()
         if not self._entries:
             self._cancel_task_if_empty_on_loop()
@@ -1290,6 +1321,8 @@ class _TtlRenewalController:
         self._due_heap.clear()
         self._ready_heap.clear()
         self._failing_ids.clear()
+        self._restagger_ids.clear()
+        self._last_success_at = None
         self._reset_failure_log_if_clear()
         self._last_late_warn_at = None
         self._late_since_warn = 0
