@@ -151,6 +151,9 @@ _GUEST_FS_INTERNAL_RE = re.compile(
 # Only cmd.Start() ("starting process: ...") is a caller command-start failure; the
 # other Tracker.Start errors (log creation, PTY allocation, stdin pipe) are guest
 # OS/resource faults and map through guest_infra_error to SandboxUnavailableError.
+# Known limit (shared with integrations/uni-agent): cmd.Start() resource errors such
+# as EAGAIN ("starting process: fork/exec ...: resource temporarily unavailable")
+# carry the same prefix and also map to CommandStartError.
 _GUEST_PROCESS_START_INTERNAL_RE = re.compile(r"^starting process: ")
 # Minimum interval between best-effort env.info() polls during _wait_ready.
 _STATE_CHECK_INTERVAL = 5.0

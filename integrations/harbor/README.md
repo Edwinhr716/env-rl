@@ -326,21 +326,34 @@ The provider maps client and transport failures on `start`, `exec`, `upload_file
 `upload_dir`, `download_file`, and `download_dir` to concrete `ate_env_rl`
 infrastructure error subclasses:
 
-| Error class | `retryable` | When it is raised |
+| Error class | `ate_env_rl` `retryable` | When it is raised |
 | --- | --- | --- |
 | `SandboxStartError` | `true` | The environment crashed (`reason == "crashed"` from `ate-env-start-failure: crashed` or control-plane state `CRASHED`) or failed to start. `exec` sends one call with zero retries on `SandboxStartError(reason="crashed")`. |
-| `SandboxUnavailableError` | `true` | The environment or actor is missing (`NOT_FOUND` naming the environment or actor), being deleted (`DELETING`), or unreachable (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `INTERNAL`, `ABORTED`). |
-| `SandboxProtocolError` | `false` | The server rejected the request (`InvalidArgumentError`, `PermissionDeniedError` including guest filesystem permission errors, non-exit `FailedPreconditionError`, or another non-retryable gRPC status). |
+| `SandboxUnavailableError` | `true` | The environment or actor is missing (`NOT_FOUND` naming the environment or actor), being deleted (`DELETING`), or unreachable (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `INTERNAL`, `ABORTED`; during `start` create, also `UNKNOWN` and `CANCELLED`). |
+| `SandboxProtocolError` | `false` | After create (during readiness wait, `exec`, and file operations), the server rejected the request (`InvalidArgumentError`, `PermissionDeniedError` including guest filesystem permission errors, non-exit `FailedPreconditionError`, or another non-retryable gRPC status such as `UNAUTHENTICATED` or `RESOURCE_EXHAUSTED`). |
 | `CommandStartError` | `false` | A command or file call returned a `NotFoundError` that neither names the environment/actor nor matches the guest missing-file format (for example, `process "<id>" not found`), or a command call returned a guest process-start `INTERNAL` error (`starting process: ...`, such as a missing working directory or executable). |
+
+Harbor does not read `ate_env_rl`'s `retryable` attribute. Harbor classifies exceptions by class
+name alone, and retries all four classes above when `max_retries` is greater than zero unless
+overridden.
+
+Other `start` and `stop` infrastructure outcomes:
+
+- A readiness deadline (`create_timeout_sec`) in `start` while the actor control-plane state is
+  `RUNNING` keeps raising `TimeoutError`.
+- On `client.create` inside `start`, non-retryable API refusals (`FailedPreconditionError`,
+  `PermissionDeniedError`, `InvalidArgumentError`, and non-retryable `RpcError` such as
+  `UNAUTHENTICATED` and `RESOURCE_EXHAUSTED`) stay raw rather than mapping to
+  `SandboxProtocolError`.
+- Direct callers of `stop(delete=False)` ignore `FailedPreconditionError` from `suspend` only
+  after confirming the environment is `CRASHED`, `DELETING`, or `NotFound`.
 
 Non-infrastructure outcomes stay unchanged:
 
 - In-guest command failures and timeouts (`return_code` 137) still return `ExecResult`.
-- Missing-file errors from the guest (`file "<path>" not found`) stay `NotFoundError`, even when the path contains `actor` or `environment` (such as `/testbed/factory.py`).
+- Missing-file errors from the guest (`file "<path>" not found`) stay `NotFoundError`, even when the path contains `actor` or `environment` (such as `/testbed/factory.py`). Harbor's built-in error policy table already includes `NotFoundError` and `PermissionDeniedError` (for model providers: no grading, invalid reward, and no retry on 0.25 and 0.26), so a raw client error with either class name inherits that built-in policy if it escapes to the trial runner.
 - Guest filesystem `INTERNAL` errors from `ReadFile` and `WriteFile` (such as a read-only filesystem or opening a directory) stay `RpcError` instead of mapping to `SandboxUnavailableError`.
 - `ProcessExitedError` stays excluded from lost-sandbox mapping.
-- A readiness deadline in `start` while the actor control-plane state is `RUNNING` still raises `TimeoutError`.
-- Direct callers of `stop(delete=False)` ignore `FailedPreconditionError` from `suspend` only after confirming the environment is `CRASHED`, `DELETING`, or `NotFound`.
 
 ### Trial grading on Harbor 0.25 and 0.26
 
@@ -362,9 +375,25 @@ override_error_policy:
     has_valid_reward: false
 ```
 
-If you also want per-call infrastructure failures (`SandboxProtocolError` or `CommandStartError`)
-left ungraded on Harbor 0.26, add those classes alongside `SandboxStartError` and
-`SandboxUnavailableError`.
+To also prevent retries and grading on per-call contract or command-start failures on Harbor 0.26,
+add `SandboxProtocolError` and `CommandStartError` with `should_retry: false`:
+
+```yaml
+override_error_policy:
+  SandboxProtocolError:
+    should_retry: false
+    should_grade: false
+    has_valid_reward: false
+  CommandStartError:
+    should_retry: false
+    should_grade: false
+    has_valid_reward: false
+```
+
+`TimeoutError` (from `start`'s `create_timeout_sec` deadline) and raw create errors (`RpcError`,
+`FailedPreconditionError`, `InvalidArgumentError`) are also unknown names in Harbor 0.26; add
+them to `override_error_policy` as well if you want trials that fail during `start` left ungraded
+(with `should_retry: false` on non-retryable create errors).
 
 ## Limits
 
