@@ -1016,66 +1016,200 @@ def _run_cli_proc(
     return subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
 
 
-async def test_fl75_cli_reap_and_dry_run_exit_codes(fake_stack, monkeypatch, capsys):
+async def test_fl75_cli_reap_and_dry_run_exit_codes(fake_stack, tmp_path, monkeypatch, capsys):
     eps = [ep for ep in importlib.metadata.entry_points(group="console_scripts") if ep.name == "ate-env-fleet"]
     assert len(eps) == 1 and eps[0].value == "ate_env_rl.cli:main"
 
     client, fakes = fake_stack
     fakes.environments.environment_store = True
     monkeypatch.setenv("ATE_ENV_API_TARGET", client.endpoint)
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", raising=False)
     fakes.environments.seed_env("c1", labels={FLEET_RUN_ID_LABEL: "cli-r1", FLEET_OWNER_LABEL: "o1"})
     fakes.environments.seed_env("c2", labels={FLEET_RUN_ID_LABEL: "cli-r1", FLEET_OWNER_LABEL: "o2"})
+    fakes.environments.seed_env("c3", labels={FLEET_RUN_ID_LABEL: "cli-r1", FLEET_OWNER_LABEL: "o3"})
+    fakes.environments.seed_env("alt-1", atespace="team-alt", labels={FLEET_RUN_ID_LABEL: "cli-r1", FLEET_OWNER_LABEL: "o1"})
 
     proc_txt = await asyncio.to_thread(_run_cli_proc, ["reap", "--run-id", "cli-r1", "--dry-run"], env_extra={"ATE_ENV_API_TARGET": client.endpoint})
-    assert proc_txt.returncode == 0 and "dry-run matched=2" in proc_txt.stdout
-    assert "c1" in proc_txt.stdout and "c2" in proc_txt.stdout and len(fakes.environments.environments) == 2
+    assert proc_txt.returncode == 0 and "dry-run matched=3" in proc_txt.stdout
+    assert "c1" in proc_txt.stdout and "c2" in proc_txt.stdout and "c3" in proc_txt.stdout
+    assert "atespace=ate-env" in proc_txt.stderr and "run_id=cli-r1" in proc_txt.stderr
+    assert len(fakes.environments.environments) == 4
 
     proc = await asyncio.to_thread(_run_cli_proc, ["reap", "--run-id", "cli-r1", "--dry-run", "--json"], env_extra={"ATE_ENV_API_TARGET": client.endpoint})
     payload = json.loads(proc.stdout)
-    assert proc.returncode == 0 and payload["matched"] == ["c1", "c2"] and payload["dry_run"] is True and payload["ok"] is True
+    assert proc.returncode == 0 and proc.stderr == ""
+    assert payload["atespace"] == "ate-env" and payload["run_id"] == "cli-r1" and payload["owner"] is None
+    assert payload["matched"] == ["c1", "c2", "c3"] and payload["dry_run"] is True and payload["ok"] is True
 
-    fakes.environments.delete_fail.add("c2")
+    # --owner scopes reap while sibling owners stay untouched.
+    rc_owner = await asyncio.to_thread(cli_main, ["reap", "--run-id", "cli-r1", "--owner", "o2"])
+    out_owner = capsys.readouterr()
+    assert rc_owner == 0
+    assert "matched=1 deleted=1" in out_owner.out and "  c2" in out_owner.out
+    assert "atespace=ate-env" in out_owner.err and "owner=o2" in out_owner.err
+    assert ("ate-env", "c1") in fakes.environments.environments
+    assert ("ate-env", "c3") in fakes.environments.environments
+    assert ("ate-env", "c2") not in fakes.environments.environments
+
+    # --atespace scopes reap to team-alt without touching ate-env.
+    rc_alt = await asyncio.to_thread(cli_main, ["reap", "--atespace", "team-alt", "--run-id", "cli-r1", "--json"])
+    alt_out = json.loads(capsys.readouterr().out)
+    assert rc_alt == 0 and alt_out["atespace"] == "team-alt" and alt_out["deleted"] == ["alt-1"]
+    assert ("team-alt", "alt-1") not in fakes.environments.environments
+    assert ("ate-env", "c1") in fakes.environments.environments
+
+    # Failed deletes exit 1 and print failed ids on stderr and deleted ids on stdout in text mode.
+    fakes.environments.delete_fail.add("c3")
+    rc_fail_txt = await asyncio.to_thread(cli_main, ["reap", "--run-id", "cli-r1"])
+    fail_txt = capsys.readouterr()
+    assert rc_fail_txt == 1
+    assert "matched=2 deleted=1 already_gone=0 failed=1" in fail_txt.out and "  c1" in fail_txt.out
+    assert "failed c3:" in fail_txt.err
+
+    # JSON mode reports failed delete and exit 1.
     rc_fail = await asyncio.to_thread(cli_main, ["reap", "--run-id", "cli-r1", "--json"])
     out_fail = json.loads(capsys.readouterr().out)
-    assert rc_fail == 1 and out_fail["deleted"] == ["c1"] and "c2" in out_fail["failed"] and not out_fail["ok"]
-
+    assert rc_fail == 1 and "c3" in out_fail["failed"] and not out_fail["ok"]
     fakes.environments.delete_fail.clear()
-    rc_ok = await asyncio.to_thread(cli_main, ["reap", "--run-id", "cli-r1", "--owner", "o2", "--json"])
-    assert rc_ok == 0 and json.loads(capsys.readouterr().out)["deleted"] == ["c2"]
 
-    assert await asyncio.to_thread(cli_main, ["reap", "--run-id", ""]) == 2
-    assert await asyncio.to_thread(cli_main, ["reap", "--run-id", "cli-r1", "--concurrency", "2"]) == 2
+    # --auth-token-file is forwarded by reap.
+    tok_file = tmp_path / "reap-tok"
+    tok_file.write_text("tok-reap\n", encoding="utf-8")
+    fakes.environments.required_auth_token = "tok-reap"
+    assert await asyncio.to_thread(cli_main, ["reap", "--run-id", "cli-r1"]) == 2
     capsys.readouterr()
+    assert await asyncio.to_thread(cli_main, ["reap", "--auth-token-file", str(tok_file), "--run-id", "cli-r1", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["deleted"] == ["c3"]
+    fakes.environments.required_auth_token = None
+
+    # Exact flag names (allow_abbrev=False), whitespace atespace, and invalid flags fail with 0 RPCs.
+    before_list = len(fakes.environments.list_page_sizes)
+    for bad_args in (
+        ["reap", "--run-id", ""],
+        ["reap", "--run-id", "cli-r1", "--atespace", "  "],
+        ["reap", "--run-id", "cli-r1", "--concurrency", "2"],
+        ["reap", "--run", "cli-r1"],
+        ["reap", "--run-id", "cli-r1", "--o", "o1"],
+        ["reap", "--run-id", "cli-r1", "--d"],
+        ["reap", "--run-id", "cli-r1", "--auth-token", "secret-val"],
+        ["reap", "--run-id", "cli-r1", "--deadline-s", "0"],
+    ):
+        assert await asyncio.to_thread(cli_main, bad_args) == 2
+        err_out = capsys.readouterr().err
+        if "--auth-token" in bad_args:
+            assert "unrecognized arguments" in err_out
+            assert "reading --auth-token-file" not in err_out
+    assert len(fakes.environments.list_page_sizes) == before_list
+
+    # --deadline-s bounds unresponsive server calls on reap.
+    fakes.environments.server_info_delay_s = 0.5
+    try:
+        t0 = time.monotonic()
+        assert await asyncio.to_thread(cli_main, ["reap", "--run-id", "cli-r1", "--deadline-s", "0.1"]) == 2
+        assert time.monotonic() - t0 < 0.4
+        capsys.readouterr()
+    finally:
+        fakes.environments.server_info_delay_s = 0.0
+
+    # KeyboardInterrupt prints guidance to run verify and exits 130.
+    async def _raise_kb(*_a, **_kw):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("ate_env_rl.cli._reap_async", _raise_kb)
+    assert await asyncio.to_thread(cli_main, ["reap", "--run-id", "cli-r1"]) == 130
+    assert "verify" in capsys.readouterr().err
+    monkeypatch.undo()
+    monkeypatch.setenv("ATE_ENV_API_TARGET", client.endpoint)
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", raising=False)
+
     fakes.environments.environment_store = False
     assert await asyncio.to_thread(cli_main, ["reap", "--run-id", "cli-r1"]) == 2
     assert "--environment-store=configmaps" in capsys.readouterr().err
 
 
-async def test_fl75_cli_reap_orphans_guards_and_failures(fake_stack, monkeypatch, capsys):
+async def test_fl75_cli_reap_orphans_guards_and_failures(fake_stack, tmp_path, monkeypatch, capsys):
     client, fakes = fake_stack
     fakes.environments.environment_store = True
     monkeypatch.setenv("ATE_ENV_API_TARGET", client.endpoint)
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", raising=False)
     now = datetime.now(timezone.utc)
     fakes.environments.seed_env("dead-old", labels={FLEET_RUN_ID_LABEL: "dead", FLEET_OWNER_LABEL: "o1"}, create_time=now - timedelta(seconds=120))
     fakes.environments.seed_env("dead-young", labels={FLEET_RUN_ID_LABEL: "dead", FLEET_OWNER_LABEL: "o1"}, create_time=now - timedelta(seconds=10))
     fakes.environments.seed_env("live-old", labels={FLEET_RUN_ID_LABEL: "live", FLEET_OWNER_LABEL: "o1"}, create_time=now - timedelta(seconds=120))
+    fakes.environments.seed_env("live-b-old", labels={FLEET_RUN_ID_LABEL: "live-b", FLEET_OWNER_LABEL: "o1"}, create_time=now - timedelta(seconds=120))
+    fakes.environments.seed_env("alt-dead", atespace="team-alt", labels={FLEET_RUN_ID_LABEL: "dead", FLEET_OWNER_LABEL: "o1"}, create_time=now - timedelta(seconds=120))
 
-    assert await asyncio.to_thread(cli_main, ["reap-orphans", "--alive-run", "live", "--dry-run"]) == 0
-    dry_txt = capsys.readouterr().out
-    assert "dry-run matched=1" in dry_txt and "dead-old" in dry_txt
+    # Comma-separated --alive-run and --alive-owner, non-DNS-1123 --alive-run, and flag prefixes fail with 0 deletes.
+    bad_proc = await asyncio.to_thread(
+        _run_cli_proc,
+        ["reap-orphans", "--alive-run", "live,live-b"],
+        env_extra={"ATE_ENV_API_TARGET": client.endpoint},
+    )
+    assert bad_proc.returncode == 2
+    assert "--alive-run" in bad_proc.stderr
+    assert fakes.environments.deleted_call_ids == []
 
-    assert await asyncio.to_thread(cli_main, ["reap-orphans", "--alive-run", "live", "--dry-run", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out)["matched"] == ["dead-old"]
+    for bad_args in (
+        ["reap-orphans"],
+        ["reap-orphans", "--alive-run", "live,"],
+        ["reap-orphans", "--alive-run", "LIVE"],
+        ["reap-orphans", "--run-id", "dead", "--alive-owner", "o1,o2"],
+        ["reap-orphans", "--run-id", "dead", "--alive-owner", "o1 o2"],
+        ["reap-orphans", "--alive-run", "live", "--atespace", "  "],
+        ["reap-orphans", "--alive-run", "live", "--min", "0"],
+        ["reap-orphans", "--alive-run", "live", "--min-age", "0"],
+    ):
+        assert await asyncio.to_thread(cli_main, bad_args) == 2
+        capsys.readouterr()
+    assert fakes.environments.deleted_call_ids == []
+
+    # Unmatched alive value prints a warning on stderr even in dry-run.
+    assert await asyncio.to_thread(cli_main, ["reap-orphans", "--alive-run", "nosuchrun", "--dry-run"]) == 0
+    warn_cap = capsys.readouterr()
+    assert "warning: --alive-run matched no listed environments: nosuchrun" in warn_cap.err
+
+    assert await asyncio.to_thread(cli_main, ["reap-orphans", "--alive-run", "live", "--alive-run", "live-b", "--dry-run"]) == 0
+    dry_cap = capsys.readouterr()
+    assert "dry-run matched=1" in dry_cap.out and "dead-old" in dry_cap.out
+    assert "atespace=ate-env" in dry_cap.err and "alive_runs=live,live-b" in dry_cap.err
+    assert "warning:" not in dry_cap.err
+
+    assert await asyncio.to_thread(cli_main, ["reap-orphans", "--alive-run", "live", "--alive-run", "live-b", "--dry-run", "--json"]) == 0
+    dry_json_cap = capsys.readouterr()
+    assert dry_json_cap.err == ""
+    dry_json = json.loads(dry_json_cap.out)
+    assert dry_json["atespace"] == "ate-env" and dry_json["alive_runs"] == ["live", "live-b"] and dry_json["matched"] == ["dead-old"]
+
+    # --atespace scopes reap-orphans to team-alt without touching ate-env.
+    assert await asyncio.to_thread(cli_main, ["reap-orphans", "--atespace", "team-alt", "--alive-run", "live"]) == 0
+    alt_orphan_cap = capsys.readouterr()
+    assert "matched=1 deleted=1" in alt_orphan_cap.out and "  alt-dead" in alt_orphan_cap.out
+    assert ("team-alt", "alt-dead") not in fakes.environments.environments
+    assert ("ate-env", "dead-old") in fakes.environments.environments
 
     fakes.environments.delete_fail.add("dead-old")
-    assert await asyncio.to_thread(cli_main, ["reap-orphans", "--alive-run", "live", "--json"]) == 1
+    assert await asyncio.to_thread(cli_main, ["reap-orphans", "--alive-run", "live", "--alive-run", "live-b", "--json"]) == 1
     assert "dead-old" in json.loads(capsys.readouterr().out)["failed"]
 
+    # --auth-token-file is forwarded by reap-orphans.
     fakes.environments.delete_fail.clear()
-    assert await asyncio.to_thread(cli_main, ["reap-orphans", "--run-id", "dead", "--alive-owner", "o-other", "--min-age-s", "0", "--json"]) == 0
-    assert set(json.loads(capsys.readouterr().out)["deleted"]) == {"dead-old", "dead-young"}
-    assert await asyncio.to_thread(cli_main, ["reap-orphans"]) == 2
+    tok_file = tmp_path / "orphans-tok"
+    tok_file.write_text("tok-orphans\n", encoding="utf-8")
+    fakes.environments.required_auth_token = "tok-orphans"
+    assert await asyncio.to_thread(cli_main, ["reap-orphans", "--run-id", "dead", "--alive-owner", "o-other", "--min-age-s", "0"]) == 2
     capsys.readouterr()
+    assert await asyncio.to_thread(
+        cli_main,
+        ["reap-orphans", "--auth-token-file", str(tok_file), "--run-id", "dead", "--alive-owner", "o-other", "--min-age-s", "0", "--json"],
+    ) == 0
+    cap_own = capsys.readouterr()
+    assert set(json.loads(cap_own.out)["deleted"]) == {"dead-old", "dead-young"}
+    assert "warning: --alive-owner matched no listed environments in run dead: o-other" in cap_own.err
+    assert ("ate-env", "live-old") in fakes.environments.environments
+    assert ("ate-env", "live-b-old") in fakes.environments.environments
 
 
 async def test_fl75_cli_verify_and_auth_env(fake_stack, tmp_path, monkeypatch, capsys):
@@ -1083,34 +1217,100 @@ async def test_fl75_cli_verify_and_auth_env(fake_stack, tmp_path, monkeypatch, c
     fakes.environments.environment_store = True
     fakes.environments.required_auth_token = "tok-secret"
     endpoint = client.endpoint
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", raising=False)
 
     assert await asyncio.to_thread(cli_main, ["--endpoint", endpoint, "verify", "--run-id", "r1"]) == 2
     capsys.readouterr()
 
     monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "tok-secret")
     assert await asyncio.to_thread(cli_main, ["verify", "--endpoint", endpoint, "--run-id", "r1", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out) == {"checked": 0, "surviving": [], "by_status": {}, "clean": True}
+    assert json.loads(capsys.readouterr().out) == {
+        "atespace": "ate-env",
+        "run_id": "r1",
+        "owner": None,
+        "checked": 0,
+        "surviving": [],
+        "by_status": {},
+        "clean": True,
+    }
     assert await asyncio.to_thread(cli_main, ["verify", "--endpoint", endpoint, "--run-id", "r1"]) == 0
     assert "clean: 0 surviving environments" in capsys.readouterr().out
 
-    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "wrong-token")
+    # --settle-s is forwarded by verify (reads at least twice when > 0 on empty run).
+    before_lists = len(fakes.environments.list_page_sizes)
+    assert await asyncio.to_thread(cli_main, ["verify", "--endpoint", endpoint, "--run-id", "r1", "--settle-s", "0.1"]) == 0
+    assert len(fakes.environments.list_page_sizes) >= before_lists + 2
+    capsys.readouterr()
+
+    # SUBSTRATE_ENV_AUTH_TOKEN and SUBSTRATE_ENV_AUTH_TOKEN_FILE together fail with exit 2 and 0 RPCs.
     tok_file = tmp_path / "token"
     tok_file.write_text("  tok-secret\n", encoding="utf-8")
+    before_si = fakes.environments.server_info_calls
+    both_env = await asyncio.to_thread(
+        _run_cli_proc,
+        ["verify", "--endpoint", endpoint, "--run-id", "r1"],
+        module=True,
+        env_extra={
+            "SUBSTRATE_ENV_AUTH_TOKEN": "tok-secret",
+            "SUBSTRATE_ENV_AUTH_TOKEN_FILE": str(tok_file),
+        },
+    )
+    assert both_env.returncode == 2
+    assert "SUBSTRATE_ENV_AUTH_TOKEN" in both_env.stderr and "SUBSTRATE_ENV_AUTH_TOKEN_FILE" in both_env.stderr
+    assert fakes.environments.server_info_calls == before_si
+
+    # SUBSTRATE_ENV_AUTH_TOKEN_FILE works on CLI when SUBSTRATE_ENV_AUTH_TOKEN is unset.
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN", raising=False)
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(tok_file))
+    assert await asyncio.to_thread(cli_main, ["verify", "--endpoint", endpoint, "--run-id", "r1"]) == 0
+    capsys.readouterr()
+
+    # Explicit --auth-token-file overrides both SUBSTRATE_ENV_AUTH_TOKEN and SUBSTRATE_ENV_AUTH_TOKEN_FILE.
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "wrong-token")
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", str(tmp_path / "missing-env-tok"))
     fakes.environments.seed_env("surv-1", labels={FLEET_RUN_ID_LABEL: "r1", FLEET_OWNER_LABEL: "o1"})
+    fakes.environments.seed_env("surv-2", labels={FLEET_RUN_ID_LABEL: "r1", FLEET_OWNER_LABEL: "o2"})
 
     proc = await asyncio.to_thread(
         _run_cli_proc,
         ["verify", "--endpoint", endpoint, "--auth-token-file", str(tok_file), "--run-id", "r1", "--settle-s", "0.0", "--json"],
     )
     assert proc.returncode == 1
-    assert json.loads(proc.stdout) == {"checked": 1, "surviving": ["surv-1"], "by_status": {"RUNNING": 1}, "clean": False}
+    assert json.loads(proc.stdout) == {
+        "atespace": "ate-env",
+        "run_id": "r1",
+        "owner": None,
+        "checked": 2,
+        "surviving": ["surv-1", "surv-2"],
+        "by_status": {"RUNNING": 2},
+        "clean": False,
+    }
 
+    # --owner and --atespace scope verify.
+    proc_own = await asyncio.to_thread(
+        _run_cli_proc,
+        ["verify", "--endpoint", endpoint, "--auth-token-file", str(tok_file), "--run-id", "r1", "--owner", "o2", "--json"],
+    )
+    assert proc_own.returncode == 1
+    assert json.loads(proc_own.stdout)["surviving"] == ["surv-2"]
+    assert json.loads(proc_own.stdout)["owner"] == "o2"
+
+    proc_alt = await asyncio.to_thread(
+        _run_cli_proc,
+        ["verify", "--endpoint", endpoint, "--auth-token-file", str(tok_file), "--atespace", "team-alt", "--run-id", "r1", "--json"],
+    )
+    assert proc_alt.returncode == 0
+    assert json.loads(proc_alt.stdout)["clean"] is True and json.loads(proc_alt.stdout)["atespace"] == "team-alt"
+
+    # verify text mode prints one surviving id per line.
     m_ok = await asyncio.to_thread(
         _run_cli_proc,
         ["verify", "--endpoint", endpoint, "--auth-token-file", str(tok_file), "--run-id", "r1"],
         module=True,
     )
-    assert m_ok.returncode == 1 and "surviving=1" in m_ok.stdout and "surv-1" in m_ok.stdout
+    assert m_ok.returncode == 1
+    assert m_ok.stdout.splitlines() == ["surviving=2 (RUNNING=2)", "  surv-1", "  surv-2"]
 
     empty_file = tmp_path / "empty"
     empty_file.write_text("  \n", encoding="utf-8")
@@ -1137,6 +1337,7 @@ async def test_fl75_cli_verify_and_auth_env(fake_stack, tmp_path, monkeypatch, c
         assert bad_tok in bad_proc.stderr
         assert "tok-a" not in bad_proc.stderr and "tok-b" not in bad_proc.stderr
 
+    monkeypatch.delenv("SUBSTRATE_ENV_AUTH_TOKEN_FILE", raising=False)
     for subcmd in (
         ["verify", "--endpoint", endpoint, "--run-id", "r1"],
         ["reap", "--endpoint", endpoint, "--run-id", "r1", "--dry-run"],
@@ -1148,12 +1349,16 @@ async def test_fl75_cli_verify_and_auth_env(fake_stack, tmp_path, monkeypatch, c
             _run_cli_proc,
             subcmd,
             module=True,
-            env_extra={"SUBSTRATE_ENV_AUTH_TOKEN": "tok-a\ntok-b"},
+            env_extra={"SUBSTRATE_ENV_AUTH_TOKEN": "tok-a\ntok-b", "SUBSTRATE_ENV_AUTH_TOKEN_FILE": ""},
         )
         assert env_bad.returncode == 2
         assert "SUBSTRATE_ENV_AUTH_TOKEN" in env_bad.stderr
         assert "tok-a" not in env_bad.stderr and "tok-b" not in env_bad.stderr
+
+    before_si = fakes.environments.server_info_calls
+    assert await asyncio.to_thread(cli_main, ["verify", "--endpoint", endpoint, "--run-id", "r1", "--atespace", "  "]) == 2
     assert await asyncio.to_thread(cli_main, ["verify", "--endpoint", endpoint, "--run-id", "r1", "--poll-s", "0.1"]) == 2
+    assert fakes.environments.server_info_calls == before_si
     capsys.readouterr()
 
 
@@ -1199,6 +1404,16 @@ async def test_fl76_cli_check_passes_and_names_both_missing_flags(fake_stack, ca
     assert await asyncio.to_thread(cli_main, ["check", "--endpoint", client.endpoint, "--json"]) == 2
     capsys.readouterr()
 
+    fakes.environments.server_info_unimplemented = False
+    fakes.environments.server_info_delay_s = 0.5
+    try:
+        t0 = time.monotonic()
+        assert await asyncio.to_thread(cli_main, ["check", "--endpoint", client.endpoint, "--atespace", "team-a", "--deadline-s", "0.1"]) == 2
+        assert time.monotonic() - t0 < 0.4
+        capsys.readouterr()
+    finally:
+        fakes.environments.server_info_delay_s = 0.0
+
     before_si = fakes.environments.server_info_calls
     before_list = len(fakes.environments.list_page_sizes)
     assert await asyncio.to_thread(cli_main, ["check", "--endpoint", "   ", "--atespace", "team-a"]) == 2
@@ -1215,7 +1430,7 @@ async def test_fl77_cli_runs_groups_fleet_envs_and_ignores_others(fake_stack, ca
     fakes.environments.seed_env("a1", labels={FLEET_RUN_ID_LABEL: "run-a", FLEET_OWNER_LABEL: "own-1"}, create_time=t2)
     fakes.environments.seed_env("a2", labels={FLEET_RUN_ID_LABEL: "run-a", FLEET_OWNER_LABEL: "own-1"}, create_time=t1)
     fakes.environments.seed_env("b1", labels={FLEET_RUN_ID_LABEL: "run-b", FLEET_OWNER_LABEL: "own-2"}, clear_create_time=True)
-    fakes.environments.seed_env("c1", labels={FLEET_RUN_ID_LABEL: "run\tc", FLEET_OWNER_LABEL: "own\r\n3"}, clear_create_time=True)
+    fakes.environments.seed_env("c1", labels={FLEET_RUN_ID_LABEL: "run\tc\\d", FLEET_OWNER_LABEL: "own\r\n3"}, clear_create_time=True)
     fakes.environments.seed_env("plain")
     fakes.environments.seed_env("custom-only", labels={"team": "rl"})
     fakes.environments.seed_env("run-only", labels={FLEET_RUN_ID_LABEL: "run-c"})
@@ -1226,7 +1441,7 @@ async def test_fl77_cli_runs_groups_fleet_envs_and_ignores_others(fake_stack, ca
     assert json.loads(capsys.readouterr().out) == {
         "atespace": "ate-env",
         "runs": [
-            {"run_id": "run\tc", "owner": "own\r\n3", "count": 1, "oldest_create_time": None},
+            {"run_id": "run\tc\\d", "owner": "own\r\n3", "count": 1, "oldest_create_time": None},
             {"run_id": "run-a", "owner": "own-1", "count": 2, "oldest_create_time": t1.isoformat()},
             {"run_id": "run-b", "owner": "own-2", "count": 1, "oldest_create_time": None},
         ],
@@ -1236,7 +1451,7 @@ async def test_fl77_cli_runs_groups_fleet_envs_and_ignores_others(fake_stack, ca
     txt_lines = capsys.readouterr().out.splitlines()
     assert len(txt_lines) == 3
     assert all(len(line.split("\t")) == 4 for line in txt_lines)
-    assert "run\\tc\town\\r\\n3\t1\t-" in txt_lines
+    assert "run\\tc\\\\d\town\\r\\n3\t1\t-" in txt_lines
     assert any(line.startswith("run-a\town-1\t2\t") for line in txt_lines)
     assert "run-b\town-2\t1\t-" in txt_lines
 
