@@ -24,9 +24,9 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Coroutine, Sequence
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, TypeVar
 
 import grpc
 
@@ -58,9 +58,53 @@ from .types import ReapReport, TeardownReport
 
 __all__ = ["main"]
 
+_T = TypeVar("_T")
 
-class _TerminatedBySignal(BaseException):
-    """Raised by the CLI SIGTERM handler to exit cleanly with status 143."""
+
+class _TerminatedBySignal(Exception):
+    """Raised after SIGTERM cancels the CLI coroutine so main exits with 143."""
+
+
+def _run_async(coro: Coroutine[Any, Any, _T]) -> _T:
+    cancelled_by_sigterm = False
+
+    async def _runner() -> _T | None:
+        nonlocal cancelled_by_sigterm
+        loop = asyncio.get_running_loop()
+        task = asyncio.ensure_future(coro)
+        sigterm_received = False
+        prev_sigterm = None
+        installed = False
+
+        def _on_sigterm() -> None:
+            nonlocal sigterm_received
+            sigterm_received = True
+            task.cancel()
+
+        if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
+            prev_sigterm = signal.getsignal(signal.SIGTERM)
+            try:
+                loop.add_signal_handler(signal.SIGTERM, _on_sigterm)
+                installed = True
+            except (NotImplementedError, RuntimeError):
+                installed = False
+        try:
+            return await task
+        except asyncio.CancelledError:
+            if sigterm_received:
+                cancelled_by_sigterm = True
+                return None
+            raise
+        finally:
+            if installed:
+                loop.remove_signal_handler(signal.SIGTERM)
+                if prev_sigterm is not None:
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+
+    result = asyncio.run(_runner())
+    if cancelled_by_sigterm:
+        raise _TerminatedBySignal
+    return result  # type: ignore[return-value]
 
 
 def _validate_target_and_atespace(endpoint: str, atespace: str) -> None:
@@ -375,7 +419,7 @@ async def _verify_async(
         if deadline_s is not None:
             try:
                 return await asyncio.wait_for(coro, timeout=deadline_s)
-            except TimeoutError as e:
+            except (TimeoutError, asyncio.TimeoutError) as e:
                 raise TimeoutError(
                     f"verify exceeded --deadline-s ({deadline_s:g} s)"
                 ) from e
@@ -593,8 +637,14 @@ def _build_parser() -> argparse.ArgumentParser:
         allow_abbrev=False,
         help="Reap environments for a run id (and optional owner).",
     )
-    reap_p.add_argument("--run-id", required=True, help="fleet run id to reap")
-    reap_p.add_argument("--owner", default=None, help="optional fleet owner id to scope reap")
+    reap_p.add_argument(
+        "--run-id", required=True, help="fleet run id (DNS-1123 label) to reap"
+    )
+    reap_p.add_argument(
+        "--owner",
+        default=None,
+        help="optional fleet owner id to scope reap (no commas or whitespace)",
+    )
     reap_p.add_argument("--dry-run", action="store_true", help="list matches without deleting")
     reap_p.add_argument("--json", action="store_true", dest="as_json", help="emit JSON output")
 
@@ -612,7 +662,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="one live run id (DNS-1123 label) to spare; repeat once per id (not comma-separated)",
     )
-    orphans_p.add_argument("--run-id", default=None, help="run id for owner-mode orphan sweep")
+    orphans_p.add_argument(
+        "--run-id",
+        default=None,
+        help="fleet run id (DNS-1123 label) for owner-mode orphan sweep",
+    )
     orphans_p.add_argument(
         "--alive-owner",
         action="append",
@@ -636,8 +690,14 @@ def _build_parser() -> argparse.ArgumentParser:
         allow_abbrev=False,
         help="Verify no environments matching a run id (and optional owner) remain.",
     )
-    verify_p.add_argument("--run-id", required=True, help="fleet run id to verify")
-    verify_p.add_argument("--owner", default=None, help="optional fleet owner id")
+    verify_p.add_argument(
+        "--run-id", required=True, help="fleet run id (DNS-1123 label) to verify"
+    )
+    verify_p.add_argument(
+        "--owner",
+        default=None,
+        help="optional fleet owner id (no commas or whitespace)",
+    )
     verify_p.add_argument(
         "--settle-s", type=float, default=0.0, help="settle window seconds (default: 0.0)"
     )
@@ -678,22 +738,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     auth_token_file = getattr(args, "auth_token_file", None)
     deadline_s = getattr(args, "deadline_s", None)
 
-    prev_sigterm = None
-    installed_sigterm = False
-    if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
-        def _handle_sigterm(_signum: int, _frame: Any) -> None:
-            raise _TerminatedBySignal
-
-        prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
-        installed_sigterm = True
-
     try:
         _validate_target_and_atespace(endpoint, atespace)
         if deadline_s is not None:
             deadline_s = _validate_finite_float("deadline_s", deadline_s)
 
         if args.command == "reap":
-            report = asyncio.run(
+            report = _run_async(
                 _reap_async(
                     endpoint,
                     args.run_id,
@@ -715,7 +766,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0 if report.ok else 1
 
         if args.command == "reap-orphans":
-            report = asyncio.run(
+            report = _run_async(
                 _reap_orphans_async(
                     endpoint,
                     atespace=atespace,
@@ -740,7 +791,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0 if report.ok else 1
 
         if args.command == "verify":
-            vreport = asyncio.run(
+            vreport = _run_async(
                 _verify_async(
                     endpoint,
                     args.run_id,
@@ -761,7 +812,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0 if vreport.clean else 1
 
         if args.command == "check":
-            ok, missing_flags, errors = asyncio.run(
+            ok, missing_flags, errors = _run_async(
                 _check_async(
                     endpoint, atespace, auth_token_file, deadline_s=deadline_s
                 )
@@ -776,7 +827,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0 if ok else 2
 
         if args.command == "runs":
-            rows = asyncio.run(
+            rows = _run_async(
                 _runs_async(
                     endpoint, atespace, auth_token_file, deadline_s=deadline_s
                 )
@@ -806,12 +857,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 143
-    except (ValidationError, PreflightError, EnvError, TimeoutError, ValueError) as e:
+    except (
+        ValidationError,
+        PreflightError,
+        EnvError,
+        TimeoutError,
+        asyncio.TimeoutError,
+        ValueError,
+    ) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
-    finally:
-        if installed_sigterm:
-            signal.signal(signal.SIGTERM, prev_sigterm)
     return 2
 
 
