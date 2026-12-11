@@ -83,7 +83,6 @@ from . import _runtime
 
 if TYPE_CHECKING:
     from openhands.sdk.secret import LookupSecret
-    from openhands.sdk.workspace.models import CommandResult, FileOperationResult
     from openhands.sdk.workspace.repo import CloneResult, RepoSource
 
 logger = get_logger(__name__)
@@ -330,22 +329,17 @@ def _is_json_media_type(media_type: str) -> bool:
 
 
 def _response_detail(resp: httpx.Response) -> str:
-    buf = bytearray()
+    chunk = b""
     try:
-        for chunk in resp.iter_bytes():
-            if not chunk:
-                continue
-            need = _MAX_DETAIL_READ - len(buf)
-            if need <= 0:
-                break
-            buf.extend(chunk[:need])
-            if len(buf) >= _MAX_DETAIL_READ:
+        for part in resp.iter_bytes():
+            if part:
+                chunk = part[:_MAX_DETAIL_READ]
                 break
     except Exception:
         pass
-    if not buf:
+    if not chunk:
         return f"HTTP {resp.status_code}"
-    raw = _redact(buf.decode("utf-8", errors="replace"))
+    raw = _redact(chunk.decode("utf-8", errors="replace"))
     text = _CONTROL_CHARS_RE.sub(" ", raw).strip()[:200]
     return f"HTTP {resp.status_code}: {text}" if text else f"HTTP {resp.status_code}"
 
@@ -445,6 +439,16 @@ class _LostSandboxStream(httpx.SyncByteStream):
         self._inner.close()
 
 
+class _StateRead:
+    """One in-flight control-plane GetEnvironment read shared across callers."""
+
+    __slots__ = ("done", "final")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.final: EnvironmentStatus | str | None = None
+
+
 class _LostSandboxTransport(httpx.BaseTransport):
     """Classifies HTTP responses and transport failures from a lost sandbox."""
 
@@ -453,8 +457,10 @@ class _LostSandboxTransport(httpx.BaseTransport):
         self._workspace_ref = weakref.ref(workspace)
         self._atespace = workspace.atespace
         self._env_id = workspace.env_id
-        # Unsynchronized monotonic timestamp across threads is benign: at worst one extra RPC.
+        self._state_lock = threading.Lock()
         self._last_non_final_check: float | None = None
+        self._final_state: EnvironmentStatus | str | None = None
+        self._in_flight_check: _StateRead | None = None
 
     def close(self) -> None:
         self._inner.close()
@@ -470,6 +476,65 @@ class _LostSandboxTransport(httpx.BaseTransport):
                 resp.stream, self._workspace_ref, self._atespace, self._env_id
             )
         return resp
+
+    def _read_state(
+        self,
+        ws: AteEnvWorkspace,
+        atespace: str,
+        env_id: str,
+        where: str,
+        state_timeout: float,
+    ) -> EnvironmentStatus | str | None:
+        """Read environment state at most once per STATE_CHECK_INTERVAL, sharing
+        one in-flight RPC across concurrent callers and caching terminal states."""
+        leader = False
+        with self._state_lock:
+            if self._final_state is not None:
+                return self._final_state
+            now = time.monotonic()
+            if (
+                self._last_non_final_check is not None
+                and (now - self._last_non_final_check) < STATE_CHECK_INTERVAL
+            ):
+                return None
+            read = self._in_flight_check
+            if read is None:
+                read = _StateRead()
+                self._in_flight_check = read
+                leader = True
+
+        if not leader:
+            if not read.done.wait(timeout=state_timeout):
+                return None
+            return read.final
+
+        final: EnvironmentStatus | str | None = None
+        completed = False
+        try:
+            info = ws._call(
+                ws._ate().get(env_id, atespace=atespace),
+                timeout=state_timeout,
+            )
+            completed = True
+            if info.status in (EnvironmentStatus.CRASHED, EnvironmentStatus.DELETING):
+                final = info.status
+        except NotFoundError:
+            completed = True
+            final = "not_found"
+        except Exception as exc:
+            completed = True
+            logger.debug("state check of %s skipped: %s", where, exc)
+        finally:
+            read.final = final
+            with self._state_lock:
+                if final is not None:
+                    self._final_state = final
+                elif completed:
+                    self._last_non_final_check = time.monotonic()
+                if self._in_flight_check is read:
+                    self._in_flight_check = None
+            read.done.set()
+        return final
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         ws = self._workspace_ref()
@@ -543,13 +608,6 @@ class _LostSandboxTransport(httpx.BaseTransport):
         if not ambiguous or ws is None or env_id is None:
             return self._wrap_response(resp)
 
-        now = time.monotonic()
-        if (
-            self._last_non_final_check is not None
-            and (now - self._last_non_final_check) < STATE_CHECK_INTERVAL
-        ):
-            return self._wrap_response(resp)
-
         timeout_ext = request.extensions.get("timeout")
         req_read = timeout_ext.get("read") if isinstance(timeout_ext, Mapping) else None
         state_timeout = (
@@ -559,11 +617,12 @@ class _LostSandboxTransport(httpx.BaseTransport):
         )
 
         try:
-            info = ws._call(
-                ws._ate().get(env_id, atespace=atespace),
-                timeout=state_timeout,
-            )
-        except NotFoundError:
+            final = self._read_state(ws, atespace, env_id, where, state_timeout)
+        except BaseException:
+            resp.close()
+            raise
+
+        if final == "not_found":
             try:
                 detail = _response_detail(resp)
             finally:
@@ -574,16 +633,9 @@ class _LostSandboxTransport(httpx.BaseTransport):
                 status=f"HTTP {code}",
             )
             ws._record_infra_error(err)
-            raise err from None
-        except Exception as exc:
-            logger.debug("state check of %s skipped: %s", where, exc)
-            self._last_non_final_check = time.monotonic()
-            return self._wrap_response(resp)
-        except BaseException:
-            resp.close()
-            raise
+            raise err
 
-        if info.status == EnvironmentStatus.CRASHED:
+        if final == EnvironmentStatus.CRASHED:
             try:
                 detail = _response_detail(resp)
             finally:
@@ -598,7 +650,7 @@ class _LostSandboxTransport(httpx.BaseTransport):
             ws._record_infra_error(err)
             raise err
 
-        if info.status == EnvironmentStatus.DELETING:
+        if final == EnvironmentStatus.DELETING:
             try:
                 detail = _response_detail(resp)
             finally:
@@ -611,17 +663,15 @@ class _LostSandboxTransport(httpx.BaseTransport):
             ws._record_infra_error(err)
             raise err
 
-        self._last_non_final_check = time.monotonic()
         return self._wrap_response(resp)
 
 
 class _InfraFrame:
     """One active error-propagation scope on a thread's workspace stack."""
 
-    __slots__ = ("propagate", "error")
+    __slots__ = ("error",)
 
-    def __init__(self, propagate: bool) -> None:
-        self.propagate = propagate
+    def __init__(self) -> None:
         self.error: InfrastructureError | None = None
 
 
@@ -913,7 +963,7 @@ class AteEnvWorkspace(RemoteWorkspace):
         stacks = _infra_stacks()
         key = id(self)
         stack = stacks.setdefault(key, [])
-        frame = _InfraFrame(propagate=True)
+        frame = _InfraFrame()
         stack.append(frame)
         raised_exc: BaseException | None = None
         try:
@@ -924,40 +974,12 @@ class AteEnvWorkspace(RemoteWorkspace):
         finally:
             stack.pop()
             err = raised_exc if isinstance(raised_exc, InfrastructureError) else frame.error
-            if err is not None and stack and stack[-1].propagate and stack[-1].error is None:
+            if err is not None and stack and stack[-1].error is None:
                 stack[-1].error = err
             if not stack:
                 stacks.pop(key, None)
         if raised_exc is None and frame.error is not None:
             raise frame.error
-
-    def execute_command(
-        self,
-        command: str,
-        cwd: str | Path | None = None,
-        timeout: float = 30.0,
-    ) -> CommandResult:
-        """Execute a bash command, propagating lost-sandbox errors."""
-        with self._propagate_infra_error():
-            return super().execute_command(command, cwd=cwd, timeout=timeout)
-
-    def file_upload(
-        self,
-        source_path: str | Path | bytes,
-        destination_path: str | Path,
-    ) -> FileOperationResult:
-        """Upload a file, propagating lost-sandbox errors."""
-        with self._propagate_infra_error():
-            return super().file_upload(source_path, destination_path)
-
-    def file_download(
-        self,
-        source_path: str | Path,
-        destination_path: str | Path,
-    ) -> FileOperationResult:
-        """Download a file, propagating lost-sandbox errors."""
-        with self._propagate_infra_error():
-            return super().file_download(source_path, destination_path)
 
     def _get_secret_value(self, name: str) -> str | None:
         with self._propagate_infra_error():
@@ -999,7 +1021,9 @@ class AteEnvWorkspace(RemoteWorkspace):
         stacks = _infra_stacks()
         key = id(self)
         stack = stacks.setdefault(key, [])
-        stack.append(_InfraFrame(propagate=False))
+        # Push an isolated frame discarded on pop so suppressed release errors
+        # cannot record into an enclosing _propagate_infra_error() scope.
+        stack.append(_InfraFrame())
         try:
             super().release_runtime()
         except InfrastructureError as exc:
@@ -1207,7 +1231,7 @@ class AteEnvWorkspace(RemoteWorkspace):
                 resp = httpx.get(url, headers=headers, verify=self._verify(),
                                  timeout=httpx.Timeout(budget, connect=min(10.0, budget)))
             except httpx.HTTPError as exc:
-                last = f"{type(exc).__name__}: {exc}"
+                last = f"{type(exc).__name__}: {_redact(str(exc))}"
                 if _tls_failed(exc):
                     raise ConnectionError(
                         f"TLS to the port proxy failed ({last}); check the URL's scheme and "
@@ -1216,8 +1240,7 @@ class AteEnvWorkspace(RemoteWorkspace):
                 code = resp.status_code
                 if 200 <= code < 300:
                     return
-                text = resp.text.strip()[:200]
-                last = f"HTTP {code}: {text}"
+                last = _response_detail(resp)
                 self._raise_if_gone(resp, last)
                 if code in (401, 403):
                     raise PermissionError(
