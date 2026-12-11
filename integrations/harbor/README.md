@@ -320,6 +320,52 @@ Differences from Harbor's Docker provider:
 - `tls_passthrough` forwards on the TLS SNI and does not decrypt, so the
   task image needs no gateway CA.
 
+## Lost sandboxes and error mapping
+
+The provider maps client and transport failures on `start`, `exec`, `upload_file`,
+`upload_dir`, `download_file`, and `download_dir` to concrete `ate_env_rl`
+infrastructure error subclasses:
+
+| Error class | `retryable` | When it is raised |
+| --- | --- | --- |
+| `SandboxStartError` | `true` | The environment crashed (`reason == "crashed"` from `ate-env-start-failure: crashed` or control-plane state `CRASHED`) or failed to start. `exec` sends one call with zero retries on `SandboxStartError(reason="crashed")`. |
+| `SandboxUnavailableError` | `true` | The environment or actor is missing (`NOT_FOUND` naming the environment or actor), being deleted (`DELETING`), or unreachable (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `INTERNAL`, `ABORTED`). |
+| `SandboxProtocolError` | `false` | The server rejected the request (`InvalidArgumentError`, `PermissionDeniedError` including guest filesystem permission errors, non-exit `FailedPreconditionError`, or another non-retryable gRPC status). |
+| `CommandStartError` | `false` | A command or file call returned a `NotFoundError` that neither names the environment/actor nor matches the guest missing-file format (for example, `process "<id>" not found`), or a command call returned a guest process-start `INTERNAL` error (`starting process: ...`, such as a missing working directory or executable). |
+
+Non-infrastructure outcomes stay unchanged:
+
+- In-guest command failures and timeouts (`return_code` 137) still return `ExecResult`.
+- Missing-file errors from the guest (`file "<path>" not found`) stay `NotFoundError`, even when the path contains `actor` or `environment` (such as `/testbed/factory.py`).
+- Guest filesystem `INTERNAL` errors from `ReadFile` and `WriteFile` (such as a read-only filesystem or opening a directory) stay `RpcError` instead of mapping to `SandboxUnavailableError`.
+- `ProcessExitedError` stays excluded from lost-sandbox mapping.
+- A readiness deadline in `start` while the actor control-plane state is `RUNNING` still raises `TimeoutError`.
+- Direct callers of `stop(delete=False)` ignore `FailedPreconditionError` from `suspend` only after confirming the environment is `CRASHED`, `DELETING`, or `NotFound`.
+
+### Trial grading on Harbor 0.25 and 0.26
+
+Harbor 0.25 marks trials that fail with unknown exceptions invalid (`reward_valid=False`)
+without any override configuration. `override_error_policy` applies to Harbor 0.26 only.
+
+Harbor 0.26 grades unknown exceptions as normal trials by default, so without an override a
+lost-sandbox or other infrastructure error gets graded and receives a reward. Add
+`override_error_policy` to your `JobConfig` or `TrialConfig` YAML so Harbor 0.26 skips grading and
+marks rewards invalid when a sandbox is lost:
+
+```yaml
+override_error_policy:
+  SandboxStartError:
+    should_grade: false
+    has_valid_reward: false
+  SandboxUnavailableError:
+    should_grade: false
+    has_valid_reward: false
+```
+
+If you also want per-call infrastructure failures (`SandboxProtocolError` or `CommandStartError`)
+left ungraded on Harbor 0.26, add those classes alongside `SandboxStartError` and
+`SandboxUnavailableError`.
+
 ## Limits
 
 - One container per environment: Docker Compose tasks are rejected.
