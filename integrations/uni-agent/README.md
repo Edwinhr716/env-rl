@@ -49,6 +49,37 @@ owner never got ready, died, or could not delete them are deleted by its sweep, 
 booking. `start_wait_s` bounds how long a session waits for the pool (full pool: recreate; slow wake:
 same environment); `stop_retry_s` (120) retries deletes while the actor is mid-operation.
 
+### Lost-sandbox errors
+
+Data-plane and startup failures from a crashed, deleted, or unreachable environment raise
+subclasses of `ate_env_rl.errors.InfrastructureError`. Public `AteEnvSandbox.exec` and
+`AteEnvShell.run` raise the mapped error even while actor status still reads `RUNNING`:
+
+- `SandboxStartError` (`retryable=True`) when `ate-env-start-failure: crashed` arrives
+  (`reason == "crashed"`). Process start and output streaming send zero retries. Startup
+  control-plane errors during `create` (missing template, `InvalidArgumentError`,
+  `PermissionDeniedError`, `FailedPreconditionError`, or non-retryable gRPC statuses) raise
+  `SandboxStartError(retryable=False)`.
+- `SandboxUnavailableError` (`retryable=True`) on environment or actor `NotFoundError`,
+  transport errors (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `INTERNAL`, `ABORTED`, `NOT_FOUND`),
+  or startup `TimeoutError` during `create` or the readiness probe.
+- `SandboxProtocolError` (`retryable=False`) on `InvalidArgumentError`, `PermissionDeniedError`,
+  non-exit `FailedPreconditionError`, or other gRPC errors.
+- `CommandStartError` (`retryable=False`) on non-environment `NotFoundError` from a command or
+  file call (for example, `process "<id>" not found`).
+
+In-guest non-zero exits return `ExecResult` with that exit code. Command timeouts return
+`ExecResult(exit_code=-1)`, so `SandboxShell.run` sees `exit_code=-1` with `timed_out=False`.
+Guest process-start `INTERNAL` failures (`starting process: ...`, such as a missing working
+directory or executable) and guest concurrent-process cap rejections (`RESOURCE_EXHAUSTED` matching
+`maximum concurrent processes limit reached (...); ...`) return `ExecResult(exit_code=127)` on
+public `exec` and `AteEnvShell.run` when the sandbox is alive and raise when it is dead. Guest
+missing-file `NotFoundError` messages matching `file "<path>" not found`, guest filesystem
+`INTERNAL` errors from `ReadFile` and `WriteFile` (such as reading a directory or a read-only
+filesystem), path `PermissionDeniedError` rejections, and path `InvalidArgumentError` rejections
+stay raw non-infrastructure exceptions. `ProcessExitedError` stays excluded from lost-sandbox
+mapping.
+
 ## Task `r2e_gym`
 
 Metadata needs `expected_output_json`, `parsed_commit_content` (oracle only) and the
