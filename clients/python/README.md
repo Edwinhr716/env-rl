@@ -700,26 +700,50 @@ and set `label_environments=True`:
   deleting.
 - **CLI (`ate-env-fleet` / `python -m ate_env_rl.cli`):** Exposes five
   subcommands using `--endpoint` (default `$ATE_ENV_API_TARGET` or
-  `127.0.0.1:7777`), `--atespace` (default `ate-env`), and `--auth-token-file`
-  or `$SUBSTRATE_ENV_AUTH_TOKEN`:
+  `127.0.0.1:7777`), `--atespace` (default `ate-env`), `--auth-token-file`
+  (default `$SUBSTRATE_ENV_AUTH_TOKEN_FILE` or `$SUBSTRATE_ENV_AUTH_TOKEN`),
+  and optional `--deadline-s` (without `--deadline-s`, cleanup jobs should set
+  their own timeout). Flag abbreviations are disabled:
   - `ate-env-fleet reap --run-id <id> [--owner <owner>] [--dry-run] [--json]`
-  - `ate-env-fleet reap-orphans (--alive-run <id> ... | --run-id <id> --alive-owner <owner> ...) [--min-age-s <sec>] [--dry-run] [--json]`
+  - `ate-env-fleet reap-orphans (--alive-run <id> [--alive-run <id> ...] | --run-id <id> --alive-owner <owner> [--alive-owner <owner> ...]) [--min-age-s <sec>] [--dry-run] [--json]`
+    (`--alive-run` takes one DNS-1123 run id and `--alive-owner` takes one
+    owner id; repeat the flag once per id rather than comma-separating, and
+    watch stderr for warnings when an alive value matches no listed
+    environment)
   - `ate-env-fleet verify --run-id <id> [--owner <owner>] [--settle-s <sec>] [--json]`
   - `ate-env-fleet check --atespace <a>` (checks both `"labels"` on
     `GetServerInfo` and `ListEnvironments` permission independently)
   - `ate-env-fleet runs --atespace <a> [--json]` (groups fleet-labeled
     environments by `(run_id, owner)` with count and oldest `create_time`;
-    text output escapes `\t`, `\r`, and `\n`, and `--json` is recommended for
-    machine parsing)
+    text output escapes `\`, `\t`, `\r`, and `\n`, and `--json` is recommended
+    for machine parsing)
   - Exit codes: `0` on success (including `--dry-run`), `1` on delete failures
     or surviving environments, `2` on invalid arguments, unsupported server, or
-    RPC errors.
+    RPC errors, `130` on `SIGINT` (some deletes may have completed without a
+    report; run `ate-env-fleet verify` to check remaining environments).
+  - Exit `0` from `reap` only means every listed environment was deleted and
+    does not guarantee the run is clean under informer eventual consistency.
+    Run `verify --settle-s 5` and re-reap on exit `1`:
+
+    ```bash
+    for _ in 1 2 3; do
+      ate-env-fleet reap --run-id job-1 --owner worker-a-1 || exit $?
+      ate-env-fleet verify --run-id job-1 --owner worker-a-1 --settle-s 5 && exit 0
+      rc=$?; [ "$rc" -eq 1 ] || exit "$rc"
+    done
+    exit 1
+    ```
+
 - **Security and operational limits:**
   - **Attribution rather than authorization:** The atespace and bearer token are
     the authorization boundary. Any caller with a valid token for an atespace
     can supply any label or reap any run in that atespace. `reap_by_label` does
     not check owner liveness. Stop the owner first, or the live owner sees
     `NotFoundError` on deleted sandboxes and keeps creating new ones.
+  - **No UID precondition on delete:** The pre-delete label check inspects the
+    labels returned by `ListEnvironments`, and `DeleteEnvironment` has no UID
+    precondition. An environment ID recreated by another run between list and
+    delete is deleted.
   - **Informer eventual consistency (`EM-D`, `EM-G`):** `ListEnvironments` with
     `label_selector` reads from each `ate-env-api` replica's ConfigMap informer,
     so newly created environments can take a moment to appear across replicas.

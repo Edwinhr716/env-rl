@@ -21,6 +21,7 @@ import asyncio
 import json
 import os
 import sys
+import time
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from typing import Any
@@ -28,7 +29,13 @@ from typing import Any
 import grpc
 
 from .client import DEFAULT_ATESPACE, Client
-from .config import FLEET_OWNER_LABEL, FLEET_RUN_ID_LABEL, ValidationError
+from .config import (
+    _DNS1123_LABEL,
+    FLEET_OWNER_LABEL,
+    FLEET_RUN_ID_LABEL,
+    ValidationError,
+    validate_label_value,
+)
 from .errors import (
     EnvError,
     FailedPreconditionError,
@@ -39,40 +46,16 @@ from .errors import (
 from .reap import (
     _list_all_pages,
     _require_labels_feature,
-    reap_by_label,
-    reap_orphans,
-    verify_by_label,
+    _validate_finite_float,
+    _validate_min_age,
+    _validate_run_id,
+    reap_by_label_async,
+    reap_orphans_async,
+    verify_by_label_async,
 )
 from .types import ReapReport, TeardownReport
 
 __all__ = ["main"]
-
-
-def _validate_auth_token(token: str, source: str) -> str:
-    if any(not (0x21 <= ord(ch) <= 0x7E) for ch in token):
-        raise ValueError(
-            f"{source} must contain only printable ASCII characters (0x21-0x7e) with no whitespace"
-        )
-    return token
-
-
-def _resolve_auth_token(auth_token_file: str | None) -> str | None:
-    if auth_token_file is None:
-        env_token = os.environ.get("SUBSTRATE_ENV_AUTH_TOKEN")
-        if env_token is None:
-            return None
-        stripped = env_token.strip()
-        if not stripped:
-            return None
-        return _validate_auth_token(stripped, "SUBSTRATE_ENV_AUTH_TOKEN")
-    try:
-        with open(auth_token_file, encoding="utf-8") as f:
-            token = f.read().strip()
-    except (OSError, UnicodeDecodeError) as e:
-        raise ValueError(f"reading --auth-token-file {auth_token_file!r}: {e}") from e
-    if not token:
-        raise ValueError(f"--auth-token-file {auth_token_file!r} is empty")
-    return _validate_auth_token(token, f"--auth-token-file {auth_token_file!r}")
 
 
 def _validate_target_and_atespace(endpoint: str, atespace: str) -> None:
@@ -80,6 +63,48 @@ def _validate_target_and_atespace(endpoint: str, atespace: str) -> None:
         raise ValidationError(f"endpoint must be a non-empty str, got {endpoint!r}")
     if not isinstance(atespace, str) or not atespace.strip():
         raise ValidationError(f"atespace must be a non-empty str, got {atespace!r}")
+
+
+def _validate_orphan_cli_args(
+    alive_runs: Sequence[str] | None,
+    run_id: str | None,
+    alive_owners: Sequence[str] | None,
+    min_age_s: float,
+) -> None:
+    run_mode = alive_runs is not None and run_id is None and alive_owners is None
+    owner_mode = alive_runs is None and run_id is not None and alive_owners is not None
+    if not (run_mode or owner_mode):
+        raise ValidationError(
+            "Pass either --alive-run (run mode) or both --run-id and --alive-owner (owner mode)"
+        )
+    if run_mode:
+        assert alive_runs is not None
+        for val in alive_runs:
+            if not _DNS1123_LABEL.fullmatch(val):
+                raise ValidationError(
+                    f"--alive-run value {val!r} is not a valid DNS-1123 label; "
+                    "pass one run id per --alive-run flag (repeatable, not comma-separated)"
+                )
+    else:
+        _validate_run_id("run_id", run_id)
+        assert alive_owners is not None
+        for val in alive_owners:
+            validate_label_value("--alive-owner", val)
+            if "," in val or any(ch.isspace() for ch in val):
+                raise ValidationError(
+                    f"--alive-owner value {val!r} must not contain commas or whitespace; "
+                    "pass one owner id per --alive-owner flag (repeatable, not comma-separated)"
+                )
+    _validate_min_age(min_age_s)
+
+
+def _open_client(endpoint: str, auth_token_file: str | None) -> Client:
+    try:
+        return Client(endpoint, auth_token_file=auth_token_file)
+    except ValueError as e:
+        if auth_token_file is not None and "auth_token_file" in str(e):
+            raise ValueError(str(e).replace("auth_token_file", "--auth-token-file")) from e
+        raise
 
 
 def _escape_tsv_field(value: str) -> str:
@@ -91,19 +116,48 @@ def _escape_tsv_field(value: str) -> str:
     )
 
 
-def _reap_report_to_dict(report: ReapReport) -> dict[str, Any]:
-    return {
-        "matched": list(report.matched),
-        "deleted": list(report.deleted),
-        "already_gone": list(report.already_gone),
-        "failed": dict(report.failed),
-        "dry_run": report.dry_run,
-        "ok": report.ok,
+def _reap_report_to_dict(
+    report: ReapReport,
+    *,
+    atespace: str,
+    run_id: str | None = None,
+    owner: str | None = None,
+    alive_runs: Sequence[str] | None = None,
+    alive_owners: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "atespace": atespace,
+        "run_id": run_id,
     }
+    if alive_runs is not None or alive_owners is not None:
+        payload["alive_runs"] = list(alive_runs) if alive_runs is not None else None
+        payload["alive_owners"] = list(alive_owners) if alive_owners is not None else None
+    else:
+        payload["owner"] = owner
+    payload.update(
+        {
+            "matched": list(report.matched),
+            "deleted": list(report.deleted),
+            "already_gone": list(report.already_gone),
+            "failed": dict(report.failed),
+            "dry_run": report.dry_run,
+            "ok": report.ok,
+        }
+    )
+    return payload
 
 
-def _teardown_report_to_dict(report: TeardownReport) -> dict[str, Any]:
+def _teardown_report_to_dict(
+    report: TeardownReport,
+    *,
+    atespace: str,
+    run_id: str,
+    owner: str | None,
+) -> dict[str, Any]:
     return {
+        "atespace": atespace,
+        "run_id": run_id,
+        "owner": owner,
         "checked": report.checked,
         "surviving": list(report.surviving),
         "by_status": {status.name: count for status, count in report.by_status.items()},
@@ -111,9 +165,29 @@ def _teardown_report_to_dict(report: TeardownReport) -> dict[str, Any]:
     }
 
 
-def _print_reap_report(report: ReapReport, *, as_json: bool) -> None:
+def _print_reap_report(
+    report: ReapReport,
+    *,
+    as_json: bool,
+    atespace: str,
+    run_id: str | None = None,
+    owner: str | None = None,
+    alive_runs: Sequence[str] | None = None,
+    alive_owners: Sequence[str] | None = None,
+) -> None:
     if as_json:
-        print(json.dumps(_reap_report_to_dict(report)))
+        print(
+            json.dumps(
+                _reap_report_to_dict(
+                    report,
+                    atespace=atespace,
+                    run_id=run_id,
+                    owner=owner,
+                    alive_runs=alive_runs,
+                    alive_owners=alive_owners,
+                )
+            )
+        )
         return
     prefix = "dry-run " if report.dry_run else ""
     print(
@@ -123,13 +197,29 @@ def _print_reap_report(report: ReapReport, *, as_json: bool) -> None:
     if report.dry_run:
         for env_id in report.matched:
             print(f"  {env_id}")
+    else:
+        for env_id in report.deleted:
+            print(f"  {env_id}")
     for env_id, err in report.failed.items():
         print(f"  failed {env_id}: {err}", file=sys.stderr)
 
 
-def _print_verify_report(report: TeardownReport, *, as_json: bool) -> None:
+def _print_verify_report(
+    report: TeardownReport,
+    *,
+    as_json: bool,
+    atespace: str,
+    run_id: str,
+    owner: str | None,
+) -> None:
     if as_json:
-        print(json.dumps(_teardown_report_to_dict(report)))
+        print(
+            json.dumps(
+                _teardown_report_to_dict(
+                    report, atespace=atespace, run_id=run_id, owner=owner
+                )
+            )
+        )
         return
     if report.clean:
         print("clean: 0 surviving environments")
@@ -137,35 +227,184 @@ def _print_verify_report(report: TeardownReport, *, as_json: bool) -> None:
     counts = ", ".join(
         f"{status.name}={count}" for status, count in report.by_status.items()
     )
-    print(f"surviving={len(report.surviving)} ({counts}): {', '.join(report.surviving)}")
+    print(f"surviving={len(report.surviving)} ({counts})")
+    for env_id in report.surviving:
+        print(f"  {env_id}")
+
+
+async def _reap_async(
+    endpoint: str,
+    run_id: str,
+    *,
+    atespace: str,
+    owner: str | None,
+    auth_token_file: str | None,
+    dry_run: bool,
+    deadline_s: float | None,
+    as_json: bool,
+) -> ReapReport:
+    _validate_target_and_atespace(endpoint, atespace)
+    _validate_run_id("run_id", run_id)
+    if owner is not None:
+        validate_label_value("owner", owner)
+    client = _open_client(endpoint, auth_token_file)
+    try:
+        if not as_json:
+            owner_part = f" owner={owner}" if owner is not None else ""
+            dry_part = " (dry-run)" if dry_run else ""
+            print(
+                f"reap atespace={atespace} run_id={run_id}{owner_part}{dry_part}",
+                file=sys.stderr,
+            )
+        return await reap_by_label_async(
+            client,
+            run_id,
+            atespace=atespace,
+            owner=owner,
+            dry_run=dry_run,
+            deadline_s=deadline_s,
+        )
+    finally:
+        await client.close()
+
+
+async def _reap_orphans_async(
+    endpoint: str,
+    *,
+    atespace: str,
+    alive_runs: Sequence[str] | None,
+    run_id: str | None,
+    alive_owners: Sequence[str] | None,
+    min_age_s: float,
+    auth_token_file: str | None,
+    dry_run: bool,
+    deadline_s: float | None,
+    as_json: bool,
+) -> ReapReport:
+    _validate_target_and_atespace(endpoint, atespace)
+    _validate_orphan_cli_args(alive_runs, run_id, alive_owners, min_age_s)
+
+    def _warn_unmatched(unmatched: tuple[str, ...]) -> None:
+        if alive_runs is not None:
+            print(
+                f"warning: --alive-run matched no listed environments: {', '.join(unmatched)}",
+                file=sys.stderr,
+            )
+        else:
+            print(
+                f"warning: --alive-owner matched no listed environments in run {run_id}: "
+                f"{', '.join(unmatched)}",
+                file=sys.stderr,
+            )
+
+    client = _open_client(endpoint, auth_token_file)
+    try:
+        if not as_json:
+            dry_part = " (dry-run)" if dry_run else ""
+            if alive_runs is not None:
+                scope = f"alive_runs={','.join(alive_runs)}"
+            else:
+                assert alive_owners is not None
+                scope = f"run_id={run_id} alive_owners={','.join(alive_owners)}"
+            print(
+                f"reap-orphans atespace={atespace} {scope} min_age_s={min_age_s:g}{dry_part}",
+                file=sys.stderr,
+            )
+        return await reap_orphans_async(
+            client,
+            atespace=atespace,
+            alive_runs=alive_runs,
+            run_id=run_id,
+            alive_owners=alive_owners,
+            min_age_s=min_age_s,
+            dry_run=dry_run,
+            deadline_s=deadline_s,
+            _on_unmatched_alive=_warn_unmatched,
+        )
+    finally:
+        await client.close()
+
+
+async def _verify_async(
+    endpoint: str,
+    run_id: str,
+    *,
+    atespace: str,
+    owner: str | None,
+    auth_token_file: str | None,
+    settle_s: float,
+    deadline_s: float | None,
+) -> TeardownReport:
+    _validate_target_and_atespace(endpoint, atespace)
+    _validate_run_id("run_id", run_id)
+    if owner is not None:
+        validate_label_value("owner", owner)
+    _validate_finite_float("settle_s", settle_s, allow_zero=True)
+    client = _open_client(endpoint, auth_token_file)
+    try:
+        coro = verify_by_label_async(
+            client,
+            run_id,
+            atespace=atespace,
+            owner=owner,
+            settle_s=settle_s,
+        )
+        if deadline_s is not None:
+            return await asyncio.wait_for(coro, timeout=deadline_s)
+        return await coro
+    finally:
+        await client.close()
+
+
+def _remaining_timeout(deadline: float | None, op: str) -> float | None:
+    if deadline is None:
+        return None
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError(f"Timed out before {op}")
+    return remaining
 
 
 async def _check_async(
-    endpoint: str, atespace: str, auth_token: str | None
-) -> dict[str, Any]:
+    endpoint: str,
+    atespace: str,
+    auth_token_file: str | None,
+    *,
+    deadline_s: float | None = None,
+) -> tuple[bool, list[str], list[str]]:
     _validate_target_and_atespace(endpoint, atespace)
-    client = Client(endpoint, auth_token=auth_token)
+    deadline = time.monotonic() + deadline_s if deadline_s is not None else None
+    client = _open_client(endpoint, auth_token_file)
     labels_supported: bool | None = None
     list_allowed: bool | None = None
     list_atespace_missing = False
     errors: list[str] = []
     try:
+        si_timeout = _remaining_timeout(deadline, "GetServerInfo")
         try:
-            info = await client.server_info()
+            info = (
+                await client.server_info(timeout=si_timeout)
+                if si_timeout is not None
+                else await client.server_info()
+            )
             labels_supported = "labels" in info.features
         except RpcError as e:
             if e.code == grpc.StatusCode.UNIMPLEMENTED:
                 labels_supported = False
+            elif e.code == grpc.StatusCode.DEADLINE_EXCEEDED:
+                raise TimeoutError(f"GetServerInfo exceeded deadline: {e}") from e
             else:
                 errors.append(f"GetServerInfo failed: {e}")
         except Exception as e:
             errors.append(f"GetServerInfo failed: {e}")
 
+        list_timeout = _remaining_timeout(deadline, "ListEnvironments")
         try:
             await client.list_environments(
                 atespace=atespace,
                 label_selector={FLEET_RUN_ID_LABEL: "__ate_env_fleet_check__"},
                 page_size=1,
+                timeout=list_timeout,
             )
             list_allowed = True
         except PermissionDeniedError as e:
@@ -178,6 +417,10 @@ async def _check_async(
             # Server has store disabled and allowed the atespace; deduplicate
             # into the single missing-store report above.
             labels_supported = False
+        except RpcError as e:
+            if e.code == grpc.StatusCode.DEADLINE_EXCEEDED:
+                raise TimeoutError(f"ListEnvironments exceeded deadline: {e}") from e
+            errors.append(f"ListEnvironments failed: {e}")
         except Exception as e:
             errors.append(f"ListEnvironments failed: {e}")
     finally:
@@ -189,30 +432,28 @@ async def _check_async(
     if list_atespace_missing:
         missing_flags.append(f"--list-environments-atespaces={atespace}")
     ok = (labels_supported is True) and (list_allowed is True) and not errors
-    return {
-        "atespace": atespace,
-        "ok": ok,
-        "labels_supported": labels_supported,
-        "list_allowed": list_allowed,
-        "missing_flags": missing_flags,
-        "errors": errors,
-    }
+    return ok, missing_flags, errors
 
 
 async def _runs_async(
-    endpoint: str, atespace: str, auth_token: str | None
+    endpoint: str,
+    atespace: str,
+    auth_token_file: str | None,
+    *,
+    deadline_s: float | None = None,
 ) -> list[dict[str, Any]]:
     _validate_target_and_atespace(endpoint, atespace)
-    client = Client(endpoint, auth_token=auth_token)
+    deadline = time.monotonic() + deadline_s if deadline_s is not None else None
+    client = _open_client(endpoint, auth_token_file)
     try:
-        await _require_labels_feature(client)
+        await _require_labels_feature(client, deadline=deadline, clock=time.monotonic)
         envs = await _list_all_pages(
             client,
             atespace=atespace,
             page_size=1000,
             label_selector=None,
-            deadline=None,
-            clock=lambda: 0.0,
+            deadline=deadline,
+            clock=time.monotonic,
         )
     finally:
         await client.close()
@@ -258,7 +499,13 @@ async def _runs_async(
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    root_common = argparse.ArgumentParser(add_help=False)
+    auth_help = (
+        "file containing the bearer token "
+        "(default: $SUBSTRATE_ENV_AUTH_TOKEN_FILE or $SUBSTRATE_ENV_AUTH_TOKEN)"
+    )
+    deadline_help = "overall wall-clock deadline in seconds (optional)"
+
+    root_common = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     root_common.add_argument(
         "--endpoint",
         default=None,
@@ -272,10 +519,16 @@ def _build_parser() -> argparse.ArgumentParser:
     root_common.add_argument(
         "--auth-token-file",
         default=None,
-        help="file containing the bearer token (default: $SUBSTRATE_ENV_AUTH_TOKEN)",
+        help=auth_help,
+    )
+    root_common.add_argument(
+        "--deadline-s",
+        type=float,
+        default=None,
+        help=deadline_help,
     )
 
-    sub_common = argparse.ArgumentParser(add_help=False)
+    sub_common = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
     sub_common.add_argument(
         "--endpoint",
         default=argparse.SUPPRESS,
@@ -289,12 +542,19 @@ def _build_parser() -> argparse.ArgumentParser:
     sub_common.add_argument(
         "--auth-token-file",
         default=argparse.SUPPRESS,
-        help="file containing the bearer token (default: $SUBSTRATE_ENV_AUTH_TOKEN)",
+        help=auth_help,
+    )
+    sub_common.add_argument(
+        "--deadline-s",
+        type=float,
+        default=argparse.SUPPRESS,
+        help=deadline_help,
     )
 
     parser = argparse.ArgumentParser(
         prog="ate-env-fleet",
         parents=[root_common],
+        allow_abbrev=False,
         description="Reap, sweep orphans, inspect, and verify labeled fleet environments.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -302,6 +562,7 @@ def _build_parser() -> argparse.ArgumentParser:
     reap_p = subparsers.add_parser(
         "reap",
         parents=[sub_common],
+        allow_abbrev=False,
         help="Reap environments for a run id (and optional owner).",
     )
     reap_p.add_argument("--run-id", required=True, help="fleet run id to reap")
@@ -312,25 +573,31 @@ def _build_parser() -> argparse.ArgumentParser:
     orphans_p = subparsers.add_parser(
         "reap-orphans",
         parents=[sub_common],
+        allow_abbrev=False,
         help="Reap orphaned fleet environments while sparing live runs or live owners.",
     )
     orphans_p.add_argument(
         "--alive-run",
         action="append",
         dest="alive_runs",
+        metavar="RUN_ID",
         default=None,
-        help="live run id to spare (repeatable)",
+        help="one live run id (DNS-1123 label) to spare; repeat once per id (not comma-separated)",
     )
     orphans_p.add_argument("--run-id", default=None, help="run id for owner-mode orphan sweep")
     orphans_p.add_argument(
         "--alive-owner",
         action="append",
         dest="alive_owners",
+        metavar="OWNER",
         default=None,
-        help="live owner id to spare within --run-id (repeatable)",
+        help="one live owner id to spare within --run-id; repeat once per id (not comma-separated)",
     )
     orphans_p.add_argument(
-        "--min-age-s", type=float, default=60.0, help="minimum environment age in seconds (default: 60.0)"
+        "--min-age-s",
+        type=float,
+        default=60.0,
+        help="minimum environment age in seconds (default: 60.0)",
     )
     orphans_p.add_argument("--dry-run", action="store_true", help="list matches without deleting")
     orphans_p.add_argument("--json", action="store_true", dest="as_json", help="emit JSON output")
@@ -338,6 +605,7 @@ def _build_parser() -> argparse.ArgumentParser:
     verify_p = subparsers.add_parser(
         "verify",
         parents=[sub_common],
+        allow_abbrev=False,
         help="Verify no environments matching a run id (and optional owner) remain.",
     )
     verify_p.add_argument("--run-id", required=True, help="fleet run id to verify")
@@ -350,12 +618,14 @@ def _build_parser() -> argparse.ArgumentParser:
     subparsers.add_parser(
         "check",
         parents=[sub_common],
+        allow_abbrev=False,
         help="Check server label store support and ListEnvironments permission for an atespace.",
     )
 
     runs_p = subparsers.add_parser(
         "runs",
         parents=[sub_common],
+        allow_abbrev=False,
         help="List fleet-labeled environments grouped by (run_id, owner).",
     )
     runs_p.add_argument("--json", action="store_true", dest="as_json", help="emit JSON output")
@@ -378,60 +648,102 @@ def main(argv: Sequence[str] | None = None) -> int:
     if atespace is None:
         atespace = DEFAULT_ATESPACE
     auth_token_file = getattr(args, "auth_token_file", None)
+    deadline_s = getattr(args, "deadline_s", None)
 
     try:
-        auth_token = _resolve_auth_token(auth_token_file)
+        _validate_target_and_atespace(endpoint, atespace)
+        if deadline_s is not None:
+            deadline_s = _validate_finite_float("deadline_s", deadline_s)
+
         if args.command == "reap":
-            report = reap_by_label(
-                endpoint,
-                args.run_id,
-                atespace=atespace,
-                owner=args.owner,
-                auth_token=auth_token,
-                dry_run=args.dry_run,
+            report = asyncio.run(
+                _reap_async(
+                    endpoint,
+                    args.run_id,
+                    atespace=atespace,
+                    owner=args.owner,
+                    auth_token_file=auth_token_file,
+                    dry_run=args.dry_run,
+                    deadline_s=deadline_s,
+                    as_json=args.as_json,
+                )
             )
-            _print_reap_report(report, as_json=args.as_json)
+            _print_reap_report(
+                report,
+                as_json=args.as_json,
+                atespace=atespace,
+                run_id=args.run_id,
+                owner=args.owner,
+            )
             return 0 if report.ok else 1
 
         if args.command == "reap-orphans":
-            report = reap_orphans(
-                endpoint,
-                atespace=atespace,
-                alive_runs=args.alive_runs,
-                run_id=args.run_id,
-                alive_owners=args.alive_owners,
-                min_age_s=args.min_age_s,
-                auth_token=auth_token,
-                dry_run=args.dry_run,
+            report = asyncio.run(
+                _reap_orphans_async(
+                    endpoint,
+                    atespace=atespace,
+                    alive_runs=args.alive_runs,
+                    run_id=args.run_id,
+                    alive_owners=args.alive_owners,
+                    min_age_s=args.min_age_s,
+                    auth_token_file=auth_token_file,
+                    dry_run=args.dry_run,
+                    deadline_s=deadline_s,
+                    as_json=args.as_json,
+                )
             )
-            _print_reap_report(report, as_json=args.as_json)
+            _print_reap_report(
+                report,
+                as_json=args.as_json,
+                atespace=atespace,
+                run_id=args.run_id,
+                alive_runs=args.alive_runs,
+                alive_owners=args.alive_owners,
+            )
             return 0 if report.ok else 1
 
         if args.command == "verify":
-            vreport = verify_by_label(
-                endpoint,
-                args.run_id,
-                atespace=atespace,
-                owner=args.owner,
-                auth_token=auth_token,
-                settle_s=args.settle_s,
+            vreport = asyncio.run(
+                _verify_async(
+                    endpoint,
+                    args.run_id,
+                    atespace=atespace,
+                    owner=args.owner,
+                    auth_token_file=auth_token_file,
+                    settle_s=args.settle_s,
+                    deadline_s=deadline_s,
+                )
             )
-            _print_verify_report(vreport, as_json=args.as_json)
+            _print_verify_report(
+                vreport,
+                as_json=args.as_json,
+                atespace=atespace,
+                run_id=args.run_id,
+                owner=args.owner,
+            )
             return 0 if vreport.clean else 1
 
         if args.command == "check":
-            res = asyncio.run(_check_async(endpoint, atespace, auth_token))
-            if res["ok"]:
+            ok, missing_flags, errors = asyncio.run(
+                _check_async(
+                    endpoint, atespace, auth_token_file, deadline_s=deadline_s
+                )
+            )
+            if ok:
                 print(f"ok: labels and ListEnvironments are enabled for atespace {atespace}")
             else:
-                for flag in res["missing_flags"]:
+                for flag in missing_flags:
                     print(f"missing server configuration: {flag}", file=sys.stderr)
-                for err in res["errors"]:
+                for err in errors:
                     print(f"error: {err}", file=sys.stderr)
-            return 0 if res["ok"] else 2
+            return 0 if ok else 2
 
         if args.command == "runs":
-            rows = asyncio.run(_runs_async(endpoint, atespace, auth_token))
+            rows = asyncio.run(
+                _runs_async(
+                    endpoint, atespace, auth_token_file, deadline_s=deadline_s
+                )
+            )
             if args.as_json:
                 print(json.dumps({"atespace": atespace, "runs": rows}))
             elif not rows:
@@ -443,6 +755,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     owner = _escape_tsv_field(row["owner"])
                     print(f"{run_id}\t{owner}\t{row['count']}\t{oldest}")
             return 0
+    except KeyboardInterrupt:
+        print(
+            "interrupted: some deletes may have completed; "
+            "run 'ate-env-fleet verify' to check remaining environments",
+            file=sys.stderr,
+        )
+        return 130
     except (ValidationError, PreflightError, EnvError, TimeoutError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
