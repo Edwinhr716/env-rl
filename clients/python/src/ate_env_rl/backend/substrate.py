@@ -19,19 +19,20 @@ import dataclasses
 import logging
 import math
 import os
+import random
 import threading
 import time
 import uuid
 import weakref
 import zlib
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import nullcontext
 from typing import Any
 
 import grpc
 
 from ..client import DEFAULT_ATESPACE, Client
-from ..config import WARM_POOL_RUN_ID, TracerConfig
+from ..config import WARM_POOL_RUN_ID, TracerConfig, validate_time_to_live_s
 from ..errors import (
     FailedPreconditionError,
     InfrastructureError,
@@ -76,6 +77,13 @@ from ..types import (
     RawSandboxInstance,
     TeardownReport,
     _egress_policy_key,
+)
+from ._ttl import (
+    DEFAULT_RENEWAL_CONCURRENCY,
+    RENEWAL_CALL_TIMEOUT_S,  # noqa: F401 - re-exported for driver callers/tests
+    RENEWAL_MAX_BACKOFF_S,  # noqa: F401 - re-exported for driver callers/tests
+    _RenewalEntry,
+    _TtlRenewalController,
 )
 from .base import BackendDriver, record_reap_targets, settle_reap_targets
 
@@ -232,6 +240,11 @@ class SubstrateBackendDriver(BackendDriver):
     starts a background delete for each one it had not deleted, as a
     ``reap`` does, and so does a ``warm_pool`` call that deletes its
     environments after a teardown.
+
+    ``time_to_live_s`` enables per-environment TTL creation and background
+    renewal; ``renewal_concurrency`` caps concurrent in-flight renewal calls.
+    ``clock`` and ``rng`` inject a monotonic clock callable and
+    ``random.Random`` instance for deterministic TTL testing without sleeping.
     """
 
     backend_name = "substrate"
@@ -255,9 +268,22 @@ class SubstrateBackendDriver(BackendDriver):
         worker_selector: Mapping[str, str] | None = None,
         placement: Mapping[str, Mapping[str, str]] | None = None,
         background_delete_timeout_s: float = DEFAULT_BACKGROUND_DELETE_TIMEOUT_S,
+        time_to_live_s: float | None = None,
+        clock: Callable[[], float] | None = None,
+        rng: random.Random | None = None,
+        renewal_concurrency: int = DEFAULT_RENEWAL_CONCURRENCY,
     ):
         if not isinstance(connections, int) or connections < 1:
             raise ValueError(f"connections must be >= 1, got {connections!r}")
+        if (
+            isinstance(renewal_concurrency, bool)
+            or not isinstance(renewal_concurrency, int)
+            or renewal_concurrency < 1
+        ):
+            raise ValueError(
+                f"renewal_concurrency must be >= 1, got {renewal_concurrency!r}"
+            )
+        self._time_to_live_s = validate_time_to_live_s(time_to_live_s, allow_none=True)
         # A bool is not a timeout; NaN never satisfies the join's deadline
         # check, so _wait_background_deletes would never time out.
         if (
@@ -378,6 +404,128 @@ class SubstrateBackendDriver(BackendDriver):
         # fails fast would otherwise leave the task done and the reap
         # returning as if the actor were gone.
         self._failed_background_deletes: dict[str, None] = {}
+        self._ttl_reap_seq: int = 0
+        self._inflight_cold_creates: int = 0
+        self._ttl_needs_lazy_check = self._time_to_live_s is not None
+        self._ttl_check_locks: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, asyncio.Lock
+        ] = weakref.WeakKeyDictionary()
+        self._ttl = _TtlRenewalController(
+            owns_client=self._owns_client,
+            client_factory=self._new_renewal_client,
+            injected_client=client,
+            atespace=self.atespace,
+            observe=self._observe,
+            clock=clock,
+            rng=rng,
+            max_inflight=renewal_concurrency,
+        )
+
+    @property
+    def time_to_live_s(self) -> float | None:
+        return self._time_to_live_s
+
+    def _new_renewal_client(self) -> Client:
+        return Client(
+            self.api_endpoint,
+            auth_token=self.auth_token,
+            tracer_config=self.tracer_config,
+            channel_options=[("grpc.use_local_subchannel_pool", 1)],
+        )
+
+    _STORE_OFF_PRECONDITION_MARKER: str = "needs the environment store"
+
+    @classmethod
+    def _is_store_or_ttl_precondition(cls, err: FailedPreconditionError) -> bool:
+        # Matches errStoreOff in internal/apiservice/timetolive.go:
+        # "%s needs the environment store, and this server runs without it
+        # (ate-env-api --environment-store=configmaps; GetServerInfo lists %q when it is on)".
+        return cls._STORE_OFF_PRECONDITION_MARKER in str(err).lower()
+
+    async def check_time_to_live_async(self, *, timeout_s: float | None = None) -> None:
+        """Verify that the server advertises the ``time_to_live`` feature."""
+        try:
+            coro = self.client.server_info()
+            info = await (
+                asyncio.wait_for(coro, timeout=timeout_s) if timeout_s is not None else coro
+            )
+        except asyncio.TimeoutError as e:
+            raise PreflightError(
+                f"Timed out checking environment TTL support on {self.api_endpoint} "
+                f"after {timeout_s:g}s"
+            ) from e
+        except RpcError as e:
+            if e.code == grpc.StatusCode.UNIMPLEMENTED:
+                raise PreflightError(
+                    f"Substrate server at {self.api_endpoint} does not implement "
+                    "GetServerInfo; environment TTL requires a server built and "
+                    "configured with --environment-store=configmaps."
+                ) from e
+            raise PreflightError(
+                f"Failed to check environment TTL support on {self.api_endpoint}: {e}"
+            ) from e
+        except Exception as e:
+            raise PreflightError(
+                f"Failed to check environment TTL support on {self.api_endpoint}: {e}"
+            ) from e
+        features = set(getattr(info, "features", ()) or ())
+        if "time_to_live" not in features:
+            raise PreflightError(
+                f"Substrate server at {self.api_endpoint} does not support "
+                "environment TTL (missing 'time_to_live' feature; configure server "
+                "with --environment-store=configmaps)."
+            )
+
+    def check_time_to_live(self, *, timeout_s: float | None = None) -> None:
+        """Synchronous wrapper for :meth:`check_time_to_live_async`."""
+        self._sync(self.check_time_to_live_async(timeout_s=timeout_s))
+
+    def configure_time_to_live(self, time_to_live_s: float) -> None:
+        """Enable TTL creation and background renewal on this driver.
+
+        Callers must verify server support via :meth:`check_time_to_live` (or
+        :meth:`check_time_to_live_async`) before calling this method, as
+        the fleet SDK does.
+        """
+        validated = validate_time_to_live_s(time_to_live_s, allow_none=False)
+        with self._lock:
+            if self._time_to_live_s == validated:
+                self._ttl_needs_lazy_check = False
+                return
+            has_live = (
+                bool(self._owned_actors)
+                or any(self._warm_paused_pool.values())
+                or self._inflight_cold_creates > 0
+                or any(v > 0 for v in self._warm_inflight.values())
+            )
+            if has_live:
+                if self._time_to_live_s is None:
+                    raise PreflightError(
+                        "Cannot enable time_to_live on a SubstrateBackendDriver that already "
+                        "owns environments created without a TTL; configure time_to_live_s before "
+                        "creating or warming environments, or use a dedicated driver."
+                    )
+                raise PreflightError(
+                    f"Cannot change time_to_live from {self._time_to_live_s}s to {validated}s on a "
+                    "SubstrateBackendDriver that already owns environments; use matching "
+                    "time_to_live_s or a dedicated driver."
+                )
+            self._time_to_live_s = validated
+            self._ttl_needs_lazy_check = False
+
+    async def _ensure_driver_ttl_checked_async(self) -> None:
+        if not self._ttl_needs_lazy_check:
+            return
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            lock = self._ttl_check_locks.get(loop)
+            if lock is None:
+                lock = self._ttl_check_locks[loop] = asyncio.Lock()
+        async with lock:
+            if not self._ttl_needs_lazy_check:
+                return
+            await self.check_time_to_live_async()
+            self._ttl_needs_lazy_check = False
 
     def _get_loop_runner(self) -> LoopRunner:
         with self._lock:
@@ -573,7 +721,9 @@ class SubstrateBackendDriver(BackendDriver):
             # Awaited on the runner's own loop: stop() would be a no-op there,
             # so the runner is kept for a later close().
             runner = None
+        self._ttl.begin_close()
         try:
+            await self._ttl.close_async()
             if runner is not None:
                 # The sync facades' and the runtimes' tasks run on the owned
                 # runner: cancel them there and join the deletes they start,
@@ -586,43 +736,48 @@ class SubstrateBackendDriver(BackendDriver):
                 runner.stop()
                 self._loop_runner = None
         finally:
+            self._ttl.end_close()
             with self._lock:
                 self._closing = False
 
     def close(self) -> None:
-        runner = self._loop_runner
-        if runner is None:
-            # No loop of the driver's ever ran, but a pre-flight can be in
-            # progress on its caller's loop: end it first. It dials no client
-            # from then on, so the channels read below are all there are.
-            with self._lock:
-                preflights = bool(self._preflights)
-            if preflights:
-                self._count_teardown()
-            with self._lock:
-                clients = self._owns_client and bool(self._client or self._extra_clients)
-                if preflights and not clients:
-                    self._closing = False
-            if not clients:
-                return
-            # Channels, but no loop of the driver's ever ran: close them on
-            # one, stopped below.
-            runner = self._get_loop_runner()
-        owns_runner = self._owns_loop_runner
-        # On an owned runner the tasks are all the driver's: cancel the calls
-        # still in flight, join the deletes they start, then close the
-        # clients. A caller's runner keeps its tasks.
+        self._ttl.begin_close()
         try:
+            self._ttl.close_sync()
+            runner = self._loop_runner
+            if runner is None:
+                # No loop of the driver's ever ran, but a pre-flight can be in
+                # progress on its caller's loop: end it first. It dials no client
+                # from then on, so the channels read below are all there are.
+                with self._lock:
+                    preflights = bool(self._preflights)
+                if preflights:
+                    self._count_teardown()
+                with self._lock:
+                    clients = self._owns_client and bool(self._client or self._extra_clients)
+                    if preflights and not clients:
+                        self._closing = False
+                if not clients:
+                    return
+                # Channels, but no loop of the driver's ever ran: close them on
+                # one, stopped below.
+                runner = self._get_loop_runner()
+            owns_runner = self._owns_loop_runner
+            # On an owned runner the tasks are all the driver's: cancel the calls
+            # still in flight, join the deletes they start, then close the
+            # clients. A caller's runner keeps its tasks.
             runner.run(self._shutdown_async(cancel_calls=owns_runner))
             if owns_runner:
                 runner.stop()
                 self._loop_runner = None
         finally:
+            self._ttl.end_close()
             with self._lock:
                 self._closing = False
 
     async def preflight_async(self) -> None:
         """Validate ate-env-api connectivity."""
+        self._ttl.recover_if_loop_closed(asyncio.get_running_loop())
         logger.info(
             "Running Substrate preflight checks (Atespace: %s, Endpoint: %s)...",
             self.atespace,
@@ -1065,6 +1220,7 @@ class SubstrateBackendDriver(BackendDriver):
         it checks a warm actor returns that actor to the warm pool, or
         deletes it if a teardown ran since the claim (AC-15.7).
         """
+        self._ttl.recover_if_loop_closed(asyncio.get_running_loop())
         to_s = timeout_s or self.acquire_timeout_s
         slot_wait_s = current_slot_wait_s.get() or 0.0
         drv_token = in_driver_span.set(True)
@@ -1120,6 +1276,7 @@ class SubstrateBackendDriver(BackendDriver):
         Note on readiness: Substrate resumes suspended environments implicitly on first
         guest traffic, so ready_timeout_s does not measure readiness here.
         """
+        await self._ensure_driver_ttl_checked_async()
         pool_key = (template_id, rootfs_image, _egress_policy_key(egress_policy))
         claim_source = "cold_create"
         # _teardowns as read on entry: a warm claim paused in get() across
@@ -1156,6 +1313,7 @@ class SubstrateBackendDriver(BackendDriver):
                     logger.warning(
                         "Warm actor %s not found on server, dropping from pool", actor_id
                     )
+                    await self._ttl.report_warm_claim_not_found_async(actor_id)
                     with self._lock:
                         self._owned_actors.pop(actor_id, None)
                     continue
@@ -1175,7 +1333,9 @@ class SubstrateBackendDriver(BackendDriver):
                     if put_back:
                         self._observe("warm_add", 1)
                     elif stale is not None:
-                        await self._delete_unpooled(actor_id, "after teardown")
+                        await self._delete_unpooled_after_teardown(
+                            actor_id, "after teardown", torn_down=True
+                        )
                     metrics.observe_subphase(
                         "wire_claim",
                         time.monotonic() - claim_start,
@@ -1254,8 +1414,13 @@ class SubstrateBackendDriver(BackendDriver):
                         source="warm_pool",
                     )
                     if stale is not None:
-                        await self._delete_unpooled(actor_id, "after teardown")
+                        await self._delete_unpooled_after_teardown(
+                            actor_id, "after teardown", torn_down=True
+                        )
                     continue
+                if self._time_to_live_s is not None:
+                    owner_run = None if instance.run_id == WARM_POOL_RUN_ID else instance.run_id
+                    self._ttl.set_state_nowait(actor_id, "held", run_id=owner_run)
                 wire_dur = time.monotonic() - claim_start
                 metrics.observe("warm_claim", wire_dur)
                 metrics.observe_subphase("wire_claim", wire_dur, status="ok", source="warm_pool")
@@ -1272,108 +1437,162 @@ class SubstrateBackendDriver(BackendDriver):
                 )
                 wire_start = time.monotonic()
                 last_err: Exception | None = None
+                with self._lock:
+                    ttl = self._time_to_live_s
+                    self._inflight_cold_creates += 1
+                cold_counted = True
+                create_started_at = self._ttl.now()
                 try:
-                    for attempt in range(4):
-                        try:
-                            await self._client_for(actor_id).create(
-                                actor_id,
-                                template_name=template_id,
-                                atespace=self.atespace,
-                                rootfs_image=rootfs_image,
-                                worker_selector=self.worker_selector_for(rootfs_image),
-                                egress_policy=egress_policy,
-                            )
-                            last_err = None
-                            break
-                        except (NotFoundError, FailedPreconditionError) as e:
-                            metrics.observe_subphase(
-                                "wire_claim",
-                                time.monotonic() - wire_start,
-                                status="error",
-                                source="cold_create",
-                            )
-                            raise SandboxStartError(
-                                f"ActorTemplate '{template_id}' invalid or does not exist on Substrate server: {e}"
-                            ) from e
-                        except InvalidArgumentError as e:
-                            if egress_policy is None:
-                                # A create without a policy retries as before
-                                # (CUJ 5 of the fleet egress plan).
-                                last_err = e
-                                if attempt < 3:
-                                    await asyncio.sleep(0.05 * (attempt + 1))
-                                continue
-                            # The server refused the policy (an invalid rule,
-                            # or a server that predates the field) and created
-                            # nothing: a retry fails the same way (FL-29).
-                            metrics.observe_subphase(
-                                "wire_claim",
-                                time.monotonic() - wire_start,
-                                status="error",
-                                source="cold_create",
-                            )
-                            raise SandboxStartError(
-                                f"Server refused the create of environment {actor_id}: {e}"
-                            ) from e
-                        except Exception as e:
-                            last_err = e
-                            if "already exists" in str(e).lower():
+                    try:
+                        for attempt in range(4):
+                            try:
+                                await self._client_for(actor_id).create(
+                                    actor_id,
+                                    template_name=template_id,
+                                    atespace=self.atespace,
+                                    rootfs_image=rootfs_image,
+                                    worker_selector=self.worker_selector_for(rootfs_image),
+                                    egress_policy=egress_policy,
+                                    **({"time_to_live": ttl} if ttl is not None else {}),
+                                )
                                 last_err = None
                                 break
-                            if attempt < 3:
-                                await asyncio.sleep(0.05 * (attempt + 1))
-                except BaseException as e:
-                    if isinstance(e, Exception):
+                            except FailedPreconditionError as e:
+                                metrics.observe_subphase(
+                                    "wire_claim",
+                                    time.monotonic() - wire_start,
+                                    status="error",
+                                    source="cold_create",
+                                )
+                                if self._is_store_or_ttl_precondition(e):
+                                    if ttl is not None:
+                                        msg = f"Server rejected environment create with time_to_live={ttl}: {e}"
+                                    else:
+                                        msg = f"Server rejected environment create: {e}"
+                                    raise SandboxStartError(msg) from e
+                                raise SandboxStartError(
+                                    f"ActorTemplate '{template_id}' invalid or does not exist on Substrate server: {e}"
+                                ) from e
+                            except NotFoundError as e:
+                                metrics.observe_subphase(
+                                    "wire_claim",
+                                    time.monotonic() - wire_start,
+                                    status="error",
+                                    source="cold_create",
+                                )
+                                raise SandboxStartError(
+                                    f"ActorTemplate '{template_id}' invalid or does not exist on Substrate server: {e}"
+                                ) from e
+                            except InvalidArgumentError as e:
+                                if egress_policy is None:
+                                    # A create without a policy retries as before
+                                    # (CUJ 5 of the fleet egress plan).
+                                    last_err = e
+                                    if attempt < 3:
+                                        await asyncio.sleep(0.05 * (attempt + 1))
+                                    continue
+                                # The server refused the policy (an invalid rule,
+                                # or a server that predates the field) and created
+                                # nothing: a retry fails the same way (FL-29).
+                                metrics.observe_subphase(
+                                    "wire_claim",
+                                    time.monotonic() - wire_start,
+                                    status="error",
+                                    source="cold_create",
+                                )
+                                raise SandboxStartError(
+                                    f"Server refused the create of environment {actor_id}: {e}"
+                                ) from e
+                            except Exception as e:
+                                last_err = e
+                                if "already exists" in str(e).lower():
+                                    last_err = None
+                                    break
+                                if attempt < 3:
+                                    await asyncio.sleep(0.05 * (attempt + 1))
+                    except BaseException as e:
+                        if isinstance(e, Exception):
+                            raise
+                        # Cancelled (for example by acquire's timeout_s), or the
+                        # loop is closing, with a create() sent: the server may
+                        # have made the actor, and no caller will hold it
+                        # (AC-15.2). One wire_claim sample, as for a failed create.
+                        metrics.observe_subphase(
+                            "wire_claim",
+                            time.monotonic() - wire_start,
+                            status="error",
+                            source="cold_create",
+                        )
+                        self._own_abandoned_create(
+                            actor_id, template_id, rootfs_image, entry_teardowns, egress_policy
+                        )
                         raise
-                    # Cancelled (for example by acquire's timeout_s), or the
-                    # loop is closing, with a create() sent: the server may
-                    # have made the actor, and no caller will hold it
-                    # (AC-15.2). One wire_claim sample, as for a failed create.
+                    if last_err is not None:
+                        metrics.observe_subphase(
+                            "wire_claim",
+                            time.monotonic() - wire_start,
+                            status="error",
+                            source="cold_create",
+                        )
+                        raise SandboxStartError(
+                            f"Failed to create environment {actor_id}: {last_err}"
+                        ) from last_err
                     metrics.observe_subphase(
                         "wire_claim",
                         time.monotonic() - wire_start,
-                        status="error",
+                        status="ok",
                         source="cold_create",
                     )
-                    self._own_abandoned_create(
-                        actor_id, template_id, rootfs_image, entry_teardowns, egress_policy
-                    )
-                    raise
-                if last_err is not None:
-                    metrics.observe_subphase(
-                        "wire_claim",
-                        time.monotonic() - wire_start,
-                        status="error",
-                        source="cold_create",
-                    )
-                    raise SandboxStartError(
-                        f"Failed to create environment {actor_id}: {last_err}"
-                    ) from last_err
-                metrics.observe_subphase(
-                    "wire_claim",
-                    time.monotonic() - wire_start,
-                    status="ok",
-                    source="cold_create",
-                )
-                break
 
-        instance = self._make_instance(
-            actor_id, template_id, run_id, rootfs_image=rootfs_image, egress_policy=egress_policy
-        )
-        # The key computed before the create, as for a warm claim (FL-27).
-        instance.egress_policy_key = pool_key[2]
-        instance.metadata["claim_source"] = claim_source
-        with self._lock:
-            if self._run_reaped_since(run_id, entry_teardowns):
-                # The run's own reap overlapped this acquire (during an earlier
-                # warm claim or this cold create) and may have missed the
-                # actor, and a fleet's last teardown reaps its run once: own it
-                # under WARM_POOL_RUN_ID, which every reap deletes. The
-                # caller's handle keeps its run_id, and its release deletes the
-                # actor as usual (AC-15.10).
-                self._own_for_any_reap(actor_id, instance)
-            else:
-                self._owned_actors[actor_id] = instance
+                    instance = self._make_instance(
+                        actor_id,
+                        template_id,
+                        run_id,
+                        rootfs_image=rootfs_image,
+                        egress_policy=egress_policy,
+                    )
+                    # The key computed before the create, as for a warm claim (FL-27).
+                    instance.egress_policy_key = pool_key[2]
+                    instance.metadata["claim_source"] = claim_source
+                    with self._lock:
+                        self._inflight_cold_creates -= 1
+                        cold_counted = False
+                        closing = self._closing
+                        track_seq = self._ttl_reap_seq
+                        reaped = self._run_reaped_since(run_id, entry_teardowns)
+                        if closing or reaped:
+                            # The run's own reap overlapped this acquire (during an earlier
+                            # warm claim or this cold create) and may have missed the
+                            # actor, or close() started: own it under WARM_POOL_RUN_ID,
+                            # which every reap deletes (AC-15.10).
+                            self._own_for_any_reap(actor_id, instance)
+                        else:
+                            self._owned_actors[actor_id] = instance
+                    break
+                finally:
+                    if cold_counted:
+                        with self._lock:
+                            self._inflight_cold_creates -= 1
+        if ttl is not None and not closing:
+            owner_run = None if instance.run_id == WARM_POOL_RUN_ID else instance.run_id
+            try:
+                await self._ttl.track_async(
+                    actor_id,
+                    ttl,
+                    "held",
+                    run_id=owner_run,
+                    teardown_gen=track_seq,
+                    created_at=create_started_at,
+                )
+            except BaseException:
+                self._own_abandoned_create(
+                    actor_id, template_id, rootfs_image, entry_teardowns, egress_policy
+                )
+                with self._lock:
+                    torn_down = self._closing or not self._may_pool(entry_teardowns)
+                if torn_down:
+                    self._ttl.remove_nowait(actor_id)
+                raise
         return instance
 
     def acquire(
@@ -1420,6 +1639,7 @@ class SubstrateBackendDriver(BackendDriver):
         still blocks until every ``create()`` returns, and the actors join the
         pool as their suspends finish.
         """
+        self._ttl.recover_if_loop_closed(asyncio.get_running_loop())
         with start_span(
             self.tracer,
             f"{CLIENT_SPAN_PREFIX}.warm_pool",
@@ -1447,6 +1667,7 @@ class SubstrateBackendDriver(BackendDriver):
         rootfs_image: str | None,
         egress_policy: EgressPolicy | None = None,
     ) -> None:
+        await self._ensure_driver_ttl_checked_async()
         logger.info(
             "Sizing warm pool for template %s (rootfs_image=%s) to %d paused actors...",
             template_id,
@@ -1484,6 +1705,8 @@ class SubstrateBackendDriver(BackendDriver):
             )
             why = "after teardown" if torn_down else "after unwarm_pool or resize_pool"
             try:
+                if torn_down:
+                    await self._ttl.remove_for_teardown_async(actors)
                 await asyncio.gather(*(self._delete_unpooled(aid, why) for aid in actors))
             except BaseException:
                 # A delete that close() cancelled before its first step ran
@@ -1502,6 +1725,7 @@ class SubstrateBackendDriver(BackendDriver):
                 logger.warning("Background suspend for warm actor %s failed: %s", actor_id, e)
                 with self._lock:
                     _release_reservation(1)
+                    torn_down = not self._may_pool(teardowns)
                     self._owned_actors.setdefault(
                         actor_id,
                         self._make_instance(
@@ -1512,7 +1736,9 @@ class SubstrateBackendDriver(BackendDriver):
                             egress_policy=egress_policy,
                         ),
                     )
-                await self._delete_unpooled(actor_id, "after failed warm suspend")
+                await self._delete_unpooled_after_teardown(
+                    actor_id, "after failed warm suspend", torn_down=torn_down
+                )
                 return
             except BaseException:
                 with self._lock:
@@ -1549,7 +1775,9 @@ class SubstrateBackendDriver(BackendDriver):
             if torn_down or drained:
                 why = "after teardown" if torn_down else "after unwarm_pool or resize_pool"
                 try:
-                    await self._delete_unpooled(actor_id, why)
+                    await self._delete_unpooled_after_teardown(
+                        actor_id, why, torn_down=torn_down
+                    )
                 except BaseException:
                     self._delete_unreaped_in_close(actor_id)
                     raise
@@ -1584,6 +1812,8 @@ class SubstrateBackendDriver(BackendDriver):
                     if refused:
                         return None
                     started.append(actor_id)
+                    ttl = self._time_to_live_s
+                    create_started_at = self._ttl.now()
                     try:
                         drv_tok = in_driver_span.set(True)
                         try:
@@ -1594,10 +1824,23 @@ class SubstrateBackendDriver(BackendDriver):
                                 rootfs_image=rootfs_image,
                                 worker_selector=self.worker_selector_for(rootfs_image),
                                 egress_policy=egress_policy,
+                                **({"time_to_live": ttl} if ttl is not None else {}),
                             )
                         finally:
                             in_driver_span.reset(drv_tok)
-                    except (NotFoundError, FailedPreconditionError) as e:
+                    except FailedPreconditionError as e:
+                        if self._is_store_or_ttl_precondition(e):
+                            if ttl is not None:
+                                msg = f"Server rejected warm environment create with time_to_live={ttl}: {e}"
+                            else:
+                                msg = f"Server rejected warm environment create: {e}"
+                            err = SandboxStartError(msg)
+                            refused.append(err)
+                            raise err from e
+                        raise SandboxStartError(
+                            f"ActorTemplate '{template_id}' invalid or does not exist on Substrate server: {e}"
+                        ) from e
+                    except NotFoundError as e:
                         raise SandboxStartError(
                             f"ActorTemplate '{template_id}' invalid or does not exist on Substrate server: {e}"
                         ) from e
@@ -1616,6 +1859,23 @@ class SubstrateBackendDriver(BackendDriver):
                     except Exception as e:
                         logger.warning("Failed to provision warm actor %s: %s", actor_id, e)
                         return None
+                with self._lock:
+                    track_now = (
+                        ttl is not None
+                        and not self._closing
+                        and self._may_pool(teardowns)
+                        and self._pool_gens.get(pool_key, 0) == gen
+                    )
+                    track_seq = self._ttl_reap_seq
+                if track_now and ttl is not None:
+                    await self._ttl.track_async(
+                        actor_id,
+                        ttl,
+                        "pooled",
+                        run_id=None,
+                        teardown_gen=track_seq,
+                        created_at=create_started_at,
+                    )
                 if wait:
                     # Created during a close: no suspend; the call's handler
                     # below owns the actor and deletes it.
@@ -1628,6 +1888,7 @@ class SubstrateBackendDriver(BackendDriver):
                         # failed delete leaves it for any reap (AC-15.8).
                         logger.warning("Failed to suspend warm actor %s: %s", actor_id, e)
                         with self._lock:
+                            torn_down = not self._may_pool(teardowns)
                             self._owned_actors.setdefault(
                                 actor_id,
                                 self._make_instance(
@@ -1638,7 +1899,9 @@ class SubstrateBackendDriver(BackendDriver):
                                     egress_policy=egress_policy,
                                 ),
                             )
-                        await self._delete_unpooled(actor_id, "after failed warm suspend")
+                        await self._delete_unpooled_after_teardown(
+                            actor_id, "after failed warm suspend", torn_down=torn_down
+                        )
                         return None
                 return actor_id
 
@@ -1863,7 +2126,51 @@ class SubstrateBackendDriver(BackendDriver):
         Caller holds self._lock."""
         return self._reaping == 0 and self._teardowns == teardowns
 
-    async def _delete_unpooled(self, actor_id: str, why: str, *, background: bool = False) -> bool:
+    def _restore_ttl_params(self, actor_id: str, teardowns: int) -> tuple[bool, str | None]:
+        with self._lock:
+            inst = self._owned_actors.get(actor_id)
+            can_restore = (
+                not self._closing
+                and self._may_pool(teardowns)
+                and inst is not None
+            )
+            owner_run = (
+                None if inst is None or inst.run_id == WARM_POOL_RUN_ID else inst.run_id
+            )
+        return can_restore, owner_run
+
+    async def _restore_ttl_after_failed_delete_async(
+        self, actor_id: str, removed_ttl: _RenewalEntry, teardowns: int, delete_seq: int
+    ) -> None:
+        can_restore, owner_run = self._restore_ttl_params(actor_id, teardowns)
+        if can_restore:
+            await self._ttl.restore_after_failed_delete_async(
+                actor_id, removed_ttl, run_id=owner_run, teardown_gen=delete_seq
+            )
+
+    def _restore_ttl_after_failed_delete_nowait(
+        self, actor_id: str, removed_ttl: _RenewalEntry, teardowns: int, delete_seq: int
+    ) -> None:
+        can_restore, owner_run = self._restore_ttl_params(actor_id, teardowns)
+        if can_restore:
+            self._ttl.restore_after_failed_delete_nowait(
+                actor_id, removed_ttl, run_id=owner_run, teardown_gen=delete_seq
+            )
+
+    async def _delete_unpooled_after_teardown(
+        self, actor_id: str, why: str, *, torn_down: bool
+    ) -> bool:
+        """Delete an unpooled actor, permanently dropping TTL first when already torn down.
+
+        Environments deleted due to teardown must never re-enter renewal if the delete fails.
+        """
+        if torn_down:
+            await self._ttl.remove_for_delete_async(actor_id, cancel_if_empty=True)
+        return await self._delete_unpooled(actor_id, why)
+
+    async def _delete_unpooled(
+        self, actor_id: str, why: str, *, background: bool = False
+    ) -> bool:
         """Delete an owned actor that is not in the pool and that this run's
         reap may already have missed (``why`` goes in the log).
 
@@ -1875,7 +2182,14 @@ class SubstrateBackendDriver(BackendDriver):
         no reap after it: it starts a background delete, which close joins,
         unless it is one itself (``background``).
         """
+        with self._lock:
+            delete_teardowns = self._teardowns
+            delete_seq = self._ttl_reap_seq
+        removed_ttl = None
         try:
+            removed_ttl = await self._ttl.remove_for_delete_async(
+                actor_id, cancel_if_empty=background
+            )
             await self._client_for(actor_id).delete(actor_id, atespace=self.atespace)
         except NotFoundError:
             pass
@@ -1883,6 +2197,10 @@ class SubstrateBackendDriver(BackendDriver):
             self._observe("release_failed")
             logger.warning("Failed deleting actor %s %s: %s", actor_id, why, e)
             self._keep_for_any_reap(actor_id)
+            if removed_ttl is not None and not background:
+                await self._restore_ttl_after_failed_delete_async(
+                    actor_id, removed_ttl, delete_teardowns, delete_seq
+                )
             return False
         except BaseException:
             # Cancelled: the run's reap may already have run, so leave the
@@ -1891,6 +2209,10 @@ class SubstrateBackendDriver(BackendDriver):
             # channels close.
             if self._keep_for_any_reap(actor_id) and not background and _loop_running():
                 self._spawn_background_delete(actor_id, f"{why}, cancelled by close")
+            elif removed_ttl is not None and not background:
+                self._restore_ttl_after_failed_delete_nowait(
+                    actor_id, removed_ttl, delete_teardowns, delete_seq
+                )
             raise
         with self._lock:
             self._owned_actors.pop(actor_id, None)
@@ -2003,6 +2325,7 @@ class SubstrateBackendDriver(BackendDriver):
         prewarm loop keeps with set_pool_replicas). A resize below what is
         pooled plus what warm_pool calls are still creating cancels those
         calls: they delete their actors instead of pooling them."""
+        self._ttl.recover_if_loop_closed(asyncio.get_running_loop())
         replicas = max(0, replicas)
         pool_key = (template_id, rootfs_image, _egress_policy_key(egress_policy))
         with self._lock:
@@ -2099,6 +2422,7 @@ class SubstrateBackendDriver(BackendDriver):
         warm_pool calls for the same pools that are still creating actors
         are cancelled: they delete their actors instead of pooling them.
         """
+        self._ttl.recover_if_loop_closed(asyncio.get_running_loop())
         logger.info(
             "Unwarming pool for template %s (rootfs_image=%s)...", template_id, rootfs_image
         )
@@ -2200,6 +2524,7 @@ class SubstrateBackendDriver(BackendDriver):
         tries again and raises if it still cannot delete it. An environment
         that is already gone (NotFound) counts as released.
         """
+        self._ttl.recover_if_loop_closed(asyncio.get_running_loop())
         with start_span(
             self.tracer, f"{CLIENT_SPAN_PREFIX}.release", {"ate.actor.name": instance_id}
         ) as span:
@@ -2222,6 +2547,7 @@ class SubstrateBackendDriver(BackendDriver):
         with self._lock:
             instance = self._owned_actors.pop(instance_id, None)
             teardowns = self._teardowns
+            delete_seq = self._ttl_reap_seq
 
         if recycle and instance:
             try:
@@ -2238,6 +2564,8 @@ class SubstrateBackendDriver(BackendDriver):
                         self._warm_paused_pool.setdefault(pool_key, []).append(instance_id)
                         self._owned_actors[instance_id] = instance
                 if pooled:
+                    if self._time_to_live_s is not None:
+                        self._ttl.set_state_nowait(instance_id, "pooled")
                     self._observe("warm_add", 1)
                     logger.info("Recycled actor %s to paused warm pool", instance_id)
                     return
@@ -2252,20 +2580,35 @@ class SubstrateBackendDriver(BackendDriver):
                 # Cancelled during suspend(): own it again, for the run's
                 # reap; after a teardown since the pop, delete it.
                 self._return_popped(instance_id, instance, teardowns)
+                with self._lock:
+                    torn_down = not self._may_pool(teardowns)
+                if torn_down:
+                    self._ttl.remove_nowait(instance_id)
                 raise
 
+        removed_ttl = None
         try:
+            removed_ttl = await self._ttl.remove_for_delete_async(instance_id)
             await self._client_for(instance_id).delete(instance_id, atespace=self.atespace)
         except NotFoundError:
             logger.info("Environment %s was already deleted", instance_id)
             return
-        except BaseException:
+        except BaseException as exc:
             # Own it again, so the run's reap retries the delete. After a
             # teardown since the pop (the recycle saw it, or it ran during
             # this delete) no reap of the run follows: a background delete
             # retries it, and the actor stays owned for any reap.
             if instance is not None:
                 self._return_popped(instance_id, instance, teardowns)
+                if removed_ttl is not None:
+                    if isinstance(exc, Exception):
+                        await self._restore_ttl_after_failed_delete_async(
+                            instance_id, removed_ttl, teardowns, delete_seq
+                        )
+                    else:
+                        self._restore_ttl_after_failed_delete_nowait(
+                            instance_id, removed_ttl, teardowns, delete_seq
+                        )
             raise
         logger.info("Deleted environment %s", instance_id)
 
@@ -2274,6 +2617,7 @@ class SubstrateBackendDriver(BackendDriver):
 
     async def reap_async(self, run_id: str) -> int:
         """Force delete all environments tagged with this run_id and all warm pool actors."""
+        self._ttl.recover_if_loop_closed(asyncio.get_running_loop())
         with start_span(self.tracer, f"{CLIENT_SPAN_PREFIX}.reap", {"ate_env.run_id": run_id}):
             return await self._reap_internal(run_id)
 
@@ -2322,6 +2666,8 @@ class SubstrateBackendDriver(BackendDriver):
             ]
             to_reap = list(dict.fromkeys(to_reap + warm_actors))
             record_reap_targets(self._reap_targets, run_id, to_reap)
+            self._ttl_reap_seq += 1
+            reap_seq = self._ttl_reap_seq
         # The pool is empty now; the gauge follows, so a direct reap (not
         # through a fleet, which also resets it) keeps the two equal (P-9).
         if warm_actors:
@@ -2361,10 +2707,13 @@ class SubstrateBackendDriver(BackendDriver):
                 raise
 
         try:
+            await self._ttl.remove_for_teardown_async(
+                to_reap, run_id=run_id, teardown_gen=reap_seq
+            )
             await asyncio.gather(*[_reap_one(aid) for aid in to_reap], return_exceptions=True)
         except BaseException:
-            # A _reap_one that close() cancelled before its first step ran no
-            # handler of its own.
+            # A cancel during TTL removal or before _reap_one's first step ran
+            # no per-actor handler of its own.
             for aid in to_reap:
                 self._delete_unreaped_in_close(aid)
             raise

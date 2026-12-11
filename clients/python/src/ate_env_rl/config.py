@@ -81,6 +81,37 @@ def warm_knob_error(
 # environments never share an id with those.
 WARM_POOL_RUN_ID = "warm-pool"
 
+# Minimum environment time to live in seconds (3x envstore.SweepInterval, 30 s,
+# in internal/envstore/envstore.go). Both constants must change together.
+MIN_TIME_TO_LIVE_S: float = 90.0
+# Upper bound matching protobuf Duration max (10,000 years, same as WARM_MAX_PROBE_TIMEOUT_S).
+MAX_TIME_TO_LIVE_S: float = float(WARM_MAX_PROBE_TIMEOUT_S)
+
+
+def validate_time_to_live_s(value: Any, *, allow_none: bool = True) -> float | None:
+    """Validate an environment time to live in seconds against [MIN_TIME_TO_LIVE_S, MAX_TIME_TO_LIVE_S]."""
+    if value is None:
+        if allow_none:
+            return None
+        raise ValidationError(
+            f"time_to_live_s must be a finite number between {MIN_TIME_TO_LIVE_S:g} and "
+            f"{MAX_TIME_TO_LIVE_S:g} seconds, got None"
+        )
+    msg = (
+        f"time_to_live_s must be a finite number between {MIN_TIME_TO_LIVE_S:g} and "
+        f"{MAX_TIME_TO_LIVE_S:g} seconds, got {value!r}"
+    )
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValidationError(msg)
+    try:
+        val = float(value)
+        finite = math.isfinite(val)
+    except OverflowError as err:
+        raise ValidationError(msg) from err
+    if not finite or val < MIN_TIME_TO_LIVE_S or val > MAX_TIME_TO_LIVE_S:
+        raise ValidationError(msg)
+    return val
+
 
 class ValidationError(ValueError):
     """Configuration validation error."""
@@ -322,6 +353,7 @@ class FleetConfig:
     acquire_timeout_s: float = 180.0
     ready_timeout_s: float = 180.0
     step_timeout_s: float = 120.0
+    time_to_live_s: float | None = None
     auth_token: SecretStr | None = None
 
     # Telemetry
@@ -454,6 +486,10 @@ class FleetConfig:
         if self.step_timeout_s <= 0:
             raise ValidationError(f"step_timeout_s must be > 0, got {self.step_timeout_s}")
         object.__setattr__(self, "step_timeout_s", float(self.step_timeout_s))
+
+        object.__setattr__(
+            self, "time_to_live_s", validate_time_to_live_s(self.time_to_live_s, allow_none=True)
+        )
 
         if self.auth_token is not None and not isinstance(self.auth_token, SecretStr):
             object.__setattr__(self, "auth_token", SecretStr(str(self.auth_token)))
