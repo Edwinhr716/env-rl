@@ -368,6 +368,7 @@ FLEET_LABELS = {
     "ate_env_fleet_tasks_total": ("strategy", "status"),
     "ate_env_fleet_warm_replicas": ("backend",),
     "ate_env_fleet_release_failures_total": ("backend",),
+    "ate_env_fleet_faults_total": ("strategy", "backend", "tier", "category"),
 }
 CLIENT_FAMILIES = (
     "ate_env_client_acquire_seconds", "ate_env_client_exec_seconds",
@@ -1573,6 +1574,14 @@ def test_task_done_with_exc_requires_phase_ac23():
             "ate_env_fleet_task_latency_seconds_count",
             {"strategy": "naive", "backend": "mock", "family": "fam", "status": "error"},
         ) is None
+        fault_samples = [
+            s
+            for fam in reg.collect()
+            if fam.name == "ate_env_fleet_faults"
+            for s in fam.samples
+            if s.name == "ate_env_fleet_faults_total"
+        ]
+        assert fault_samples == []
 
 
 def test_legacy_task_done_without_exc_stays_unclassified_ac23():
@@ -2019,3 +2028,468 @@ async def test_empty_run_report_has_null_infra_fault_rate_ac24():
     assert afc["infra_fault_rate"] is None
     assert afc["meets_target"] is None
     assert "infra_fault_rate=n/a" in async_fleet.report.summary()
+
+
+# --- Hypothesis property-based test for fault tiers (AC-27 / P-25) --------- #
+
+_MISLEADING_FRAGMENTS = (
+    "no capacity available right now",
+    "sandbox crashed unexpectedly",
+    "OOM killer terminated container",
+    "STDOUT: api_key=sk-live-secret-999\nSTDERR: traceback line 2",
+    "deadline exceeded while connecting",
+    "grpc UNAVAILABLE: transport closing",
+    "",
+)
+
+_OUTCOME_KINDS = (
+    "ok",
+    "legacy_error",
+    "legacy_cancelled",
+    # Tier 1 before_episode
+    "t1_no_capacity",
+    "t1_start_cause_timeout",
+    "t1_start_cause_asyncio_timeout",
+    "t1_start_cause_deadline_rpc",
+    "t1_start_cause_unavail_rpc",
+    "t1_start_crashed_before",
+    "t1_timeout",
+    "t1_asyncio_timeout",
+    "t1_rpc_deadline",
+    "t1_rpc_unavail",
+    "t1_rpc_resource_exhausted",
+    "t1_rpc_unimplemented",
+    "t1_unavail_deadline_status",
+    "t1_unavail",
+    "t1_preflight",
+    "t1_protocol",
+    "t1_non_sdk_value_error",
+    # Tier 2 policy
+    "t2_cmd_exit1",
+    "t2_cmd_oom_137",
+    "t2_cmd_timeout",
+    "t2_cmd_start",
+    "t2_file_not_found",
+    "t2_not_found",
+    "t2_invalid_arg",
+    "t2_wrapped_perm_denied",
+    "t2_wrapped_invalid_arg",
+    "t2_wrapped_failed_precond",
+    "t2_user_value_error",
+    "t2_user_runtime_error",
+    "t2_cancelled_error",
+    "t2_keyboard_interrupt",
+    # Tier 3 during_episode
+    "t3_sandbox_crash",
+    "t3_wake_resume_none",
+    "t3_infra_other",
+    "t3_unavail",
+    "t3_protocol",
+    "t3_rpc_unavail",
+    "t3_rpc_internal",
+)
+
+
+def _build_p25_outcome(kind: str, msg: str) -> tuple[str, BaseException | None, str | None, str]:
+    """Build (status, exc, phase, client_op) for one generated AC-27 outcome."""
+    import asyncio
+
+    import grpc
+
+    from ate_env_rl.errors import (
+        START_FAILURE_CRASHED,
+        START_FAILURE_NO_CAPACITY,
+        CommandExecutionError,
+        CommandStartError,
+        CommandTimeoutError,
+        FailedPreconditionError,
+        InfrastructureError,
+        InvalidArgumentError,
+        NotFoundError,
+        PermissionDeniedError,
+        PreflightError,
+        RpcError,
+        SandboxProtocolError,
+        SandboxStartError,
+        SandboxUnavailableError,
+    )
+    from ate_env_rl.types import ExecResult
+
+    if kind == "ok":
+        return ("ok", None, None, "exec")
+    if kind == "legacy_error":
+        return ("error", None, None, "exec")
+    if kind == "legacy_cancelled":
+        return ("cancelled", None, None, "exec")
+
+    # Tier 1 (before_episode)
+    if kind == "t1_no_capacity":
+        return ("error", SandboxStartError(msg, reason=START_FAILURE_NO_CAPACITY), "before_episode", "acquire")
+    if kind == "t1_start_cause_timeout":
+        return ("error", _with_cause(SandboxStartError(msg), TimeoutError(msg)), "before_episode", "acquire")
+    if kind == "t1_start_cause_asyncio_timeout":
+        return ("error", _with_cause(SandboxStartError(msg), asyncio.TimeoutError(msg)), "before_episode", "acquire")
+    if kind == "t1_start_cause_deadline_rpc":
+        return ("error", _with_cause(SandboxStartError(msg), RpcError(msg, grpc.StatusCode.DEADLINE_EXCEEDED)), "before_episode", "acquire")
+    if kind == "t1_start_cause_unavail_rpc":
+        return ("error", _with_cause(SandboxStartError(msg), RpcError(msg, grpc.StatusCode.UNAVAILABLE)), "before_episode", "acquire")
+    if kind == "t1_start_crashed_before":
+        return ("error", SandboxStartError(msg, reason=START_FAILURE_CRASHED), "before_episode", "create_environment")
+    if kind == "t1_timeout":
+        return ("error", TimeoutError(msg), "before_episode", "acquire")
+    if kind == "t1_asyncio_timeout":
+        return ("error", asyncio.TimeoutError(msg), "before_episode", "acquire")
+    if kind == "t1_rpc_deadline":
+        return ("error", RpcError(msg, grpc.StatusCode.DEADLINE_EXCEEDED), "before_episode", "create_environment")
+    if kind == "t1_rpc_unavail":
+        return ("error", RpcError(msg, grpc.StatusCode.UNAVAILABLE), "before_episode", "create_environment")
+    if kind == "t1_rpc_resource_exhausted":
+        return ("error", RpcError(msg, grpc.StatusCode.RESOURCE_EXHAUSTED), "before_episode", "create_environment")
+    if kind == "t1_rpc_unimplemented":
+        return ("error", RpcError(msg, grpc.StatusCode.UNIMPLEMENTED), "before_episode", "create_environment")
+    if kind == "t1_unavail_deadline_status":
+        return ("error", SandboxUnavailableError(msg, status="grpc DEADLINE_EXCEEDED"), "before_episode", "acquire")
+    if kind == "t1_unavail":
+        return ("error", SandboxUnavailableError(msg, status="grpc UNAVAILABLE"), "before_episode", "acquire")
+    if kind == "t1_preflight":
+        return ("error", PreflightError(msg), "before_episode", "acquire")
+    if kind == "t1_protocol":
+        return ("error", SandboxProtocolError(msg), "before_episode", "acquire")
+    if kind == "t1_non_sdk_value_error":
+        return ("error", ValueError(msg), "before_episode", "acquire")
+
+    # Tier 2 (policy)
+    if kind == "t2_cmd_exit1":
+        return (
+            "error",
+            CommandExecutionError(msg, result=ExecResult(exit_code=1, stdout=msg, stderr=msg, timed_out=False)),
+            "during_episode",
+            "exec",
+        )
+    if kind == "t2_cmd_oom_137":
+        return (
+            "error",
+            CommandExecutionError(msg, result=ExecResult(exit_code=137, stdout=msg, stderr=msg, timed_out=False)),
+            "during_episode",
+            "exec",
+        )
+    if kind == "t2_cmd_timeout":
+        return (
+            "error",
+            CommandTimeoutError(msg, result=ExecResult(exit_code=None, stdout=msg, stderr=msg, timed_out=True)),
+            "during_episode",
+            "exec",
+        )
+    if kind == "t2_cmd_start":
+        return ("error", CommandStartError(msg), "during_episode", "exec")
+    if kind == "t2_file_not_found":
+        return ("error", FileNotFoundError(msg), "during_episode", "read_file")
+    if kind == "t2_not_found":
+        return ("error", NotFoundError(msg), "during_episode", "get_environment")
+    if kind == "t2_invalid_arg":
+        return ("error", InvalidArgumentError(msg), "during_episode", "set_environment_egress_policy")
+    if kind == "t2_wrapped_perm_denied":
+        return ("error", _with_cause(InfrastructureError(msg), PermissionDeniedError(msg)), "during_episode", "write_file")
+    if kind == "t2_wrapped_invalid_arg":
+        return ("error", _with_cause(SandboxProtocolError(msg), InvalidArgumentError(msg)), "during_episode", "write_file")
+    if kind == "t2_wrapped_failed_precond":
+        return ("error", _with_cause(InfrastructureError(msg), FailedPreconditionError(msg)), "during_episode", "exec")
+    if kind == "t2_user_value_error":
+        return ("error", ValueError(msg), "during_episode", "shell")
+    if kind == "t2_user_runtime_error":
+        return ("error", RuntimeError(msg), "during_episode", "shell")
+    if kind == "t2_cancelled_error":
+        return ("cancelled", asyncio.CancelledError(msg), "during_episode", "exec")
+    if kind == "t2_keyboard_interrupt":
+        return ("cancelled", KeyboardInterrupt(msg), "during_episode", "exec")
+
+    # Tier 3 (during_episode)
+    if kind == "t3_sandbox_crash":
+        return ("error", SandboxStartError(msg, reason=START_FAILURE_CRASHED), "during_episode", "exec")
+    if kind == "t3_wake_resume_none":
+        return ("error", SandboxStartError(msg), "during_episode", "exec")
+    if kind == "t3_infra_other":
+        return ("error", InfrastructureError(msg), "during_episode", "exec")
+    if kind == "t3_unavail":
+        return ("error", SandboxUnavailableError(msg, status="grpc UNAVAILABLE"), "during_episode", "read_file")
+    if kind == "t3_protocol":
+        return ("error", SandboxProtocolError(msg), "during_episode", "write_file")
+    if kind == "t3_rpc_unavail":
+        return ("error", RpcError(msg, grpc.StatusCode.UNAVAILABLE), "during_episode", "fork_environment")
+    if kind == "t3_rpc_internal":
+        return ("error", RpcError(msg, grpc.StatusCode.INTERNAL), "during_episode", "start_process")
+    raise AssertionError(f"unexpected outcome kind: {kind}")
+
+
+_TIER2_KINDS = tuple(k for k in _OUTCOME_KINDS if k.startswith("t2_"))
+
+_P25_OTEL_TRACER = None
+_P25_OTEL_EXPORTER = None
+
+
+def _p25_local_tracer():
+    """Return a local (non-global) OTel tracer + InMemorySpanExporter when tracing extra exists."""
+    global _P25_OTEL_TRACER, _P25_OTEL_EXPORTER
+    if _P25_OTEL_TRACER is None:
+        try:
+            from opentelemetry.sdk.trace import TracerProvider
+            from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+            from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+                InMemorySpanExporter,
+            )
+        except ImportError:
+            return None, None
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        _P25_OTEL_TRACER = provider.get_tracer("p25_test")
+        _P25_OTEL_EXPORTER = exporter
+    _P25_OTEL_EXPORTER.clear()
+    return _P25_OTEL_TRACER, _P25_OTEL_EXPORTER
+
+
+_p25_outcome_st = st.tuples(
+    st.sampled_from(_OUTCOME_KINDS),
+    st.one_of(
+        st.sampled_from(_MISLEADING_FRAGMENTS),
+        st.text(min_size=0, max_size=40),
+    ),
+)
+
+
+@settings(max_examples=120, deadline=None)
+@given(
+    outcomes=st.lists(_p25_outcome_st, min_size=0, max_size=40),
+    target_rate=st.floats(min_value=1e-6, max_value=1.0, allow_nan=False, allow_infinity=False),
+    tier2_replacement=st.sampled_from(_TIER2_KINDS),
+    alt_suffix=st.text(min_size=1, max_size=24),
+)
+@example(outcomes=[], target_rate=0.02, tier2_replacement="t2_cmd_exit1", alt_suffix="alt")
+@example(
+    outcomes=[("ok", ""), ("t2_cmd_oom_137", "OOM"), ("t2_cancelled_error", "cancel")],
+    target_rate=0.02,
+    tier2_replacement="t2_cmd_timeout",
+    alt_suffix="alt",
+)
+@example(
+    outcomes=[("legacy_error", ""), ("t1_no_capacity", "no capacity"), ("t3_sandbox_crash", "crashed")],
+    target_rate=0.02,
+    tier2_replacement="t2_user_value_error",
+    alt_suffix="alt",
+)
+def test_fault_tier_accounting_properties_ac27(
+    outcomes, target_rate, tier2_replacement, alt_suffix
+):
+    """AC-27 / P-25: fault-tier accounting, tier 2 invariance, message invariance, closed labels."""
+    from ate_env_rl.faults import (
+        FAULT_TIER_POLICY,
+        PERMITTED_FAULT_PAIRS,
+        classify_fault,
+        format_fault_detail,
+    )
+    from ate_env_rl.telemetry import tracing as client_tracing
+
+    try:
+        import prometheus_client as prom
+    except ImportError:
+        prom = None
+
+    tracer, exporter = _p25_local_tracer()
+
+    # Fresh isolated Prometheus registries when metrics extra is installed.
+    fleet_reg = prom.CollectorRegistry() if prom is not None else None
+    obs = Observer(
+        ObservabilityConfig(enable_metrics=prom is not None, target_rate=target_rate),
+        registry=fleet_reg,
+    )
+    obs.tracer = tracer
+
+    prev_client_faults = client_metrics._CLIENT_FAULTS
+    prev_enabled = client_metrics._ENABLED
+    client_reg = None
+    if prom is not None:
+        client_reg = prom.CollectorRegistry()
+        client_metrics._CLIENT_FAULTS = prom.Counter(
+            "ate_env_client_faults_total",
+            "Client faults (P-25 isolated)",
+            ["operation", "tier", "category"],
+            registry=client_reg,
+        )
+        client_metrics._ENABLED = True
+
+    try:
+        # AC-27.1: phase=None with exc always raises ValueError with zero side effects.
+        with obs.run("p25", backend="mock") as rep:
+            with pytest.raises(ValueError, match="phase"):
+                obs.task_done("mock", "fam", "error", 0.1, exc=RuntimeError("probe"), phase=None)
+            assert (rep.tasks_ok, rep.tasks_err) == (0, 0)
+            if fleet_reg is not None:
+                assert (
+                    fleet_reg.get_sample_value(
+                        "ate_env_fleet_tasks_total", {"strategy": "p25", "status": "error"}
+                    )
+                    is None
+                )
+                assert [
+                    s
+                    for fam in fleet_reg.collect()
+                    if fam.name == "ate_env_fleet_faults"
+                    for s in fam.samples
+                    if s.name == "ate_env_fleet_faults_total"
+                ] == []
+
+            alt_rep = RunReport("p25", target_rate=target_rate)
+            swapped_rep = RunReport("p25", target_rate=target_rate)
+            swapped_one_ok = False
+            has_legacy_unclassified = False
+            sentinels: list[str] = []
+
+            for idx, (kind, raw_msg) in enumerate(outcomes):
+                sentinel = f"P25_SECRET_{idx}_TOKEN"
+                sentinels.append(sentinel)
+                msg_a = f"{sentinel}:{raw_msg}"
+                msg_b = f"ALT_SECRET_{idx}_{alt_suffix}:different text"
+
+                status, exc_a, phase, op = _build_p25_outcome(kind, msg_a)
+                _, exc_b, _, _ = _build_p25_outcome(kind, msg_b)
+
+                obs.task_done("mock", "fam", status, 0.1, exc=exc_a, phase=phase)
+                alt_rep.add_task(status, exc=exc_b, phase=phase)
+
+                if status == "ok" and not swapped_one_ok:
+                    swapped_one_ok = True
+                    sw_status, sw_exc, sw_phase, _ = _build_p25_outcome(tier2_replacement, msg_a)
+                    swapped_rep.add_task(sw_status, exc=sw_exc, phase=sw_phase)
+                else:
+                    swapped_rep.add_task(status, exc=exc_a, phase=phase)
+
+                if status != "ok" and exc_a is None:
+                    has_legacy_unclassified = True
+                elif status != "ok" and exc_a is not None:
+                    assert phase is not None and exc_b is not None
+                    pair_a = classify_fault(exc_a, phase)
+                    pair_b = classify_fault(exc_b, phase)
+                    assert pair_a == pair_b
+                    assert pair_a in PERMITTED_FAULT_PAIRS
+                    detail_a = format_fault_detail(exc_a, pair_a[0])
+                    detail_b = format_fault_detail(exc_b, pair_b[0])
+                    assert detail_a == detail_b
+                    if pair_a[0] == FAULT_TIER_POLICY:
+                        assert detail_a is None
+                    else:
+                        assert isinstance(detail_a, str) and detail_a
+                        assert len(detail_a) <= 200
+                        assert "\n" not in detail_a and "\r" not in detail_a
+                        assert sentinel not in detail_a
+
+                    # Exercise client fault counter + span attributes on the same failure.
+                    client_metrics.record_client_fault(op, exc_a, phase)
+                    if tracer is not None:
+                        span_phase = "acquire" if phase == "before_episode" else "process"
+                        try:
+                            with obs.phase(span_phase, backend="mock", family="fam"):
+                                raise exc_a
+                        except BaseException:
+                            pass
+                        with client_tracing.start_span(tracer, f"ate_env_client.{op}") as sp:
+                            client_tracing.set_fault_attributes(sp, exc_a, phase)
+
+        fc = rep.to_dict()["fault_classification"]
+        alt_fc = alt_rep.to_dict()["fault_classification"]
+        swapped_fc = swapped_rep.to_dict()["fault_classification"]
+
+        # 1. infra_dropped == tier1_dropped + tier3_dropped
+        assert fc["infra_dropped"] == fc["tier1_dropped"] + fc["tier3_dropped"]
+
+        # 2. Tier sum <= tasks_err (== when every failed task passes exc), all_rollouts == ok + err
+        tier_sum = fc["tier1_dropped"] + fc["tier2_policy"] + fc["tier3_dropped"]
+        assert fc["all_rollouts"] == rep.tasks_ok + rep.tasks_err == len(outcomes)
+        assert tier_sum <= rep.tasks_err
+        if not has_legacy_unclassified:
+            assert tier_sum == rep.tasks_err
+        else:
+            assert tier_sum < rep.tasks_err
+
+        # 3. Empty-run null invariant
+        if fc["all_rollouts"] == 0:
+            assert fc["infra_fault_rate"] is None
+            assert fc["meets_target"] is None
+        else:
+            assert fc["infra_fault_rate"] == round(fc["infra_dropped"] / fc["all_rollouts"], 6)
+            assert fc["meets_target"] is ((fc["infra_dropped"] / fc["all_rollouts"]) < target_rate)
+
+        # 4. Tier 2 invariance: replacing an ok task with any tier2_policy leaves infra metrics unchanged
+        assert swapped_fc["infra_dropped"] == fc["infra_dropped"]
+        assert swapped_fc["infra_fault_rate"] == fc["infra_fault_rate"]
+        assert swapped_fc["meets_target"] == fc["meets_target"]
+        if outcomes and all(
+            k == "ok" or k.startswith("t2_") or k.startswith("legacy_") for k, _ in outcomes
+        ):
+            assert fc["infra_dropped"] == 0
+            assert fc["infra_fault_rate"] == 0.0
+            assert fc["meets_target"] is True
+
+        # 5. Message-string invariance across the whole RunReport.fault_classification
+        assert fc == alt_fc
+
+        # 6. Closed Go pairs & detail omission/allowlist on RunReport
+        assert sum(c["dropped"] for c in fc["categories"]) == tier_sum
+        for cat in fc["categories"]:
+            assert (cat["tier"], cat["category"]) in PERMITTED_FAULT_PAIRS
+            if cat["tier"] == FAULT_TIER_POLICY:
+                assert "example_err" not in cat
+            elif "example_err" in cat:
+                assert len(cat["example_err"]) <= 200
+                assert "\n" not in cat["example_err"] and "\r" not in cat["example_err"]
+                for s in sentinels:
+                    assert s not in cat["example_err"]
+
+        # 7. Prometheus fleet + client fault counters stay strictly within Go's 13 pairs
+        if fleet_reg is not None and client_reg is not None:
+            fleet_total = 0.0
+            for fam in fleet_reg.collect():
+                if fam.name == "ate_env_fleet_faults":
+                    for s in fam.samples:
+                        if s.name == "ate_env_fleet_faults_total":
+                            assert (s.labels["tier"], s.labels["category"]) in PERMITTED_FAULT_PAIRS
+                            fleet_total += s.value
+            err_c = fleet_reg.get_sample_value(
+                "ate_env_fleet_tasks_total", {"strategy": "p25", "status": "error"}
+            ) or 0.0
+            can_c = fleet_reg.get_sample_value(
+                "ate_env_fleet_tasks_total", {"strategy": "p25", "status": "cancelled"}
+            ) or 0.0
+            assert fleet_total == tier_sum
+            if not has_legacy_unclassified:
+                assert fleet_total == err_c + can_c
+            else:
+                assert fleet_total < err_c + can_c
+
+            client_total = 0.0
+            for fam in client_reg.collect():
+                if fam.name == "ate_env_client_faults":
+                    for s in fam.samples:
+                        if s.name == "ate_env_client_faults_total":
+                            assert s.labels["operation"] in client_metrics.CLIENT_FAULT_OPERATIONS
+                            assert (s.labels["tier"], s.labels["category"]) in PERMITTED_FAULT_PAIRS
+                            client_total += s.value
+            assert client_total == tier_sum
+
+        # 8. OTel spans: closed pairs, tier 2 omits detail, tier 1/3 never leak message text
+        if exporter is not None:
+            for sp in exporter.get_finished_spans():
+                if "ate_env.fault.tier" not in sp.attributes:
+                    continue
+                attrs = dict(sp.attributes)
+                assert (attrs["ate_env.fault.tier"], attrs["ate_env.fault.category"]) in PERMITTED_FAULT_PAIRS
+                if attrs["ate_env.fault.tier"] == FAULT_TIER_POLICY:
+                    assert "ate_env.fault.detail" not in attrs
+                else:
+                    detail = attrs["ate_env.fault.detail"]
+                    assert isinstance(detail, str) and 0 < len(detail) <= 200
+                    assert "\n" not in detail and "\r" not in detail
+                    for s in sentinels:
+                        assert s not in detail
+    finally:
+        client_metrics._CLIENT_FAULTS = prev_client_faults
+        client_metrics._ENABLED = prev_enabled
