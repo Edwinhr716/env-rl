@@ -17,14 +17,21 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.metadata
 import inspect
 import json
 import logging
 import math
+import os
 import re
+import shutil
+import subprocess
+import sys
+import sysconfig
 import time
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, TypeVar
 
 import grpc
@@ -63,6 +70,7 @@ from ate_env_rl import (
 from ate_env_rl._gen.ateenv.v1alpha import env_pb2
 from ate_env_rl.backend.base import BackendDriver
 from ate_env_rl.backend.mock import MockBackendDriver
+from ate_env_rl.cli import main as cli_main
 from ate_env_rl.config import ValidationError
 from ate_env_rl.errors import FailedPreconditionError
 from ate_env_rl.runtime.mock import MockRuntimeHook
@@ -982,3 +990,201 @@ async def test_fl73_verify_by_label_settle_catches_late_appearance():
     )
     assert clean_rep == TeardownReport(checked=0) and clean_rep.clean
     assert sleeps == [pytest.approx(0.5), pytest.approx(0.5)] and now[0] >= 1.0
+
+
+# ---------------------------------------------------------------------------
+# FL-75 to FL-77: ate-env-fleet CLI (reap, reap-orphans, verify, check, runs)
+# ---------------------------------------------------------------------------
+
+
+def _run_cli_proc(
+    args: list[str], *, module: bool = False, env_extra: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    if env_extra:
+        env.update(env_extra)
+    if module:
+        cmd = [sys.executable, "-m", "ate_env_rl.cli", *args]
+    else:
+        candidates = [
+            Path(sys.executable).with_name("ate-env-fleet"),
+            Path(sysconfig.get_path("scripts")) / "ate-env-fleet",
+        ]
+        exe = next((str(p) for p in candidates if p.exists()), shutil.which("ate-env-fleet"))
+        assert exe is not None, "expected console script ate-env-fleet to be installed"
+        cmd = [exe, *args]
+    return subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
+
+
+async def test_fl75_cli_reap_and_dry_run_exit_codes(fake_stack, monkeypatch, capsys):
+    eps = [ep for ep in importlib.metadata.entry_points(group="console_scripts") if ep.name == "ate-env-fleet"]
+    assert len(eps) == 1 and eps[0].value == "ate_env_rl.cli:main"
+
+    client, fakes = fake_stack
+    fakes.environments.environment_store = True
+    monkeypatch.setenv("ATE_ENV_API_TARGET", client.endpoint)
+    fakes.environments.seed_env("c1", labels={FLEET_RUN_ID_LABEL: "cli-r1", FLEET_OWNER_LABEL: "o1"})
+    fakes.environments.seed_env("c2", labels={FLEET_RUN_ID_LABEL: "cli-r1", FLEET_OWNER_LABEL: "o2"})
+
+    proc_txt = await asyncio.to_thread(_run_cli_proc, ["reap", "--run-id", "cli-r1", "--dry-run"], env_extra={"ATE_ENV_API_TARGET": client.endpoint})
+    assert proc_txt.returncode == 0 and "dry-run matched=2" in proc_txt.stdout
+    assert "c1" in proc_txt.stdout and "c2" in proc_txt.stdout and len(fakes.environments.environments) == 2
+
+    proc = await asyncio.to_thread(_run_cli_proc, ["reap", "--run-id", "cli-r1", "--dry-run", "--json"], env_extra={"ATE_ENV_API_TARGET": client.endpoint})
+    payload = json.loads(proc.stdout)
+    assert proc.returncode == 0 and payload["matched"] == ["c1", "c2"] and payload["dry_run"] is True and payload["ok"] is True
+
+    fakes.environments.delete_fail.add("c2")
+    rc_fail = await asyncio.to_thread(cli_main, ["reap", "--run-id", "cli-r1", "--json"])
+    out_fail = json.loads(capsys.readouterr().out)
+    assert rc_fail == 1 and out_fail["deleted"] == ["c1"] and "c2" in out_fail["failed"] and not out_fail["ok"]
+
+    fakes.environments.delete_fail.clear()
+    rc_ok = await asyncio.to_thread(cli_main, ["reap", "--run-id", "cli-r1", "--owner", "o2", "--json"])
+    assert rc_ok == 0 and json.loads(capsys.readouterr().out)["deleted"] == ["c2"]
+
+    assert await asyncio.to_thread(cli_main, ["reap", "--run-id", ""]) == 2
+    assert await asyncio.to_thread(cli_main, ["reap", "--run-id", "cli-r1", "--concurrency", "2"]) == 2
+    capsys.readouterr()
+    fakes.environments.environment_store = False
+    assert await asyncio.to_thread(cli_main, ["reap", "--run-id", "cli-r1"]) == 2
+    assert "--environment-store=configmaps" in capsys.readouterr().err
+
+
+async def test_fl75_cli_reap_orphans_guards_and_failures(fake_stack, monkeypatch, capsys):
+    client, fakes = fake_stack
+    fakes.environments.environment_store = True
+    monkeypatch.setenv("ATE_ENV_API_TARGET", client.endpoint)
+    now = datetime.now(timezone.utc)
+    fakes.environments.seed_env("dead-old", labels={FLEET_RUN_ID_LABEL: "dead", FLEET_OWNER_LABEL: "o1"}, create_time=now - timedelta(seconds=120))
+    fakes.environments.seed_env("dead-young", labels={FLEET_RUN_ID_LABEL: "dead", FLEET_OWNER_LABEL: "o1"}, create_time=now - timedelta(seconds=10))
+    fakes.environments.seed_env("live-old", labels={FLEET_RUN_ID_LABEL: "live", FLEET_OWNER_LABEL: "o1"}, create_time=now - timedelta(seconds=120))
+
+    assert await asyncio.to_thread(cli_main, ["reap-orphans", "--alive-run", "live", "--dry-run"]) == 0
+    dry_txt = capsys.readouterr().out
+    assert "dry-run matched=1" in dry_txt and "dead-old" in dry_txt
+
+    assert await asyncio.to_thread(cli_main, ["reap-orphans", "--alive-run", "live", "--dry-run", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["matched"] == ["dead-old"]
+
+    fakes.environments.delete_fail.add("dead-old")
+    assert await asyncio.to_thread(cli_main, ["reap-orphans", "--alive-run", "live", "--json"]) == 1
+    assert "dead-old" in json.loads(capsys.readouterr().out)["failed"]
+
+    fakes.environments.delete_fail.clear()
+    assert await asyncio.to_thread(cli_main, ["reap-orphans", "--run-id", "dead", "--alive-owner", "o-other", "--min-age-s", "0", "--json"]) == 0
+    assert set(json.loads(capsys.readouterr().out)["deleted"]) == {"dead-old", "dead-young"}
+    assert await asyncio.to_thread(cli_main, ["reap-orphans"]) == 2
+    capsys.readouterr()
+
+
+async def test_fl75_cli_verify_and_auth_env(fake_stack, tmp_path, monkeypatch, capsys):
+    client, fakes = fake_stack
+    fakes.environments.environment_store = True
+    fakes.environments.required_auth_token = "tok-secret"
+    endpoint = client.endpoint
+
+    assert await asyncio.to_thread(cli_main, ["--endpoint", endpoint, "verify", "--run-id", "r1"]) == 2
+    capsys.readouterr()
+
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "tok-secret")
+    assert await asyncio.to_thread(cli_main, ["verify", "--endpoint", endpoint, "--run-id", "r1", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"checked": 0, "surviving": [], "by_status": {}, "clean": True}
+    assert await asyncio.to_thread(cli_main, ["verify", "--endpoint", endpoint, "--run-id", "r1"]) == 0
+    assert "clean: 0 surviving environments" in capsys.readouterr().out
+
+    monkeypatch.setenv("SUBSTRATE_ENV_AUTH_TOKEN", "wrong-token")
+    tok_file = tmp_path / "token"
+    tok_file.write_text("  tok-secret\n", encoding="utf-8")
+    fakes.environments.seed_env("surv-1", labels={FLEET_RUN_ID_LABEL: "r1", FLEET_OWNER_LABEL: "o1"})
+
+    proc = await asyncio.to_thread(
+        _run_cli_proc,
+        ["verify", "--endpoint", endpoint, "--auth-token-file", str(tok_file), "--run-id", "r1", "--settle-s", "0.0", "--json"],
+    )
+    assert proc.returncode == 1
+    assert json.loads(proc.stdout) == {"checked": 1, "surviving": ["surv-1"], "by_status": {"RUNNING": 1}, "clean": False}
+
+    m_ok = await asyncio.to_thread(
+        _run_cli_proc,
+        ["verify", "--endpoint", endpoint, "--auth-token-file", str(tok_file), "--run-id", "r1"],
+        module=True,
+    )
+    assert m_ok.returncode == 1 and "surviving=1" in m_ok.stdout and "surv-1" in m_ok.stdout
+
+    empty_file = tmp_path / "empty"
+    empty_file.write_text("  \n", encoding="utf-8")
+    for bad_tok in (str(empty_file), str(tmp_path / "missing")):
+        bad_proc = await asyncio.to_thread(
+            _run_cli_proc,
+            ["verify", "--endpoint", endpoint, "--auth-token-file", bad_tok, "--run-id", "r1"],
+            module=True,
+        )
+        assert bad_proc.returncode == 2
+    assert await asyncio.to_thread(cli_main, ["verify", "--endpoint", endpoint, "--run-id", "r1", "--poll-s", "0.1"]) == 2
+    capsys.readouterr()
+
+
+async def test_fl76_cli_check_passes_and_names_both_missing_flags(fake_stack, capsys):
+    client, fakes = fake_stack
+
+    fakes.environments.environment_store = True
+    assert await asyncio.to_thread(cli_main, ["check", "--endpoint", client.endpoint, "--atespace", "team-a"]) == 0
+    assert capsys.readouterr().out == "ok: labels and ListEnvironments are enabled for atespace team-a\n"
+    assert fakes.environments.list_page_sizes == [1]
+    assert fakes.environments.list_selectors == [{"ate-env.dev/run-id": "__ate_env_fleet_check__"}]
+
+    fakes.environments.environment_store = False
+    assert await asyncio.to_thread(cli_main, ["check", "--endpoint", client.endpoint, "--atespace", "team-a"]) == 2
+    err_store = capsys.readouterr().err
+    assert err_store.count("--environment-store=configmaps") == 1 and "--environment-metadata" in err_store
+    assert "--list-environments-atespaces" not in err_store
+
+    fakes.environments.environment_store = True
+    fakes.environments.list_permission_denied_atespaces.add("team-b")
+    assert await asyncio.to_thread(cli_main, ["check", "--endpoint", client.endpoint, "--atespace", "team-b"]) == 2
+    err_perm = capsys.readouterr().err
+    assert "--list-environments-atespaces" in err_perm and "--environment-store=configmaps" not in err_perm
+
+    fakes.environments.environment_store = False
+    assert await asyncio.to_thread(cli_main, ["check", "--endpoint", client.endpoint, "--atespace", "team-b"]) == 2
+    err_both = capsys.readouterr().err
+    assert "--environment-store=configmaps" in err_both and "--environment-metadata" in err_both and "--list-environments-atespaces" in err_both
+
+    fakes.environments.server_info_unimplemented = True
+    assert await asyncio.to_thread(cli_main, ["check", "--endpoint", client.endpoint, "--atespace", "team-b"]) == 2
+    err_unimpl = capsys.readouterr().err
+    assert "--environment-store=configmaps" in err_unimpl and "--list-environments-atespaces" in err_unimpl
+    assert await asyncio.to_thread(cli_main, ["check", "--endpoint", client.endpoint, "--json"]) == 2
+    capsys.readouterr()
+
+
+async def test_fl77_cli_runs_groups_fleet_envs_and_ignores_others(fake_stack, capsys):
+    client, fakes = fake_stack
+    fakes.environments.environment_store = True
+    t1, t2 = datetime(2026, 12, 10, 10, 0, tzinfo=timezone.utc), datetime(2026, 12, 10, 11, 0, tzinfo=timezone.utc)
+    fakes.environments.seed_env("a1", labels={FLEET_RUN_ID_LABEL: "run-a", FLEET_OWNER_LABEL: "own-1"}, create_time=t2)
+    fakes.environments.seed_env("a2", labels={FLEET_RUN_ID_LABEL: "run-a", FLEET_OWNER_LABEL: "own-1"}, create_time=t1)
+    fakes.environments.seed_env("b1", labels={FLEET_RUN_ID_LABEL: "run-b", FLEET_OWNER_LABEL: "own-2"}, clear_create_time=True)
+    fakes.environments.seed_env("plain")
+    fakes.environments.seed_env("custom-only", labels={"team": "rl"})
+    fakes.environments.seed_env("run-only", labels={FLEET_RUN_ID_LABEL: "run-c"})
+    fakes.environments.seed_env("other-space", atespace="other", labels={FLEET_RUN_ID_LABEL: "run-x", FLEET_OWNER_LABEL: "own-x"})
+
+    assert await asyncio.to_thread(cli_main, ["runs", "--endpoint", client.endpoint, "--atespace", "ate-env", "--json"]) == 0
+    assert fakes.environments.list_page_sizes == [1000]
+    assert json.loads(capsys.readouterr().out) == {
+        "atespace": "ate-env",
+        "runs": [
+            {"run_id": "run-a", "owner": "own-1", "count": 2, "oldest_create_time": t1.isoformat()},
+            {"run_id": "run-b", "owner": "own-2", "count": 1, "oldest_create_time": None},
+        ],
+    }
+
+    assert await asyncio.to_thread(cli_main, ["runs", "--endpoint", client.endpoint, "--atespace", "ate-env"]) == 0
+    txt = capsys.readouterr().out
+    assert "run-a\town-1\t2" in txt and "run-b\town-2\t1\t-" in txt
+
+    fakes.environments.environment_store = False
+    assert await asyncio.to_thread(cli_main, ["runs", "--endpoint", client.endpoint, "--atespace", "ate-env"]) == 2
+    assert "--environment-store=configmaps" in capsys.readouterr().err

@@ -7,6 +7,10 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `clients/python`: `ate-env-fleet` CLI (`reap`, `reap-orphans`, `verify`,
+  `check`, `runs`) plus server setup and reap/verify documentation for
+  fleet labeling and cross-process cleanup
+  (`docs/plans/fleet-sdk/reap-by-label.md`, FL-75 to FL-77, FL-79, #137).
 - Python SDK fault-tier Prometheus counters and OpenTelemetry span attributes
   (`ate_env_fleet_faults_total`, `ate_env_client_faults_total`,
   `ate_env.fault.{tier,category,detail}`): `Observer` registers lazy
