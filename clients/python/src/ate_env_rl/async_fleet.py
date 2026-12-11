@@ -21,9 +21,12 @@ generation with background sandbox pre-warming and non-blocking batch acquisitio
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import inspect
 import logging
+import threading
 import time
+import weakref
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
@@ -55,6 +58,12 @@ from .types import (
 logger = logging.getLogger("sandbox_sdk.async_fleet")
 
 
+@dataclasses.dataclass
+class _InFlightTtlCheck:
+    task: asyncio.Task[None]
+    waiters: int = 0
+
+
 class AsyncSandboxFleet:
     """Awaitable, natively asynchronous wrapper over `SandboxFleet`.
 
@@ -80,6 +89,10 @@ class AsyncSandboxFleet:
                 "loop.add_signal_handler installs"
             )
         self._fleet = sync_fleet or SandboxFleet(config, driver)
+        self._ttl_check_lock = threading.Lock()
+        self._ttl_check_inflight: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, _InFlightTtlCheck
+        ] = weakref.WeakKeyDictionary()
 
     def close(self, *, wait: bool = True) -> None:
         """Close fleet resources; blocks the calling thread.
@@ -155,12 +168,105 @@ class AsyncSandboxFleet:
         return self._fleet.preflight_coverage
 
     # --- Awaitable Lifecycle Methods ---
-    async def preflight(self) -> None:
-        if hasattr(self.backend, "preflight_async"):
-            with self.observer.phase("preflight", backend=self._backend_label):
-                await self.backend.preflight_async()
+    def _require_ttl_methods(self) -> None:
+        has_check = hasattr(self.backend, "check_time_to_live_async") or hasattr(
+            self.backend, "check_time_to_live"
+        )
+        has_configure = hasattr(self.backend, "configure_time_to_live")
+        if not (has_check and has_configure):
+            raise PreflightError(
+                f"{type(self.backend).__name__} does not support time_to_live_s"
+            )
+
+    async def _check_time_to_live_backend_async(
+        self, *, timeout_s: float | None = None
+    ) -> None:
+        if hasattr(self.backend, "check_time_to_live_async"):
+            check_fn = self.backend.check_time_to_live_async
+            if timeout_s is not None and SandboxFleet._accepts_timeout_s(check_fn):
+                await check_fn(timeout_s=timeout_s)
+            else:
+                await check_fn()
         else:
-            await asyncio.to_thread(self._fleet.preflight)
+            check_fn = self.backend.check_time_to_live
+            if timeout_s is not None and SandboxFleet._accepts_timeout_s(check_fn):
+                await asyncio.to_thread(check_fn, timeout_s=timeout_s)
+            else:
+                await asyncio.to_thread(check_fn)
+
+    async def _ensure_time_to_live_async(self, *, timeout_s: float | None = None) -> None:
+        ttl = self.config.time_to_live_s
+        if ttl is None:
+            return
+        self._require_ttl_methods()
+        try:
+            if not self._fleet._ttl_ready:
+                loop = asyncio.get_running_loop()
+                backend_timeout = (
+                    max(timeout_s, self.config.acquire_timeout_s)
+                    if timeout_s is not None
+                    else self.config.acquire_timeout_s
+                )
+                with self._ttl_check_lock:
+                    inflight = self._ttl_check_inflight.get(loop)
+                    if inflight is None or inflight.task.done():
+                        async def _run_check() -> None:
+                            await self._check_time_to_live_backend_async(
+                                timeout_s=backend_timeout
+                            )
+                            self._fleet._ttl_ready = True
+
+                        def _on_check_done(done_task: asyncio.Task[None]) -> None:
+                            with self._ttl_check_lock:
+                                cur = self._ttl_check_inflight.get(loop)
+                                if cur is not None and cur.task is done_task:
+                                    self._ttl_check_inflight.pop(loop, None)
+                            if not done_task.cancelled():
+                                done_task.exception()
+
+                        task = loop.create_task(_run_check(), name="ate-ttl-capability-check")
+                        task.add_done_callback(_on_check_done)
+                        inflight = _InFlightTtlCheck(task=task)
+                        if not task.done():
+                            self._ttl_check_inflight[loop] = inflight
+                    inflight.waiters += 1
+                try:
+                    if timeout_s is not None:
+                        try:
+                            await asyncio.wait_for(asyncio.shield(inflight.task), timeout=timeout_s)
+                        except asyncio.TimeoutError as e:
+                            raise PreflightError(
+                                f"Timed out checking environment TTL support after {timeout_s:g}s"
+                            ) from e
+                    else:
+                        await asyncio.shield(inflight.task)
+                finally:
+                    with self._ttl_check_lock:
+                        inflight.waiters -= 1
+                        should_cancel = inflight.waiters == 0 and not inflight.task.done()
+                        if should_cancel and self._ttl_check_inflight.get(loop) is inflight:
+                            self._ttl_check_inflight.pop(loop, None)
+                    if should_cancel:
+                        inflight.task.cancel()
+            self.backend.configure_time_to_live(ttl)
+        except NotImplementedError as e:
+            raise PreflightError(str(e)) from e
+
+    async def _ttl_preflight_check_async(self) -> PreflightCheck:
+        try:
+            self._require_ttl_methods()
+            await self._check_time_to_live_backend_async(timeout_s=self.config.acquire_timeout_s)
+        except Exception as e:
+            return PreflightCheck("time_to_live", "failed", str(e))
+        return PreflightCheck("time_to_live", "ok")
+
+    async def preflight(self) -> None:
+        with self.observer.phase("preflight", backend=self._backend_label):
+            if hasattr(self.backend, "preflight_async"):
+                await self.backend.preflight_async()
+            else:
+                await asyncio.to_thread(self.backend.preflight)
+            await self._ensure_time_to_live_async()
 
     async def preflight_report(self, strict: bool = False) -> PreflightReport:
         """As SandboxFleet.preflight_report, on the event loop (FL-4)."""
@@ -179,6 +285,15 @@ class AsyncSandboxFleet:
                 checks += await self.backend.preflight_checks_async(images)
             elif hasattr(self.backend, "preflight_checks"):
                 checks += await asyncio.to_thread(self.backend.preflight_checks, images)
+            if self.config.time_to_live_s is not None:
+                if checks[0].status != "ok":
+                    checks.append(
+                        PreflightCheck(
+                            "time_to_live", "skipped", "the connectivity check failed"
+                        )
+                    )
+                else:
+                    checks.append(await self._ttl_preflight_check_async())
             return _report(checks, strict)
 
     async def plan(self) -> FleetPlan:
@@ -219,6 +334,7 @@ class AsyncSandboxFleet:
         if self.config.preflight and self._fleet.tasks:
             await self._preflight_images(None)
         plan = await self.plan()
+        self._fleet._warn_ttl_capacity_for_plan(self.config.max_concurrent, plan)
         await self._warm_many(
             [(e.image, e.egress_policy, e.template_id, e.rootfs_image, e.replicas)
              for e in plan.entries],
@@ -278,6 +394,8 @@ class AsyncSandboxFleet:
             sized = {pool: replicas for pool in pools}
         else:
             sized = self._fleet._size_pools(self._fleet._pool_counts()[0], pools)
+        if any(rep > 0 for rep in sized.values()):
+            await self._ensure_time_to_live_async()
         self._fleet._set_warm_targets(sized)
         work = []
         for pool in pools:
@@ -288,6 +406,8 @@ class AsyncSandboxFleet:
     async def _warm_many(
         self, work: list[tuple[str, EgressPolicy | None, str, str | None, int]], wait: bool
     ) -> None:
+        if any(w[4] > 0 for w in work):
+            await self._ensure_time_to_live_async()
         self._fleet._set_warm_targets(
             {(img, _egress_policy_key(policy)): rep for img, policy, _, _, rep in work}
         )
@@ -339,6 +459,8 @@ class AsyncSandboxFleet:
         returns."""
         replicas = max(0, int(replicas))
         egress_policy = self._fleet._effective_policy(egress_policy)
+        if replicas > 0:
+            await self._ensure_time_to_live_async()
         self._fleet._set_warm_targets({(image, _egress_policy_key(egress_policy)): replicas})
         egress = _egress_kwargs(egress_policy)
         template_id, rootfs_image = await self._ensure_template_for_image_async(image)
@@ -430,6 +552,12 @@ class AsyncSandboxFleet:
             return await self._acquire_task(task_obj, timeout_s)
 
     async def _acquire_task(self, task_obj: Task, timeout_s: float | None) -> SandboxHandle:
+        to_s = timeout_s or self.config.acquire_timeout_s
+        ttl_check_start = time.monotonic()
+        await self._ensure_time_to_live_async(timeout_s=to_s)
+        remaining_to_s = to_s
+        if self.config.time_to_live_s is not None:
+            remaining_to_s = max(1e-3, to_s - (time.monotonic() - ttl_check_start))
         # ttfi starts when the caller asked for a sandbox: before the slot
         # wait, which ran already and left its length in the context.
         acquire_started_at = time.monotonic() - (current_slot_wait_s.get() or 0.0)
@@ -439,7 +567,6 @@ class AsyncSandboxFleet:
             rootfs_image = None
         else:
             template_id, rootfs_image = await self._ensure_template_for_image_async(task_obj.image)
-        to_s = timeout_s or self.config.acquire_timeout_s
 
         if hasattr(self.backend, "acquire_async"):
             with task_context(
@@ -450,7 +577,7 @@ class AsyncSandboxFleet:
                 raw_inst = await self.backend.acquire_async(
                     template_id,
                     self._fleet.run_id,
-                    timeout_s=to_s,
+                    timeout_s=remaining_to_s,
                     rootfs_image=rootfs_image,
                     **egress,
                 )
@@ -464,7 +591,7 @@ class AsyncSandboxFleet:
                     self.backend.acquire,
                     template_id,
                     self._fleet.run_id,
-                    timeout_s=to_s,
+                    timeout_s=remaining_to_s,
                     rootfs_image=rootfs_image,
                     **egress,
                 )
@@ -729,6 +856,11 @@ class AsyncSandboxFleet:
             try:
                 if self.config.preflight:
                     await self._preflight_images(report)
+                if tasks:
+                    await self._ensure_time_to_live_async()
+                    with self._fleet._lock:
+                        warm = sum(self._fleet._warm_targets.values())
+                    self._fleet._warn_ttl_capacity(max(max(1, c), warm))
                 await asyncio.gather(*(_worker(i, t) for i, t in enumerate(tasks)))
             finally:
                 # As in SandboxFleet.run(): the pass is spent when the run ends.
