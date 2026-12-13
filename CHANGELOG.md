@@ -514,13 +514,14 @@ user needs to know across them.
   front (and `ate-env manifest` prints a stderr note when combined with
   `--api-tls=podcert`). In-cluster Jobs and defaults that dial
   `ate-env-api.<namespace>.svc:7777` or `.svc.cluster.local:7777` in
-  plaintext (including `benchmarking/swebench/run-in-cluster.sh`,
-  `run-r2e-swebench.sh`, `benchmarking/scenarios/qwen3-1.7b-verl.yaml`,
+  plaintext (including `benchmarking/scenarios/qwen3-1.7b-verl.yaml`,
   `examples/Qwen3.5-*/job-fully-async.yaml`, `examples/verl_swebench`
   with default `ate-env-api.ate-env.svc.cluster.local:7777`, and
   `integrations/uni-agent` with default `ate-env-api.ate-env.svc:7777`) need
   `--api-tls=off` or an explicit `https://` endpoint with the trust bundle
-  until they move to `https://`. The Kind e2e job and
+  until they move to `https://`. The in-cluster Jobs of
+  `benchmarking/swebench/run-in-cluster.sh` and `run-r2e-swebench.sh` dial
+  `https://` by default (see their entry below). The Kind e2e job and
   `hack/ci/test_smoke.py` run over TLS (docs/plans/caller-auth, CA-22, CA-43,
   CA-19).
 - `clients/python`: recycling a fleet handle (`SandboxFleet.recycle`,
@@ -541,6 +542,15 @@ user needs to know across them.
   still pool, and a failed delete keeps the actor owned for reap
   ([docs/plans/fleet-sdk/acceptance-criteria.md](docs/plans/fleet-sdk/acceptance-criteria.md),
   `FL-58`, #139, #194).
+- `benchmarking/swebench/run-in-cluster.sh` and `run-r2e-swebench.sh` (breaking
+  against a plaintext `ate-env-api`): their in-cluster loader Jobs dial
+  `https://<service>.<namespace>.svc:7777` and trust the servicedns
+  ClusterTrustBundle, which each Job projects at
+  `/run/servicedns-ca/trust-bundle.pem` (`swebench-loader -tls-ca-file`, or
+  `SUBSTRATE_ENV_TLS_CA_FILE` for the Python loader). Against a deployment
+  rendered with `ate-env manifest --api-tls=off`, set `API_TLS=off`
+  (`run-r2e-swebench.sh --api-tls off`) to keep plaintext
+  (docs/plans/swebench-loader, SL-31, SL-32).
 - `ate-env-api` `StartProcess` retries bounded pre-guest router `Unavailable`
   errors carrying `AssignWorker prerequisite not met` (when no
   `x-ate-env-guest-caps` guest trailer is present) up to three times with
