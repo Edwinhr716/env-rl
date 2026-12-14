@@ -2822,7 +2822,9 @@ def test_oh17_concurrent_state_reads_share_one_rpc(stack, tmp_path, monkeypatch)
 
 def test_oh17_short_timeout_leader_does_not_poison_long_waiters(stack, tmp_path, monkeypatch):
     """OH-17: A short-timeout _read_state leader that times out does not arm the 5 s
-    throttle, and a concurrent longer-timeout waiter retries once and classifies CRASHED."""
+    throttle, a concurrent longer-timeout waiter retries once using its remaining
+    budget, an equal-budget waiter does not retry, and a short caller's non-timeout
+    RPC failure still arms the throttle."""
     import ate_env_openhands.workspace as wsmod
 
     api_url, state = stack
@@ -2832,10 +2834,11 @@ def test_oh17_short_timeout_leader_does_not_poison_long_waiters(stack, tmp_path,
         real_inner = transport._inner
         orig_call = ws._call
         leader_started = threading.Event()
+        captured_timeouts: list[float] = []
 
         def _spy_call(coro, timeout=wsmod.CALL_TIMEOUT):
-            if timeout < wsmod.STATE_READ_TIMEOUT:
-                leader_started.set()
+            captured_timeouts.append(timeout)
+            leader_started.set()
             return orig_call(coro, timeout=timeout)
 
         monkeypatch.setattr(ws, "_call", _spy_call)
@@ -2848,20 +2851,23 @@ def test_oh17_short_timeout_leader_does_not_poison_long_waiters(stack, tmp_path,
                 )
             )
             state.envs[ws.env_id]["status"] = int(EnvironmentStatus.CRASHED)
-            state.get_delay = 0.2
+            state.get_delay = 0.25
 
-            # 1) Concurrent race: 50 ms leader times out; 5 s waiter retries and sees CRASHED.
+            # 1) Concurrent race: 100 ms leader times out; 1.0 s waiter retries using
+            #    only its remaining budget (< 1.0 s) and classifies CRASHED.
             transport._final_state = None
             transport._last_non_final_check = None
+            captured_timeouts.clear()
+            leader_started.clear()
             gets_before = state.gets
 
             def _short_caller() -> int:
-                return ws.client.get("/health", timeout=0.05).status_code
+                return ws.client.get("/health", timeout=0.1).status_code
 
             def _long_waiter() -> BaseException | None:
                 assert leader_started.wait(timeout=5.0)
                 try:
-                    ws.client.get("/health", timeout=5.0)
+                    ws.client.get("/health", timeout=1.0)
                 except BaseException as exc:  # noqa: BLE001
                     return exc
                 return None
@@ -2874,8 +2880,32 @@ def test_oh17_short_timeout_leader_does_not_poison_long_waiters(stack, tmp_path,
             assert isinstance(long_exc, SandboxStartError)
             assert long_exc.reason == START_FAILURE_CRASHED
             assert state.gets == gets_before + 2
+            assert len(captured_timeouts) == 2
+            assert captured_timeouts[0] == 0.1
+            assert 0.0 < captured_timeouts[1] < 0.95
 
-            # 2) Sequential: 50 ms caller times out without arming throttle; next 5 s call sees CRASHED.
+            # 2) Equal-budget concurrent race: second 80 ms waiter does not retry.
+            transport._final_state = None
+            transport._last_non_final_check = None
+            captured_timeouts.clear()
+            leader_started.clear()
+            gets_before = state.gets
+
+            def _equal_leader() -> int:
+                return ws.client.get("/health", timeout=0.08).status_code
+
+            def _equal_waiter() -> int:
+                assert leader_started.wait(timeout=5.0)
+                return ws.client.get("/health", timeout=0.08).status_code
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                f_l = pool.submit(_equal_leader)
+                f_w = pool.submit(_equal_waiter)
+                assert f_l.result(timeout=5.0) == 503
+                assert f_w.result(timeout=5.0) == 503
+            assert state.gets == gets_before + 1
+
+            # 3) Sequential: 50 ms caller times out without arming throttle; next 5 s call sees CRASHED.
             transport._final_state = None
             transport._last_non_final_check = None
             gets_before = state.gets
@@ -2885,10 +2915,22 @@ def test_oh17_short_timeout_leader_does_not_poison_long_waiters(stack, tmp_path,
                 ws.client.get("/health", timeout=5.0)
             assert seq_err.value.reason == START_FAILURE_CRASHED
             assert state.gets == gets_before + 2
+
+            # 4) Non-timeout RPC error (UNAVAILABLE) on a short caller DOES arm the throttle.
+            transport._final_state = None
+            transport._last_non_final_check = None
+            state.get_delay = 0.0
+            state.get_code = grpc.StatusCode.UNAVAILABLE
+            gets_before = state.gets
+            for _ in range(3):
+                assert ws.client.get("/health", timeout=0.05).status_code == 503
+            assert transport._last_non_final_check is not None
+            assert state.gets == gets_before + 1
         finally:
             monkeypatch.undo()
             transport._inner = real_inner
             transport._final_state = None
             transport._last_non_final_check = None
             state.get_delay = 0.0
+            state.get_code = None
             state.envs[ws.env_id] = dict(orig_env)

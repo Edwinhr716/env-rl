@@ -284,10 +284,13 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
   such as `httpx.NetworkError` or `httpx.RemoteProtocolError`) raises `SandboxUnavailableError`
   (`retryable=True`). Ambiguous proxy responses (`text/plain` `404`, `502`, `503`, `504`, or an
   empty-body `500`) read the control-plane state, sharing one in-flight read across concurrent
-  callers and caching confirmed final states on the transport; when a read fails or returns a
-  non-final state (`RUNNING` or waking), further control-plane reads are throttled to at most once
-  per `STATE_CHECK_INTERVAL` (5 s) so repeated ambiguous responses inside that window pass through
-  without blocking. All workspace methods propagate lost-sandbox errors (`execute_command`,
+  callers and caching confirmed final states on the transport; when a read fails, times out at the
+  full `STATE_READ_TIMEOUT` (5 s) budget, or returns a non-final state (`RUNNING` or waking),
+  further control-plane reads are throttled to at most once per `STATE_CHECK_INTERVAL` (5 s) so
+  repeated ambiguous responses inside that window pass through without blocking. A timeout under a
+  caller-shortened read timeout (`< STATE_READ_TIMEOUT`) does not arm the 5 s throttle, and a
+  concurrent waiter with a larger budget retries the read once within its remaining time. All
+  workspace methods propagate lost-sandbox errors (`execute_command`,
   `file_upload`, `file_download`, `_get_secret_value`, `_call_skills_api`, and `_check_versions`
   included). `RemoteConversation.run()` surfaces them as `ConversationRunError.__cause__`, and other
   `RemoteConversation` calls raise them directly. Live agent-server read timeouts

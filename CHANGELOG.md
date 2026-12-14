@@ -552,7 +552,10 @@ user needs to know across them.
   excluding fatal TLS errors). Ambiguous `text/plain` `404`/`502`/`503`/`504`
   and empty-body `500` responses confirm control-plane state within
   `STATE_READ_TIMEOUT` (5 s), sharing one in-flight read and throttling for
-  `STATE_CHECK_INTERVAL` (5 s) after a non-final or failed read. Workspace
+  `STATE_CHECK_INTERVAL` (5 s) after a non-final read, RPC error, or
+  full-budget timeout (a caller-shortened timeout below `STATE_READ_TIMEOUT`
+  does not arm the throttle, and a concurrent waiter with a larger budget
+  retries once within its remaining time). Workspace
   catch-all methods propagate these errors, `RemoteConversation.run()`
   attaches them as `ConversationRunError.__cause__`, in-guest failures and
   timeouts stay `CommandResult` values, and `release_runtime()` suppresses

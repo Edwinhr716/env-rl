@@ -439,12 +439,6 @@ class _LostSandboxStream(httpx.SyncByteStream):
         self._inner.close()
 
 
-def _is_timeout_error(exc: BaseException) -> bool:
-    return isinstance(exc, TimeoutError) or (
-        isinstance(exc, RpcError) and exc.code == grpc.StatusCode.DEADLINE_EXCEEDED
-    )
-
-
 class _StateRead:
     """One in-flight control-plane GetEnvironment read shared across callers."""
 
@@ -513,7 +507,7 @@ class _LostSandboxTransport(httpx.BaseTransport):
                     return None
                 read = self._in_flight_check
                 if read is None:
-                    read = _StateRead(state_timeout)
+                    read = _StateRead(call_timeout)
                     self._in_flight_check = read
                     leader = True
 
@@ -523,7 +517,7 @@ class _LostSandboxTransport(httpx.BaseTransport):
                 if (
                     read.final is None
                     and read.short_timeout
-                    and state_timeout > read.budget
+                    and call_timeout > read.budget
                     and attempt == 0
                 ):
                     continue
@@ -545,7 +539,9 @@ class _LostSandboxTransport(httpx.BaseTransport):
                 final = "not_found"
             except Exception as exc:
                 completed = True
-                short_timeout = state_timeout < STATE_READ_TIMEOUT and _is_timeout_error(exc)
+                short_timeout = state_timeout < STATE_READ_TIMEOUT and isinstance(
+                    exc, TimeoutError
+                )
                 logger.debug("state check of %s skipped: %s", where, exc)
             finally:
                 read.final = final
