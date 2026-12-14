@@ -6,7 +6,9 @@ OH-14. OH-22 to OH-27 are met by #177. The live criteria were measured from 2026
 on the plan's branch heads, combined before they merged (the "combined states" below); merged `main`
 has not been run live since (OH-12). [test-plan.md](./test-plan.md) says how to re-run each
 criterion. Lost-sandbox criteria (`OH-15` to `OH-21`) are met by #198 (issue #139). Their unit tests
-live in `integrations/openhands/tests/test_workspace.py`.
+live in `integrations/openhands/tests/test_workspace.py`. Liveness criteria (`OH-28` to `OH-31`,
+issue #140) describe `main` at `38c1114` and are open. They build on `AE-28`, `AE-29` and `FL-88`,
+and `OH-30` refines `OH-17`.
 
 Conventions:
 
@@ -29,8 +31,8 @@ Conventions:
   heads with `main`, built into the images under test. They were not pushed; the pull requests they
   combine are named with each result.
 - Table columns: the top table (`OH-1` to `OH-14`) records live-cluster `Evidence`, while the
-  `Lost sandbox` (`OH-15` to `OH-21`) and `TLS to the port proxy` (`OH-22` to `OH-27`) tables list
-  hermetic unit `Tests`.
+  `Lost sandbox` (`OH-15` to `OH-21`), `TLS to the port proxy` (`OH-22` to `OH-27`) and `Liveness`
+  (`OH-28` to `OH-31`) tables list hermetic unit `Tests`.
 
 | ID    | Criterion                                                                                                         | Status                   | Evidence                                                                                                                                                            |
 | ----- | ----------------------------------------------------------------------------------------------------------------- | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -51,7 +53,8 @@ Conventions:
 
 Lost-sandbox unit criteria (`OH-15` to `OH-21`) sit in the [Lost sandbox](#lost-sandbox) table
 below. TLS unit criteria (`OH-22` to `OH-27`) sit in the
-[TLS to the port proxy](#tls-to-the-port-proxy) table below.
+[TLS to the port proxy](#tls-to-the-port-proxy) table below. Liveness unit criteria (`OH-28` to
+`OH-31`) sit in the [Liveness](#liveness) table below.
 
 ## Notes added 2026-11-09
 
@@ -321,3 +324,25 @@ certificate for `ate-env-api.ate-env.svc` at `https://127.0.0.1:<port>`.
 | OH-25 | A `SUBSTRATE_ENV_TLS_*` variable with a plaintext `api_url` or `proxy_url`, a TLS file that does not load (at construction or on `alive`), or `SUBSTRATE_ENV_TLS_CLIENT_CERT` together with `api_token` raises `ValueError`; checks at construction run before creating an environment.                                                                              | met by #177 | `test_oh25_tls_variable_with_a_plaintext_proxy_url`, `test_oh25_tls_variable_with_a_plaintext_api_url`, `test_oh25_bad_tls_file_fails_before_the_create`, `test_oh25_client_certificate_with_api_token_fails_before_create`, `test_oh25_alive_raises_on_missing_tls_file` in `test_tls.py` |
 | OH-26 | Known limit: the SDK's event WebSocket uses `websockets.connect(ws_url)` with Python's default TLS context (`SSL_CERT_FILE` / `NIX_SSL_CERT_FILE`, checks the URL's host, sends no client certificate), and `integrations/openhands/README.md` documents the TLS variables, system-roots default, certificate rotation, `port_url()` TLS setup, and WebSocket limit. | met by #177 | `test_oh26_conversation_websocket_uses_the_default_context` in `test_tls.py`; docs: `integrations/openhands/README.md`                                                                                                                                                                     |
 | OH-27 | The shared gRPC client cache in `_runtime.py` is keyed by `(api_url, api_token, SUBSTRATE_ENV_TLS_*)` (stripped), so changing a `SUBSTRATE_ENV_TLS_*` variable in-process does not reuse a channel opened with earlier TLS settings.                                                                                                                                 | met by #177 | `test_oh27_grpc_client_cache_respects_tls_env` in `test_tls.py`, `test_tls_env_vars_are_part_of_the_cache_key` in `test_runtime.py`                                                                                                                                                        |
+
+## Liveness
+
+Currently, `AteEnvWorkspace.alive` asks the agent-server for `/health` through the port proxy. That
+check does not show a sandbox that was replaced or that cold-booted on a resume, because the new
+agent-server answers too (#140). The probe of #140 does not replace it. The probe asks
+`ate-env-guest`, which still answers while the agent-server hangs or restarts. Thus `alive` needs
+both checks.
+
+The workspace holds no `Env`. It takes a client for each call, so that a change of the TLS settings
+takes effect (`OH-27`). Thus it calls `Client.probe` (`AE-28`) and keeps the identity itself, with
+the rule of `AE-29`.
+
+`OH-17` leaves a dead guest behind a `RUNNING` actor to #140. `OH-30` closes that. A crashed
+environment keeps the error of `OH-16` and `OH-17`.
+
+| ID    | Criterion                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Status            | Tests                                                                                                                                                                                                                                                                                                                                                   |
+| ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| OH-28 | `AteEnvWorkspace.alive` first checks the TLS settings, so the errors of `OH-25` are raised as today. It then probes with `Client.probe` and a deadline of 5 s, and answers false with no `/health` request when the status is `CRASHED` or `DELETING`, the environment is `NotFound`, the guest is `GUEST_PROBE_UNREACHABLE`, the identity differs from the kept one (`OH-29`), or the probe fails with a client error. A `ValueError` of the TLS settings of `api_url` during the probe is raised. Otherwise it returns the `/health` answer, as today, also for a suspended workspace, which that request wakes as today. When the server answers `Unimplemented`, `alive` is the `/health` answer alone. | open (issue #140) | `test_oh28_alive_needs_probe_and_health`, `test_oh28_alive_false_skips_health`, `test_oh28_alive_false_on_identity_change`, `test_oh28_alive_false_on_probe_error`, `test_oh28_alive_unimplemented_uses_health` in `test_workspace.py`, `test_oh28_alive_tls_error_raised_before_probe`, `test_oh28_alive_api_url_tls_error_is_raised` in `test_tls.py` |
+| OH-29 | The workspace keeps the first `uid` and the first non-empty guest boot ID that its probes return, and a copy of the workspace keeps them. After its first health wait succeeds, the workspace probes once, with a deadline of 10 s, to record them. A probe that fails does not fail the start, and the first later probe records them. `resume` does not record them again, so a cold boot on that resume shows in `alive`.                                                                                                                                                                                                                                                                                | open (issue #140) | `test_oh29_start_records_identity`, `test_oh29_start_ignores_probe_failure`, `test_oh29_copy_keeps_identity`, `test_oh29_resume_keeps_identity` in `test_workspace.py`                                                                                                                                                                                  |
+| OH-30 | The state check of `OH-17` is a probe (`Client.probe`, within `STATE_READ_TIMEOUT`, which is above the 3 s of `ProbeRunningBudget`). `CRASHED`, `DELETING` and `NotFound` raise as in `OH-17`. Then a `uid` or guest boot ID that differs from the kept one raises `SandboxLostError` with `reason` `"replaced"` or `"restarted"`, and a status of `RUNNING` with `GUEST_PROBE_UNREACHABLE` raises it with `"unreachable"`. The other results of `OH-17` do not change. When the server answers `Unimplemented`, the check is the state read of `OH-17`, with its own `STATE_READ_TIMEOUT`.                                                                                                                 | open (issue #140) | `test_oh30_dead_guest_behind_running_raises_lost`, `test_oh30_replaced_or_restarted_raises_lost`, `test_oh30_crashed_and_deleting_win_over_identity`, `test_oh30_other_states_as_oh17`, `test_oh30_unimplemented_reads_state` in `test_workspace.py`                                                                                                    |
+| OH-31 | `integrations/openhands/README.md` documents the two checks of `alive` and what each one shows, that `alive` takes up to 10 s and wakes a suspended workspace, `SandboxLostError` on a failed call, that a fleet caller marks a handle for delete with `handle.is_alive` (`FL-95`), which `alive` does not do, and that an identity that the start could not record is recorded by the first later probe.                                                                                                                                                                                                                                                                                                   | open (issue #140) | docs: `integrations/openhands/README.md`                                                                                                                                                                                                                                                                                                                |
