@@ -110,8 +110,16 @@ def _run_async(coro: Coroutine[Any, Any, _T]) -> _T:
 def _validate_target_and_atespace(endpoint: str, atespace: str) -> None:
     if not isinstance(endpoint, str) or not endpoint.strip():
         raise ValidationError(f"endpoint must be a non-empty str, got {endpoint!r}")
+    if endpoint != endpoint.strip():
+        raise ValidationError(
+            f"endpoint must not have leading or trailing whitespace, got {endpoint!r}"
+        )
     if not isinstance(atespace, str) or not atespace.strip():
         raise ValidationError(f"atespace must be a non-empty str, got {atespace!r}")
+    if atespace != atespace.strip():
+        raise ValidationError(
+            f"atespace must not have leading or trailing whitespace, got {atespace!r}"
+        )
 
 
 def _validate_cli_run_id(flag: str, value: Any, *, repeatable: bool = False) -> str:
@@ -169,8 +177,12 @@ def _open_client(endpoint: str, auth_token_file: str | None) -> Client:
     try:
         return Client(endpoint, auth_token_file=auth_token_file)
     except ValueError as e:
-        if auth_token_file is not None and "auth_token_file" in str(e):
-            raise ValueError(str(e).replace("auth_token_file", "--auth-token-file")) from e
+        msg = str(e)
+        if auth_token_file is not None and (
+            msg.startswith("ate_env_rl: auth_token_file")
+            or msg.startswith("ate_env_rl: reading auth_token_file")
+        ):
+            raise ValueError(msg.replace("auth_token_file", "--auth-token-file", 1)) from e
         raise
 
 

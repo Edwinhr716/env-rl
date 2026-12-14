@@ -1096,6 +1096,8 @@ async def test_fl75_cli_reap_and_dry_run_exit_codes(fake_stack, tmp_path, monkey
         ["reap", "--run-id", "cli-r1", "--owner", "o1,o2"],
         ["reap", "--run-id", "cli-r1", "--owner", "  "],
         ["reap", "--run-id", "cli-r1", "--atespace", "  "],
+        ["reap", "--run-id", "cli-r1", "--atespace", " ate-env "],
+        ["reap", "--run-id", "cli-r1", "--endpoint", f" {client.endpoint} "],
         ["reap", "--run-id", "cli-r1", "--concurrency", "2"],
         ["--end", client.endpoint, "reap", "--run-id", "cli-r1"],
         ["reap", "--run", "cli-r1"],
@@ -1177,6 +1179,31 @@ async def test_fl75_cli_reap_and_dry_run_exit_codes(fake_stack, tmp_path, monkey
         check=False,
     )
     assert restore_proc.returncode == 0, restore_proc.stderr
+
+    # SIGTERM delivered during a scheduled event-loop callback must still cancel
+    # the task and raise _TerminatedBySignal rather than being swallowed by Handle._run.
+    callback_sigterm_code = (
+        "import asyncio, os, signal, sys\n"
+        "from ate_env_rl.cli import _TerminatedBySignal, _run_async\n"
+        "async def _coro():\n"
+        "    loop = asyncio.get_running_loop()\n"
+        "    loop.call_soon(os.kill, os.getpid(), signal.SIGTERM)\n"
+        "    await asyncio.sleep(0.5)\n"
+        "try:\n"
+        "    _run_async(_coro())\n"
+        "except _TerminatedBySignal:\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n"
+    )
+    cb_proc = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", callback_sigterm_code],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10.0,
+    )
+    assert cb_proc.returncode == 0, (cb_proc.stdout, cb_proc.stderr)
 
     # KeyboardInterrupt prints guidance to run verify and exits 130.
     async def _raise_kb(*_a, **_kw):
@@ -1407,6 +1434,7 @@ async def test_fl75_cli_verify_and_auth_env(fake_stack, tmp_path, monkeypatch, c
     for bad_tok in (
         str(empty_file),
         str(tmp_path / "missing"),
+        str(tmp_path / "auth_token_file.txt"),
         str(multiline_file),
         str(non_ascii_file),
         str(binary_file),
@@ -1443,6 +1471,8 @@ async def test_fl75_cli_verify_and_auth_env(fake_stack, tmp_path, monkeypatch, c
     before_si = fakes.environments.server_info_calls
     for bad_verify in (
         ["verify", "--endpoint", endpoint, "--run-id", "r1", "--atespace", "  "],
+        ["verify", "--endpoint", endpoint, "--run-id", "r1", "--atespace", " ate-env "],
+        ["verify", "--endpoint", f" {endpoint} ", "--run-id", "r1"],
         ["verify", "--endpoint", endpoint, "--run-id", "r1", "--poll-s", "0.1"],
         ["verify", "--endpoint", endpoint, "--run-id", "ra,rb"],
         ["verify", "--endpoint", endpoint, "--run-id", "r1", "--owner", "  "],

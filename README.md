@@ -602,11 +602,17 @@ ate-env manifest \
 ```
 
 With `--network-policy`, `--network-policy-kube-api` is required so `ate-env-api` can reach the
-Kubernetes API for the ConfigMap store. Omit it otherwise. Verify the deployment from any host with
-the caller token:
+Kubernetes API for the ConfigMap store. Omit it otherwise. `ate-env manifest` defaults to
+`--api-tls=podcert`, so verify the deployment over TLS using the `ca.pem` trust bundle from the
+port-forward section above (or pass `--api-tls=off` to `ate-env manifest` for plaintext
+`host:port`):
 
 ```bash
-export ATE_ENV_API_TARGET=<host>:<port>
+# Over port-forward; inside the cluster use https://ate-env-api.ate-env.svc:7777
+# and omit SUBSTRATE_ENV_TLS_SERVER_NAME.
+export ATE_ENV_API_TARGET=https://127.0.0.1:7777
+export SUBSTRATE_ENV_TLS_CA_FILE=ca.pem
+export SUBSTRATE_ENV_TLS_SERVER_NAME=ate-env-api.ate-env.svc
 export SUBSTRATE_ENV_AUTH_TOKEN=<bearer-token>
 ate-env-fleet check --atespace ate-env
 ```
