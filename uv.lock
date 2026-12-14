@@ -399,6 +399,7 @@ examples = [
     { name = "openhands-tools" },
 ]
 test = [
+    { name = "hypothesis" },
     { name = "openhands-agent-server" },
     { name = "openhands-tools" },
     { name = "pytest" },
@@ -408,6 +409,7 @@ test = [
 requires-dist = [
     { name = "ate-env-rl", editable = "clients/python" },
     { name = "httpx", specifier = ">=0.27" },
+    { name = "hypothesis", marker = "extra == 'test'", specifier = ">=6.100" },
     { name = "openhands-agent-server", marker = "extra == 'test'", specifier = "==1.55.0" },
     { name = "openhands-sdk", specifier = "==1.55.0" },
     { name = "openhands-tools", marker = "extra == 'examples'", specifier = "==1.55.0" },

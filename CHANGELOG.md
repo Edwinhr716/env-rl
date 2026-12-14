@@ -548,6 +548,22 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- OpenHands (`integrations/openhands`, breaking for callers catching
+  `RuntimeError` from health waits or expecting failed results on a dead
+  sandbox): `AteEnvWorkspace` now classifies lost sandboxes on its shared HTTP
+  client and in `_wait_for_health`, raising
+  `SandboxStartError(reason="crashed")` on `410`, `X-Env-State: CRASHED`, or
+  control-plane `CRASHED`, and `SandboxUnavailableError` (`retryable=True`) on
+  `X-Env-State: DELETING`, control-plane `DELETING`/`NotFound`, or peer
+  transport drops (`httpx.NetworkError`, `httpx.RemoteProtocolError`,
+  excluding fatal TLS errors). Ambiguous `text/plain` `404`/`502`/`503`/`504`
+  and empty-body `500` responses confirm control-plane state within
+  `STATE_READ_TIMEOUT` (5 s), sharing one in-flight read and throttling for
+  `STATE_CHECK_INTERVAL` (5 s) after a non-final or failed read. Workspace
+  catch-all methods propagate these errors, `RemoteConversation.run()`
+  attaches them as `ConversationRunError.__cause__`, in-guest failures and
+  timeouts stay `CommandResult` values, and `release_runtime()` suppresses
+  lost-sandbox errors (`docs/plans/openhands`, `OH-15` to `OH-21`, #139, #198).
 - `ate-env manifest` (breaking for clients): `--api-tls` defaults to
   `podcert`, so `ate-env-api` serves TLS with a servicedns certificate for
   `ate-env-api.<namespace>.svc` only. To upgrade, point clients at
