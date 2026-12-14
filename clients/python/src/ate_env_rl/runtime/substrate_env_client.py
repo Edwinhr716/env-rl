@@ -391,17 +391,12 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
         lost = await self._probe_lost_async(err)
         if lost is not None and lost.reason == START_FAILURE_CRASHED and lost.crash_reason:
             return lost
-        crash_reason = (
-            lost.crash_reason
-            if lost is not None and lost.reason == START_FAILURE_CRASHED
-            else ""
-        )
         return SandboxLostError(
             str(err) or f"sandbox {self.env_id} crashed",
             sandbox_id=self.env_id,
             status=err.status,
             reason=START_FAILURE_CRASHED,
-            crash_reason=crash_reason,
+            crash_reason="",
         )
 
     async def is_alive_async(self, timeout: float | timedelta | None = None) -> bool:
@@ -428,6 +423,7 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
         """Synchronously probe via ``LoopRunner`` (FL-90); False when closed."""
         if self._closed:
             return False
+        _grpc_timeout(timeout)
         return self._sync(self.is_alive_async(timeout=timeout))
 
     async def exec_async(

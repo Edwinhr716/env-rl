@@ -737,18 +737,20 @@ class SandboxHandle:
         the actor in the state left by the previous workload.
 
         The pool is the one of the policy the sandbox was created with
-        (FL-27). After ``set_egress_policy`` on this handle (FL-28) or a
+        (FL-27). After ``set_egress_policy`` on this handle (FL-28),
+        ``is_alive`` / ``is_alive_async`` returning False (FL-95), or a
         sandbox-loss error from a guest call (FL-58), this method deletes the
         sandbox rather than pooling it. Sandbox-loss errors include
-        ``SandboxUnavailableError`` (which also covers guest filesystem
-        ``INTERNAL`` errors such as reading a directory or a failed open),
-        ``SandboxStartError`` (including ``no-capacity``), and on
+        ``SandboxUnavailableError`` (which also covers ``SandboxLostError`` and
+        guest filesystem ``INTERNAL`` errors such as reading a directory or a
+        failed open), ``SandboxStartError`` (including ``no-capacity``), and on
         ``check_egress`` an environment ``NotFoundError`` or loss transport
         ``RpcError``. The lost-sandbox flag is sticky for the lifetime of the
-        handle: a later successful call does not clear it. Command timeouts,
-        cancellations, missing guest files, ``CommandStartError``, and
-        ``SandboxProtocolError`` still pool, so callers that want to discard a
-        sandbox after those outcomes should call ``release()``.
+        handle: a later successful call or a later ``is_alive`` returning True
+        does not clear it. Command timeouts, cancellations, missing guest
+        files, ``CommandStartError``, and ``SandboxProtocolError`` still pool,
+        so callers that want to discard a sandbox after those outcomes should
+        call ``release()``.
 
         Runs once per handle, as ``release`` does.
         """
@@ -762,18 +764,20 @@ class SandboxHandle:
         the actor in the state left by the previous workload.
 
         The pool is the one of the policy the sandbox was created with
-        (FL-27). After ``set_egress_policy`` on this handle (FL-28) or a
+        (FL-27). After ``set_egress_policy`` on this handle (FL-28),
+        ``is_alive`` / ``is_alive_async`` returning False (FL-95), or a
         sandbox-loss error from a guest call (FL-58), this method deletes the
         sandbox rather than pooling it. Sandbox-loss errors include
-        ``SandboxUnavailableError`` (which also covers guest filesystem
-        ``INTERNAL`` errors such as reading a directory or a failed open),
-        ``SandboxStartError`` (including ``no-capacity``), and on
+        ``SandboxUnavailableError`` (which also covers ``SandboxLostError`` and
+        guest filesystem ``INTERNAL`` errors such as reading a directory or a
+        failed open), ``SandboxStartError`` (including ``no-capacity``), and on
         ``check_egress`` an environment ``NotFoundError`` or loss transport
         ``RpcError``. The lost-sandbox flag is sticky for the lifetime of the
-        handle: a later successful call does not clear it. Command timeouts,
-        cancellations, missing guest files, ``CommandStartError``, and
-        ``SandboxProtocolError`` still pool, so callers that want to discard a
-        sandbox after those outcomes should call ``release()``.
+        handle: a later successful call or a later ``is_alive`` returning True
+        does not clear it. Command timeouts, cancellations, missing guest
+        files, ``CommandStartError``, and ``SandboxProtocolError`` still pool,
+        so callers that want to discard a sandbox after those outcomes should
+        call ``release()``.
 
         Runs once per handle, as ``release`` does.
         """
