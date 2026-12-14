@@ -45,6 +45,7 @@ except for the SDK's event WebSocket (see the README's Limits).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import logging
@@ -54,8 +55,11 @@ import secrets
 import shlex
 import ssl
 import sys
+import threading
 import time
-from collections.abc import Coroutine
+import weakref
+from collections.abc import Coroutine, Iterator, Mapping
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import grpc
@@ -63,10 +67,14 @@ import httpx
 from ate_env_rl import (
     EnvError,
     EnvironmentStatus,
+    InfrastructureError,
     NotFoundError,
     RpcError,
+    SandboxStartError,
+    SandboxUnavailableError,
     tls_context_from_env,
 )
+from ate_env_rl.errors import START_FAILURE_CRASHED
 from openhands.sdk.logger import get_logger
 from openhands.sdk.workspace import RemoteWorkspace
 from pydantic import Field, PrivateAttr, field_serializer
@@ -75,6 +83,7 @@ from . import _runtime
 
 if TYPE_CHECKING:
     from openhands.sdk.secret import LookupSecret
+    from openhands.sdk.workspace.repo import CloneResult, RepoSource
 
 logger = get_logger(__name__)
 
@@ -128,6 +137,25 @@ STATE_CHECK_INTERVAL = 5.0
 # Deadline of that read, or the time left in the wait if less (at least 1 s).
 STATE_READ_TIMEOUT = 5.0
 
+# HTTP statuses that may come from either the proxy/router on a lost sandbox
+# or from the agent-server itself; text/plain answers (or empty 500s) are
+# disambiguated against GetEnvironment.
+_AMBIGUOUS_STATUSES = frozenset({404, 502, 503, 504})
+# Proxy X-Env-State values for a waking environment.
+_WAKING_STATES = frozenset({"SUSPENDED", "RESUMING"})
+_MAX_DETAIL_READ = 1024
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_PEER_TRANSPORT_ERRORS = (httpx.NetworkError, httpx.RemoteProtocolError)
+_INFRA_LOCAL = threading.local()
+
+
+def _infra_stacks() -> dict[int, list[_InfraFrame]]:
+    stacks = getattr(_INFRA_LOCAL, "stacks", None)
+    if stacks is None:
+        stacks = {}
+        _INFRA_LOCAL.stacks = stacks
+    return stacks
+
 
 def _read_timeout(deadline: float) -> float:
     """Deadline of a state read in the health wait: STATE_READ_TIMEOUT, or the
@@ -174,14 +202,14 @@ def _without_userinfo(url: str) -> str:
     return f"{scheme}://{netloc.rpartition('@')[2]}{slash}{path}"
 
 
-_CAPABILITY_IN_URL = re.compile(re.escape(CAPABILITY_USER) + r":[^@/\s]+@")
+_CAPABILITY_IN_URL = re.compile(re.escape(CAPABILITY_USER) + r":[^@/\s]+(@?)")
 # "Basic " and the base64 text of "ate-env-capability:..."; the user name is 18
 # bytes, thus its first 24 base64 characters do not depend on the capability.
 _CAPABILITY_IN_BASIC = re.compile(r"Basic\s+YXRlLWVudi1jYXBhYmlsaXR5[A-Za-z0-9+/=]*")
 
 
 def _redact(text: str) -> str:
-    text = _CAPABILITY_IN_URL.sub(CAPABILITY_USER + ":***@", text)
+    text = _CAPABILITY_IN_URL.sub(lambda m: f"{CAPABILITY_USER}:***{m.group(1)}", text)
     return _CAPABILITY_IN_BASIC.sub("Basic ***", text)
 
 
@@ -261,7 +289,7 @@ def _tls_failed(exc: BaseException) -> bool:
             return False
         if isinstance(seen, ssl.SSLCertVerificationError):
             return True
-        if isinstance(seen, ssl.SSLError) and seen.reason in _FINAL_TLS_REASONS:
+        if isinstance(seen, ssl.SSLError) and getattr(seen, "reason", None) in _FINAL_TLS_REASONS:
             return True
         seen = seen.__cause__ or seen.__context__
     return False
@@ -290,6 +318,382 @@ def _from_port_proxy(resp: httpx.Response) -> bool:
     if resp.headers.get("www-authenticate", "").lower().startswith("bearer"):
         return True
     return "bearer token" in resp.text
+
+
+def _media_type(resp: httpx.Response) -> str:
+    return resp.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+
+
+def _is_json_media_type(media_type: str) -> bool:
+    return media_type == "application/json" or media_type.endswith("+json")
+
+
+def _response_detail(resp: httpx.Response) -> str:
+    chunk = b""
+    try:
+        for part in resp.iter_bytes():
+            if part:
+                chunk = part[:_MAX_DETAIL_READ]
+                break
+    except Exception:
+        pass
+    if not chunk:
+        return f"HTTP {resp.status_code}"
+    raw = _redact(chunk.decode("utf-8", errors="replace"))
+    text = _CONTROL_CHARS_RE.sub(" ", raw).strip()[:200]
+    return f"HTTP {resp.status_code}: {text}" if text else f"HTTP {resp.status_code}"
+
+
+class _PrefixedByteStream(httpx.SyncByteStream):
+    """Restores a peeked non-empty chunk ahead of an unread response stream."""
+
+    def __init__(
+        self,
+        first: bytes,
+        rest_iter: Iterator[bytes],
+        inner: httpx.SyncByteStream,
+    ) -> None:
+        self._first = first
+        self._rest_iter = rest_iter
+        self._inner = inner
+
+    def __iter__(self) -> Iterator[bytes]:
+        if self._first:
+            yield self._first
+            self._first = b""
+        yield from self._rest_iter
+
+    def close(self) -> None:
+        self._inner.close()
+
+
+def _is_empty_body(resp: httpx.Response) -> bool:
+    raw = resp.headers.get("content-length")
+    if raw is not None:
+        try:
+            length = int(raw.strip())
+        except ValueError:
+            length = -1
+        if length > 0:
+            return False
+        if length == 0:
+            return True
+    if not isinstance(resp.stream, httpx.SyncByteStream):
+        return len(resp.read()) == 0
+    original = resp.stream
+    it = iter(original)
+    for chunk in it:
+        if chunk:
+            resp.stream = _PrefixedByteStream(chunk, it, original)
+            return False
+    try:
+        original.close()
+    finally:
+        resp.stream = httpx.ByteStream(b"")
+    return True
+
+
+def _connection_failed(
+    ws: AteEnvWorkspace | None,
+    atespace: str,
+    env_id: str | None,
+    exc: httpx.RequestError,
+) -> SandboxUnavailableError:
+    err = SandboxUnavailableError(
+        f"environment {atespace}/{env_id} connection failed: {_redact(str(exc))}",
+        sandbox_id=env_id,
+        status=type(exc).__name__,
+    )
+    if ws is not None:
+        ws._record_infra_error(err)
+    return err
+
+
+class _LostSandboxStream(httpx.SyncByteStream):
+    """Wraps a response byte stream to map mid-body transport drops."""
+
+    def __init__(
+        self,
+        inner: httpx.SyncByteStream,
+        workspace_ref: weakref.ref[AteEnvWorkspace],
+        atespace: str,
+        env_id: str | None,
+    ) -> None:
+        self._inner = inner
+        self._workspace_ref = workspace_ref
+        self._atespace = atespace
+        self._env_id = env_id
+
+    def __iter__(self) -> Iterator[bytes]:
+        try:
+            yield from self._inner
+        except _PEER_TRANSPORT_ERRORS as exc:
+            if _tls_failed(exc):
+                raise
+            ws = self._workspace_ref()
+            atespace = ws.atespace if ws is not None else self._atespace
+            env_id = ws.env_id if ws is not None else self._env_id
+            raise _connection_failed(ws, atespace, env_id, exc) from exc
+
+    def close(self) -> None:
+        self._inner.close()
+
+
+class _StateRead:
+    """One in-flight control-plane GetEnvironment read shared across callers."""
+
+    __slots__ = ("done", "budget", "final", "short_timeout")
+
+    def __init__(self, budget: float) -> None:
+        self.done = threading.Event()
+        self.budget = budget
+        self.final: EnvironmentStatus | str | None = None
+        self.short_timeout = False
+
+
+class _LostSandboxTransport(httpx.BaseTransport):
+    """Classifies HTTP responses and transport failures from a lost sandbox."""
+
+    def __init__(self, inner: httpx.BaseTransport, workspace: AteEnvWorkspace) -> None:
+        self._inner = inner
+        self._workspace_ref = weakref.ref(workspace)
+        self._atespace = workspace.atespace
+        self._env_id = workspace.env_id
+        self._state_lock = threading.Lock()
+        self._last_non_final_check: float | None = None
+        self._final_state: EnvironmentStatus | str | None = None
+        self._in_flight_check: _StateRead | None = None
+
+    def close(self) -> None:
+        self._inner.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+    def _wrap_response(self, resp: httpx.Response) -> httpx.Response:
+        if isinstance(resp.stream, httpx.SyncByteStream) and not isinstance(
+            resp.stream, _LostSandboxStream
+        ):
+            resp.stream = _LostSandboxStream(
+                resp.stream, self._workspace_ref, self._atespace, self._env_id
+            )
+        return resp
+
+    def _read_state(
+        self,
+        ws: AteEnvWorkspace,
+        atespace: str,
+        env_id: str,
+        where: str,
+        state_timeout: float,
+    ) -> EnvironmentStatus | str | None:
+        """Read environment state at most once per STATE_CHECK_INTERVAL, sharing
+        one in-flight RPC across concurrent callers and caching terminal states."""
+        deadline = time.monotonic() + state_timeout
+        for attempt in range(2):
+            remaining = state_timeout if attempt == 0 else deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            call_timeout = min(STATE_READ_TIMEOUT, remaining)
+            leader = False
+            with self._state_lock:
+                if self._final_state is not None:
+                    return self._final_state
+                now = time.monotonic()
+                if (
+                    self._last_non_final_check is not None
+                    and (now - self._last_non_final_check) < STATE_CHECK_INTERVAL
+                ):
+                    return None
+                read = self._in_flight_check
+                if read is None:
+                    read = _StateRead(call_timeout)
+                    self._in_flight_check = read
+                    leader = True
+
+            if not leader:
+                if not read.done.wait(timeout=remaining):
+                    return None
+                if (
+                    read.final is None
+                    and read.short_timeout
+                    and call_timeout > read.budget
+                    and attempt == 0
+                ):
+                    continue
+                return read.final
+
+            final: EnvironmentStatus | str | None = None
+            completed = False
+            short_timeout = False
+            try:
+                info = ws._call(
+                    ws._ate().get(env_id, atespace=atespace),
+                    timeout=call_timeout,
+                )
+                completed = True
+                if info.status in (EnvironmentStatus.CRASHED, EnvironmentStatus.DELETING):
+                    final = info.status
+            except NotFoundError:
+                completed = True
+                final = "not_found"
+            except Exception as exc:
+                completed = True
+                short_timeout = state_timeout < STATE_READ_TIMEOUT and isinstance(
+                    exc, TimeoutError
+                )
+                logger.debug("state check of %s skipped: %s", where, exc)
+            finally:
+                read.final = final
+                read.short_timeout = short_timeout
+                with self._state_lock:
+                    if final is not None:
+                        self._final_state = final
+                    elif completed and not short_timeout:
+                        self._last_non_final_check = time.monotonic()
+                    if self._in_flight_check is read:
+                        self._in_flight_check = None
+                read.done.set()
+            return final
+        return None
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        ws = self._workspace_ref()
+        atespace = ws.atespace if ws is not None else self._atespace
+        env_id = ws.env_id if ws is not None else self._env_id
+        where = f"environment {atespace}/{env_id}"
+
+        try:
+            resp = self._inner.handle_request(request)
+        except _PEER_TRANSPORT_ERRORS as exc:
+            if _tls_failed(exc):
+                raise
+            raise _connection_failed(ws, atespace, env_id, exc) from exc
+
+        code = resp.status_code
+        env_state = resp.headers.get(ENV_STATE_HEADER, "").strip().upper()
+
+        # OH-16 treats port-proxy 410 and X-Env-State CRASHED/DELETING as
+        # authoritative without a control-plane round trip, relying on
+        # internal/portproxy/portproxy.go for those headers.
+        if code == 410 or env_state == "CRASHED":
+            try:
+                detail = _response_detail(resp)
+            finally:
+                resp.close()
+            err = SandboxStartError(
+                f"{where} has crashed and will not recover ({detail}); "
+                "delete it and create a new one",
+                sandbox_id=env_id,
+                status=f"HTTP {code}",
+                reason=START_FAILURE_CRASHED,
+            )
+            if ws is not None:
+                ws._record_infra_error(err)
+            raise err
+
+        if env_state == "DELETING":
+            try:
+                detail = _response_detail(resp)
+            finally:
+                resp.close()
+            err = SandboxUnavailableError(
+                f"{where} is being deleted ({detail})",
+                sandbox_id=env_id,
+                status=f"HTTP {code}",
+            )
+            if ws is not None:
+                ws._record_infra_error(err)
+            raise err
+
+        if code == 503 and env_state in _WAKING_STATES:
+            return self._wrap_response(resp)
+
+        media_type = _media_type(resp)
+        if code in _AMBIGUOUS_STATUSES:
+            ambiguous = media_type == "text/plain"
+        elif code == 500 and not _is_json_media_type(media_type):
+            try:
+                ambiguous = _is_empty_body(resp)
+            except _PEER_TRANSPORT_ERRORS as exc:
+                resp.close()
+                if _tls_failed(exc):
+                    raise
+                raise _connection_failed(ws, atespace, env_id, exc) from exc
+            except BaseException:
+                resp.close()
+                raise
+        else:
+            ambiguous = False
+
+        if not ambiguous or ws is None or env_id is None:
+            return self._wrap_response(resp)
+
+        timeout_ext = request.extensions.get("timeout")
+        req_read = timeout_ext.get("read") if isinstance(timeout_ext, Mapping) else None
+        state_timeout = (
+            min(STATE_READ_TIMEOUT, float(req_read))
+            if isinstance(req_read, (int, float)) and req_read > 0
+            else STATE_READ_TIMEOUT
+        )
+
+        try:
+            final = self._read_state(ws, atespace, env_id, where, state_timeout)
+        except BaseException:
+            resp.close()
+            raise
+
+        if final == "not_found":
+            try:
+                detail = _response_detail(resp)
+            finally:
+                resp.close()
+            err = SandboxUnavailableError(
+                f"{where} no longer exists ({detail})",
+                sandbox_id=env_id,
+                status=f"HTTP {code}",
+            )
+            ws._record_infra_error(err)
+            raise err
+
+        if final == EnvironmentStatus.CRASHED:
+            try:
+                detail = _response_detail(resp)
+            finally:
+                resp.close()
+            err = SandboxStartError(
+                f"{where} has crashed and will not recover (state CRASHED; {detail}); "
+                "delete it and create a new one",
+                sandbox_id=env_id,
+                status=f"HTTP {code}",
+                reason=START_FAILURE_CRASHED,
+            )
+            ws._record_infra_error(err)
+            raise err
+
+        if final == EnvironmentStatus.DELETING:
+            try:
+                detail = _response_detail(resp)
+            finally:
+                resp.close()
+            err = SandboxUnavailableError(
+                f"{where} is being deleted (state DELETING; {detail})",
+                sandbox_id=env_id,
+                status=f"HTTP {code}",
+            )
+            ws._record_infra_error(err)
+            raise err
+
+        return self._wrap_response(resp)
+
+
+class _InfraFrame:
+    """One active error-propagation scope on a thread's workspace stack."""
+
+    __slots__ = ("error",)
+
+    def __init__(self) -> None:
+        self.error: InfrastructureError | None = None
 
 
 class AteEnvWorkspace(RemoteWorkspace):
@@ -544,8 +948,124 @@ class AteEnvWorkspace(RemoteWorkspace):
                 "request": [*hooks.get("request", []), _strip_userinfo_from_request],
                 "response": list(hooks.get("response", [])),
             }
+            # _transport and _mounts are private httpx attributes verified on httpx 0.27-0.28.
+            wrapped = False
+            transport = getattr(client, "_transport", None)
+            if transport is not None:
+                if not isinstance(transport, _LostSandboxTransport):
+                    client._transport = _LostSandboxTransport(transport, self)
+                wrapped = True
+            mounts = getattr(client, "_mounts", None)
+            if isinstance(mounts, dict):
+                for pattern, mount_transport in list(mounts.items()):
+                    if mount_transport is not None:
+                        if not isinstance(mount_transport, _LostSandboxTransport):
+                            mounts[pattern] = _LostSandboxTransport(mount_transport, self)
+                        wrapped = True
+            if not wrapped:
+                raise RuntimeError(
+                    "AteEnvWorkspace could not install lost-sandbox transport on "
+                    f"httpx.Client (httpx {httpx.__version__}); an httpx upgrade may "
+                    "have renamed _transport/_mounts"
+                )
             client._ate_env_rest = True  # type: ignore[attr-defined]
         return client
+
+    def _infra_stack(self) -> list[_InfraFrame]:
+        return _infra_stacks().get(id(self), [])
+
+    def _record_infra_error(self, exc: InfrastructureError) -> None:
+        stack = _infra_stacks().get(id(self))
+        if stack and stack[-1].error is None:
+            stack[-1].error = exc
+
+    @contextlib.contextmanager
+    def _propagate_infra_error(self) -> Iterator[None]:
+        stacks = _infra_stacks()
+        key = id(self)
+        stack = stacks.setdefault(key, [])
+        frame = _InfraFrame()
+        stack.append(frame)
+        raised_exc: BaseException | None = None
+        try:
+            yield
+        except BaseException as exc:
+            raised_exc = exc
+            raise
+        finally:
+            stack.pop()
+            err = raised_exc if isinstance(raised_exc, InfrastructureError) else frame.error
+            if err is not None and stack and stack[-1].error is None:
+                stack[-1].error = err
+            if not stack:
+                stacks.pop(key, None)
+        if raised_exc is None and frame.error is not None:
+            raise frame.error
+
+    def _get_secret_value(self, name: str) -> str | None:
+        with self._propagate_infra_error():
+            return super()._get_secret_value(name)
+
+    def clone_repos(
+        self,
+        repos: list[RepoSource | dict[str, Any] | str],
+        target_dir: str | Path | None = None,
+    ) -> CloneResult:
+        """Clone repositories, propagating lost-sandbox errors from token lookup."""
+        with self._propagate_infra_error():
+            return super().clone_repos(repos, target_dir=target_dir)
+
+    def _call_skills_api(
+        self,
+        project_dir: str,
+        load_public: bool = False,
+        load_user: bool = False,
+        load_project: bool = False,
+        load_org: bool = False,
+        timeout: float = 60.0,
+    ) -> list[dict[str, Any]]:
+        with self._propagate_infra_error():
+            return super()._call_skills_api(
+                project_dir,
+                load_public=load_public,
+                load_user=load_user,
+                load_project=load_project,
+                load_org=load_org,
+                timeout=timeout,
+            )
+
+    def release_runtime(self) -> None:
+        """Release execution resources, suppressing lost-sandbox errors.
+
+        Unconfirmed peer transport drops are also suppressed and logged at WARNING.
+        """
+        stacks = _infra_stacks()
+        key = id(self)
+        stack = stacks.setdefault(key, [])
+        # Push an isolated frame discarded on pop so suppressed release errors
+        # cannot record into an enclosing _propagate_infra_error() scope.
+        stack.append(_InfraFrame())
+        try:
+            super().release_runtime()
+        except InfrastructureError as exc:
+            if isinstance(exc.__cause__, httpx.RequestError):
+                logger.warning(
+                    "release_runtime failed on unconfirmed network error for %s/%s: %s",
+                    self.atespace,
+                    self.env_id,
+                    exc,
+                )
+            else:
+                logger.debug(
+                    "Ignoring release_runtime failure on lost sandbox %s/%s: %s",
+                    self.atespace,
+                    self.env_id,
+                    exc,
+                )
+        finally:
+            stack.pop()
+            if not stack:
+                stacks.pop(key, None)
 
     @property
     def alive(self) -> bool:
@@ -704,7 +1224,9 @@ class AteEnvWorkspace(RemoteWorkspace):
         the wait also reads the environment's state over gRPC, at most once
         each STATE_CHECK_INTERVAL, and stops on CRASHED, DELETING or a deleted
         environment: a proxy without that answer passes the router's 503 for
-        a crashed environment unchanged. A TLS handshake that a retry cannot
+        a crashed environment unchanged. Before timing out with RuntimeError,
+        it runs one final state check unless a check just completed at the
+        deadline. A TLS handshake that a retry cannot
         fix (a certificate that does not verify, https:// to a plaintext
         listener, a refused client certificate) raises ConnectionError at once. Otherwise the last answer is in
         the error when the deadline passes.
@@ -714,10 +1236,12 @@ class AteEnvWorkspace(RemoteWorkspace):
         headers = dict(self._headers)
         last = "no attempt"
         next_state_check = 0.0
+        checked_at_deadline = False
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
+            checked_at_deadline = False
             # One attempt can wait for the rest of the budget: the Substrate
             # router holds a request while the environment wakes, up to about
             # 10 s, then answers 504 (or 503 with X-Env-State through a port
@@ -728,7 +1252,7 @@ class AteEnvWorkspace(RemoteWorkspace):
                 resp = httpx.get(url, headers=headers, verify=self._verify(),
                                  timeout=httpx.Timeout(budget, connect=min(10.0, budget)))
             except httpx.HTTPError as exc:
-                last = f"{type(exc).__name__}: {exc}"
+                last = f"{type(exc).__name__}: {_redact(str(exc))}"
                 if _tls_failed(exc):
                     raise ConnectionError(
                         f"TLS to the port proxy failed ({last}); check the URL's scheme and "
@@ -737,8 +1261,7 @@ class AteEnvWorkspace(RemoteWorkspace):
                 code = resp.status_code
                 if 200 <= code < 300:
                     return
-                text = resp.text.strip()[:200]
-                last = f"HTTP {code}: {text}"
+                last = _response_detail(resp)
                 self._raise_if_gone(resp, last)
                 if code in (401, 403):
                     raise PermissionError(
@@ -746,13 +1269,20 @@ class AteEnvWorkspace(RemoteWorkspace):
                         f"({last}); api_token must be ate-env-api's bearer token")
                 if code == 400:
                     raise ValueError(f"the port proxy rejected {url} ({last})")
-                if code == 404 and not self._exists(_read_timeout(deadline)):
-                    raise RuntimeError(f"environment {self.atespace}/{self.env_id} no longer "
-                                       f"exists ({last})")
+                if code == 404:
+                    self._raise_if_state_is_final(last, _read_timeout(deadline))
+                    next_state_check = time.monotonic() + STATE_CHECK_INTERVAL
+                    checked_at_deadline = time.monotonic() >= deadline
             if time.monotonic() >= next_state_check:
                 next_state_check = time.monotonic() + STATE_CHECK_INTERVAL
                 self._raise_if_state_is_final(last, _read_timeout(deadline))
-            time.sleep(min(1.0, max(deadline - time.monotonic(), 0)))
+                checked_at_deadline = time.monotonic() >= deadline
+            sleep_for = min(1.0, max(deadline - time.monotonic(), 0))
+            if sleep_for > 0:
+                checked_at_deadline = False
+                time.sleep(sleep_for)
+        if not checked_at_deadline:
+            self._raise_if_state_is_final(last, STATE_READ_TIMEOUT)
         raise RuntimeError(f"agent-server in {self.atespace}/{self.env_id} did not answer "
                            f"/health within {timeout}s; last: {last}")
 
@@ -765,12 +1295,21 @@ class AteEnvWorkspace(RemoteWorkspace):
         """
         state = resp.headers.get(ENV_STATE_HEADER, "").strip().upper()
         where = f"environment {self.atespace}/{self.env_id}"
+        status = f"HTTP {resp.status_code}"
         if state == "CRASHED" or resp.status_code == 410:
-            raise RuntimeError(
+            raise SandboxStartError(
                 f"{where} has crashed and will not recover ({last}); delete it and "
-                "create a new one")
+                "create a new one",
+                sandbox_id=self.env_id,
+                status=status,
+                reason=START_FAILURE_CRASHED,
+            )
         if state == "DELETING":
-            raise RuntimeError(f"{where} is being deleted ({last})")
+            raise SandboxUnavailableError(
+                f"{where} is being deleted ({last})",
+                sandbox_id=self.env_id,
+                status=status,
+            )
 
     def _raise_if_state_is_final(self, last: str, timeout: float) -> None:
         """Raise when GetEnvironment says the environment will not wake.
@@ -782,26 +1321,28 @@ class AteEnvWorkspace(RemoteWorkspace):
         try:
             info = self._call(self._ate().get(self.env_id, atespace=self.atespace), timeout=timeout)
         except NotFoundError:
-            raise RuntimeError(f"{where} no longer exists ({last})") from None
+            raise SandboxUnavailableError(
+                f"{where} no longer exists ({last})",
+                sandbox_id=self.env_id,
+                status="grpc NOT_FOUND",
+            ) from None
         except Exception as exc:
             logger.debug("state check of %s skipped: %s", where, exc)
             return
         if info.status == EnvironmentStatus.CRASHED:
-            raise RuntimeError(
+            raise SandboxStartError(
                 f"{where} has crashed and will not recover (state CRASHED; last: {last}); "
-                "delete it and create a new one")
+                "delete it and create a new one",
+                sandbox_id=self.env_id,
+                status="EnvironmentStatus.CRASHED",
+                reason=START_FAILURE_CRASHED,
+            )
         if info.status == EnvironmentStatus.DELETING:
-            raise RuntimeError(f"{where} is being deleted (state DELETING; last: {last})")
-
-    def _exists(self, timeout: float = CALL_TIMEOUT) -> bool:
-        """Whether the environment still exists; True when that is unknown."""
-        try:
-            self._call(self._ate().get(self.env_id, atespace=self.atespace), timeout=timeout)
-        except NotFoundError:
-            return False
-        except Exception:
-            return True
-        return True
+            raise SandboxUnavailableError(
+                f"{where} is being deleted (state DELETING; last: {last})",
+                sandbox_id=self.env_id,
+                status="EnvironmentStatus.DELETING",
+            )
 
     def _check_session_key(self) -> None:
         """Fail at construction when the agent-server rejects api_key.
@@ -844,6 +1385,8 @@ class AteEnvWorkspace(RemoteWorkspace):
             local = version("openhands-sdk")
             info = self.get_server_info()
             remote = str(info.get("sdk_version") or info.get("version") or "")
+        except InfrastructureError:
+            raise
         except Exception as exc:  # informational only
             logger.debug("version check skipped: %s", exc)
             return
