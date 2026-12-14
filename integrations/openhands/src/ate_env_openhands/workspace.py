@@ -459,7 +459,7 @@ class _LostSandboxStream(httpx.SyncByteStream):
 
 
 class _StateRead:
-    """One in-flight control-plane GetEnvironment read shared across callers."""
+    """One in-flight control-plane ProbeEnvironment check (or GetEnvironment fallback) shared across callers."""
 
     __slots__ = ("done", "budget", "final", "short_timeout")
 
