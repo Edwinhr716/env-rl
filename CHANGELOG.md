@@ -7,6 +7,18 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- Harbor provider (`integrations/harbor`): `start` runs a best-effort 10 s
+  liveness probe after readiness (outside `create_timeout_sec`) so the
+  underlying `Env` records the sandbox's `uid` and guest boot ID (falling back
+  to the first later probe if the start probe fails), and
+  `await AteEnvEnvironment.lost(timeout=10.0)` delegates to
+  `lost_sandbox_error` to return `SandboxLostError` (`reason`, `crash_reason`)
+  or `None` without waking suspended sandboxes, returning `None` with no RPC
+  before `start` and after `stop`, and raising `SandboxProtocolError` on
+  `UNIMPLEMENTED` while propagating cancellation and invalid `timeout` values.
+  The provider's raised error classes and Harbor 0.26 `override_error_policy`
+  names stay unchanged and it raises no `SandboxLostError`
+  (`docs/plans/harbor/acceptance-criteria.md`, HB-55 to HB-57; Ref #140).
 - `EnvironmentService.ProbeEnvironment`, guest boot ID, and client liveness
   probes: `ate-env-api` serves `ProbeEnvironment` (authorized per atespace
   through `authzRules`), reading actor state first and probing
