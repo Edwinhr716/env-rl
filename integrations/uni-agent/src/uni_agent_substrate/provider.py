@@ -545,11 +545,11 @@ class AteEnvSandbox(Sandbox):
                 try:
                     # Record uid and guest boot ID once the environment is running (UA-8).
                     await self._env.probe(timeout=_PROBE_TIMEOUT_S)
-                except asyncio.CancelledError:
-                    await self.stop()
-                    raise
                 except Exception as exc:
                     logger.debug("ate_env sandbox %s identity probe failed: %s", self.env_id, exc)
+                except BaseException:
+                    await self.stop()
+                    raise
                 logger.info("ate_env sandbox %s ready in %.1fs after %d attempt(s) (image %s)",
                             self.env_id, time.monotonic() - t0, attempt, rootfs)
                 await self._registry("heartbeat", self.env_id, self._lease_s(), wait=False)
