@@ -358,6 +358,29 @@ func TestAE25ProbeRunningGuestReachable(t *testing.T) {
 			t.Errorf("guest answer %v: guest_boot_id = %q, want %q", errCase, got.GetGuestBootId(), wantBoot)
 		}
 	}
+
+	// Pooled router + ReactiveWake: routerUnaryInterceptor's grpc.Trailer must
+	// not interfere with ProbeEnvironment reading x-ate-env-guest-boot-id.
+	t.Run("pooled_reactive_wake", func(t *testing.T) {
+		tePool := newFullTestEnv(t)
+		tePool.srv.RouterPoolSize = 2
+		tePool.srv.ReactiveWake = true
+		registerGuest(t, tePool, "pooled-guest")
+		got, err := tePool.envClient.ProbeEnvironment(ctx, &ateenvv1alpha.ProbeEnvironmentRequest{Id: "pooled-guest"})
+		if err != nil {
+			t.Fatalf("ProbeEnvironment(pooled): %v", err)
+		}
+		if got.GetStatus() != ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING {
+			t.Errorf("status = %v, want RUNNING", got.GetStatus())
+		}
+		if got.GetGuest() != ateenvv1alpha.GuestProbe_GUEST_PROBE_REACHABLE {
+			t.Errorf("guest = %v, want REACHABLE", got.GetGuest())
+		}
+		raw, err := hex.DecodeString(got.GetGuestBootId())
+		if err != nil || len(raw) != 16 || len(got.GetGuestBootId()) != 32 {
+			t.Errorf("guest_boot_id = %q, want 16 random bytes in hex", got.GetGuestBootId())
+		}
+	})
 }
 
 // TestAE25ProbeOlderGuestHasNoBootID checks AE-25: a guest that sends no

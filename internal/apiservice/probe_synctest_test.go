@@ -173,13 +173,20 @@ func TestAE26ProbeUnreachableAfterBudget(t *testing.T) {
 		if guest.calls < 2 {
 			t.Errorf("guest.calls = %d, want >= 2 backed-off retries", guest.calls)
 		}
-		// Verify backoff increased between tries.
+		// Verify backoff increased between tries and every try carried the budget deadline.
 		if len(guest.at) >= 3 && guest.at[2].Sub(guest.at[1]) <= guest.at[1].Sub(guest.at[0]) {
 			t.Errorf("try times %v did not back off", guest.at)
+		}
+		wantDeadline := start.Add(DefaultProbeRunningBudget)
+		for i, dl := range guest.deadlines {
+			if !dl.Equal(wantDeadline) {
+				t.Errorf("try %d deadline = %v, want %v", i+1, dl, wantDeadline)
+			}
 		}
 
 		// Custom Server.ProbeRunningBudget overrides the default.
 		guest.calls = 0
+		guest.deadlines = nil
 		srv.ProbeRunningBudget = 1 * time.Second
 		start = time.Now()
 		resp, err = srv.ProbeEnvironment(context.Background(), &ateenvv1alpha.ProbeEnvironmentRequest{Id: "dead-guest"})
@@ -189,6 +196,20 @@ func TestAE26ProbeUnreachableAfterBudget(t *testing.T) {
 		}
 		if elapsed != 1*time.Second || resp.GetGuest() != ateenvv1alpha.GuestProbe_GUEST_PROBE_UNREACHABLE {
 			t.Errorf("custom budget: elapsed = %s, guest = %v; want 1s, UNREACHABLE", elapsed, resp.GetGuest())
+		}
+
+		// Zero Server.ProbeRunningBudget falls back to DefaultProbeRunningBudget.
+		guest.calls = 0
+		guest.deadlines = nil
+		srv.ProbeRunningBudget = 0
+		start = time.Now()
+		resp, err = srv.ProbeEnvironment(context.Background(), &ateenvv1alpha.ProbeEnvironmentRequest{Id: "dead-guest"})
+		elapsed = time.Since(start)
+		if err != nil {
+			t.Fatalf("ProbeEnvironment(0): %v", err)
+		}
+		if elapsed != DefaultProbeRunningBudget || resp.GetGuest() != ateenvv1alpha.GuestProbe_GUEST_PROBE_UNREACHABLE {
+			t.Errorf("zero budget fallback: elapsed = %s, guest = %v; want %s, UNREACHABLE", elapsed, resp.GetGuest(), DefaultProbeRunningBudget)
 		}
 	})
 }
@@ -260,6 +281,49 @@ func TestAE26ProbeBudgetBoundsASlowRouterAndRead(t *testing.T) {
 			}
 			if len(guest.deadlines) != 1 || !guest.deadlines[0].Equal(start.Add(DefaultProbeRunningBudget)) {
 				t.Errorf("try deadline = %v, want %v", guest.deadlines, start.Add(DefaultProbeRunningBudget))
+			}
+			if resp.GetStatus() != ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING ||
+				resp.GetGuest() != ateenvv1alpha.GuestProbe_GUEST_PROBE_UNREACHABLE ||
+				resp.GetUid() != uid {
+				t.Errorf("resp = %+v, want RUNNING/UNREACHABLE uid=%q", resp, uid)
+			}
+		})
+	})
+
+	t.Run("slow_retry_try_uses_remaining_budget", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			guest := &probeGuestInterceptor{
+				fn: func(ctx context.Context, call int, req *ateenvv1alpha.GetProcessRequest) (metadata.MD, error) {
+					if call == 1 {
+						return nil, status.Error(codes.Unavailable, "try 1 unavailable")
+					}
+					<-ctx.Done()
+					return nil, status.FromContextError(ctx.Err()).Err()
+				},
+			}
+			srv, ctrl := newSynctestProbeServer(t, guest, nil)
+			uid := seedRunningActor(t, ctrl, "slow-retry-router")
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			start := time.Now()
+			resp, err := srv.ProbeEnvironment(ctx, &ateenvv1alpha.ProbeEnvironmentRequest{Id: "slow-retry-router"})
+			elapsed := time.Since(start)
+			if err != nil {
+				t.Fatalf("ProbeEnvironment: %v", err)
+			}
+			if elapsed != DefaultProbeRunningBudget {
+				t.Errorf("elapsed = %s, want %s", elapsed, DefaultProbeRunningBudget)
+			}
+			wantDeadline := start.Add(DefaultProbeRunningBudget)
+			if len(guest.deadlines) != 2 {
+				t.Fatalf("guest.deadlines = %v, want 2 attempts", guest.deadlines)
+			}
+			if !guest.deadlines[0].Equal(wantDeadline) || !guest.deadlines[1].Equal(wantDeadline) {
+				t.Errorf("try deadlines = %v, want both equal to %v", guest.deadlines, wantDeadline)
+			}
+			if !guest.at[1].After(start) {
+				t.Errorf("retry try ran at %v, want after %v", guest.at[1], start)
 			}
 			if resp.GetStatus() != ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING ||
 				resp.GetGuest() != ateenvv1alpha.GuestProbe_GUEST_PROBE_UNREACHABLE ||

@@ -1300,9 +1300,9 @@ func (s *Server) guestSession(ctx context.Context, atespace, id string, forceWak
 
 // routerConn prepares a router gRPC connection and outgoing context for the
 // guest of atespace/id, without a wake: guestSession adds the wake, and the
-// wait of SetEnvironmentEgressPolicy calls it directly so that its probes do
-// not resume an environment. The returned closeFn is always non-nil (a no-op
-// on error or when pooled).
+// wait of SetEnvironmentEgressPolicy and ProbeEnvironment call it directly so
+// that their probes do not resume an environment. The returned closeFn is
+// always non-nil (a no-op on error or when pooled).
 func (s *Server) routerConn(ctx context.Context, atespace, id string) (*grpc.ClientConn, context.Context, func(), error) {
 	if s.routerAddr == "" {
 		return nil, nil, noopClose, status.Error(codes.FailedPrecondition, "router address not configured for guest operations")
