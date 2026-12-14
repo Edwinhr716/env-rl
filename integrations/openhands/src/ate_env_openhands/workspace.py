@@ -202,14 +202,14 @@ def _without_userinfo(url: str) -> str:
     return f"{scheme}://{netloc.rpartition('@')[2]}{slash}{path}"
 
 
-_CAPABILITY_IN_URL = re.compile(re.escape(CAPABILITY_USER) + r":[^@/\s]+@")
+_CAPABILITY_IN_URL = re.compile(re.escape(CAPABILITY_USER) + r":[^@/\s]+(@?)")
 # "Basic " and the base64 text of "ate-env-capability:..."; the user name is 18
 # bytes, thus its first 24 base64 characters do not depend on the capability.
 _CAPABILITY_IN_BASIC = re.compile(r"Basic\s+YXRlLWVudi1jYXBhYmlsaXR5[A-Za-z0-9+/=]*")
 
 
 def _redact(text: str) -> str:
-    text = _CAPABILITY_IN_URL.sub(CAPABILITY_USER + ":***@", text)
+    text = _CAPABILITY_IN_URL.sub(lambda m: f"{CAPABILITY_USER}:***{m.group(1)}", text)
     return _CAPABILITY_IN_BASIC.sub("Basic ***", text)
 
 
@@ -439,14 +439,22 @@ class _LostSandboxStream(httpx.SyncByteStream):
         self._inner.close()
 
 
+def _is_timeout_error(exc: BaseException) -> bool:
+    return isinstance(exc, TimeoutError) or (
+        isinstance(exc, RpcError) and exc.code == grpc.StatusCode.DEADLINE_EXCEEDED
+    )
+
+
 class _StateRead:
     """One in-flight control-plane GetEnvironment read shared across callers."""
 
-    __slots__ = ("done", "final")
+    __slots__ = ("done", "budget", "final", "short_timeout")
 
-    def __init__(self) -> None:
+    def __init__(self, budget: float) -> None:
         self.done = threading.Event()
+        self.budget = budget
         self.final: EnvironmentStatus | str | None = None
+        self.short_timeout = False
 
 
 class _LostSandboxTransport(httpx.BaseTransport):
@@ -487,54 +495,71 @@ class _LostSandboxTransport(httpx.BaseTransport):
     ) -> EnvironmentStatus | str | None:
         """Read environment state at most once per STATE_CHECK_INTERVAL, sharing
         one in-flight RPC across concurrent callers and caching terminal states."""
-        leader = False
-        with self._state_lock:
-            if self._final_state is not None:
-                return self._final_state
-            now = time.monotonic()
-            if (
-                self._last_non_final_check is not None
-                and (now - self._last_non_final_check) < STATE_CHECK_INTERVAL
-            ):
+        deadline = time.monotonic() + state_timeout
+        for attempt in range(2):
+            remaining = state_timeout if attempt == 0 else deadline - time.monotonic()
+            if remaining <= 0:
                 return None
-            read = self._in_flight_check
-            if read is None:
-                read = _StateRead()
-                self._in_flight_check = read
-                leader = True
-
-        if not leader:
-            if not read.done.wait(timeout=state_timeout):
-                return None
-            return read.final
-
-        final: EnvironmentStatus | str | None = None
-        completed = False
-        try:
-            info = ws._call(
-                ws._ate().get(env_id, atespace=atespace),
-                timeout=state_timeout,
-            )
-            completed = True
-            if info.status in (EnvironmentStatus.CRASHED, EnvironmentStatus.DELETING):
-                final = info.status
-        except NotFoundError:
-            completed = True
-            final = "not_found"
-        except Exception as exc:
-            completed = True
-            logger.debug("state check of %s skipped: %s", where, exc)
-        finally:
-            read.final = final
+            call_timeout = min(STATE_READ_TIMEOUT, remaining)
+            leader = False
             with self._state_lock:
-                if final is not None:
-                    self._final_state = final
-                elif completed:
-                    self._last_non_final_check = time.monotonic()
-                if self._in_flight_check is read:
-                    self._in_flight_check = None
-            read.done.set()
-        return final
+                if self._final_state is not None:
+                    return self._final_state
+                now = time.monotonic()
+                if (
+                    self._last_non_final_check is not None
+                    and (now - self._last_non_final_check) < STATE_CHECK_INTERVAL
+                ):
+                    return None
+                read = self._in_flight_check
+                if read is None:
+                    read = _StateRead(state_timeout)
+                    self._in_flight_check = read
+                    leader = True
+
+            if not leader:
+                if not read.done.wait(timeout=remaining):
+                    return None
+                if (
+                    read.final is None
+                    and read.short_timeout
+                    and state_timeout > read.budget
+                    and attempt == 0
+                ):
+                    continue
+                return read.final
+
+            final: EnvironmentStatus | str | None = None
+            completed = False
+            short_timeout = False
+            try:
+                info = ws._call(
+                    ws._ate().get(env_id, atespace=atespace),
+                    timeout=call_timeout,
+                )
+                completed = True
+                if info.status in (EnvironmentStatus.CRASHED, EnvironmentStatus.DELETING):
+                    final = info.status
+            except NotFoundError:
+                completed = True
+                final = "not_found"
+            except Exception as exc:
+                completed = True
+                short_timeout = state_timeout < STATE_READ_TIMEOUT and _is_timeout_error(exc)
+                logger.debug("state check of %s skipped: %s", where, exc)
+            finally:
+                read.final = final
+                read.short_timeout = short_timeout
+                with self._state_lock:
+                    if final is not None:
+                        self._final_state = final
+                    elif completed and not short_timeout:
+                        self._last_non_final_check = time.monotonic()
+                    if self._in_flight_check is read:
+                        self._in_flight_check = None
+                read.done.set()
+            return final
+        return None
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         ws = self._workspace_ref()

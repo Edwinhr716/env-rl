@@ -1442,6 +1442,8 @@ def test_oh17_state_read_failure_or_running_passes_response_through(stack, tmp_p
             ]
             gets_before = state.gets
             for refuse in non_ambiguous:
+                ws.client._transport._last_non_final_check = None
+                ws.client._transport._final_state = None
                 state.refuse = refuse
                 resp = ws.client.get("/health")
                 assert resp.status_code == refuse[0]
@@ -2687,11 +2689,48 @@ def test_response_detail_and_health_wait_redact_capability_and_mounts_are_wrappe
             finally:
                 state.refuse = None
 
+            # Split-chunk capability URLs (split before '@' or mid-secret) stay redacted.
+            ws_transport = ws.client._transport
+            real_inner = ws_transport._inner
+            try:
+                split_cases = [
+                    (
+                        [
+                            f"proxy error http://ate-env-capability:{capability}".encode(),
+                            b"@127.0.0.1:7777/x",
+                        ],
+                        capability,
+                    ),
+                    (
+                        [
+                            f"proxy error http://ate-env-capability:{capability[:12]}".encode(),
+                            f"{capability[12:]}@127.0.0.1:7777/x".encode(),
+                        ],
+                        capability[:12],
+                    ),
+                ]
+                for chunks, secret_fragment in split_cases:
+                    ws_transport._inner = httpx.MockTransport(
+                        lambda req, c=chunks: httpx.Response(
+                            410,
+                            headers={"Content-Type": "text/plain"},
+                            stream=_CountingChunkStream(c),
+                        )
+                    )
+                    with pytest.raises(SandboxStartError) as split_err:
+                        ws.client.get("/health")
+                    split_msg = str(split_err.value)
+                    assert secret_fragment not in split_msg
+                    assert "ate-env-capability:***" in split_msg
+            finally:
+                ws_transport._inner = real_inner
+
             # Mounted httpx transports (_mounts) are also wrapped on ws.client.
             mounted_copy = ws.model_copy(deep=True)
             mounted_copy._client = httpx.Client(
                 base_url=mounted_copy._rest_host,
                 mounts={"http://": httpx.MockTransport(lambda req: httpx.Response(410, text="gone"))},
+                trust_env=False,
             )
             try:
                 with pytest.raises(SandboxStartError) as mount_err:
@@ -2774,6 +2813,80 @@ def test_oh17_concurrent_state_reads_share_one_rpc(stack, tmp_path, monkeypatch)
             assert stalled_statuses == [503] * workers
             assert state.gets == gets_before + 1
         finally:
+            transport._inner = real_inner
+            transport._final_state = None
+            transport._last_non_final_check = None
+            state.get_delay = 0.0
+            state.envs[ws.env_id] = dict(orig_env)
+
+
+def test_oh17_short_timeout_leader_does_not_poison_long_waiters(stack, tmp_path, monkeypatch):
+    """OH-17: A short-timeout _read_state leader that times out does not arm the 5 s
+    throttle, and a concurrent longer-timeout waiter retries once and classifies CRASHED."""
+    import ate_env_openhands.workspace as wsmod
+
+    api_url, state = stack
+    with make(api_url, state, tmp_path) as ws:
+        orig_env = dict(state.envs[ws.env_id])
+        transport = ws.client._transport
+        real_inner = transport._inner
+        orig_call = ws._call
+        leader_started = threading.Event()
+
+        def _spy_call(coro, timeout=wsmod.CALL_TIMEOUT):
+            if timeout < wsmod.STATE_READ_TIMEOUT:
+                leader_started.set()
+            return orig_call(coro, timeout=timeout)
+
+        monkeypatch.setattr(ws, "_call", _spy_call)
+        try:
+            transport._inner = httpx.MockTransport(
+                lambda req: httpx.Response(
+                    503,
+                    headers={"Content-Type": "text/plain"},
+                    content=b"actor unavailable",
+                )
+            )
+            state.envs[ws.env_id]["status"] = int(EnvironmentStatus.CRASHED)
+            state.get_delay = 0.2
+
+            # 1) Concurrent race: 50 ms leader times out; 5 s waiter retries and sees CRASHED.
+            transport._final_state = None
+            transport._last_non_final_check = None
+            gets_before = state.gets
+
+            def _short_caller() -> int:
+                return ws.client.get("/health", timeout=0.05).status_code
+
+            def _long_waiter() -> BaseException | None:
+                assert leader_started.wait(timeout=5.0)
+                try:
+                    ws.client.get("/health", timeout=5.0)
+                except BaseException as exc:  # noqa: BLE001
+                    return exc
+                return None
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                f_short = pool.submit(_short_caller)
+                f_long = pool.submit(_long_waiter)
+                assert f_short.result(timeout=5.0) == 503
+                long_exc = f_long.result(timeout=5.0)
+            assert isinstance(long_exc, SandboxStartError)
+            assert long_exc.reason == START_FAILURE_CRASHED
+            assert state.gets == gets_before + 2
+
+            # 2) Sequential: 50 ms caller times out without arming throttle; next 5 s call sees CRASHED.
+            transport._final_state = None
+            transport._last_non_final_check = None
+            gets_before = state.gets
+            assert ws.client.get("/health", timeout=0.05).status_code == 503
+            assert transport._last_non_final_check is None
+            with pytest.raises(SandboxStartError) as seq_err:
+                ws.client.get("/health", timeout=5.0)
+            assert seq_err.value.reason == START_FAILURE_CRASHED
+            assert state.gets == gets_before + 2
+        finally:
+            monkeypatch.undo()
             transport._inner = real_inner
             transport._final_state = None
             transport._last_non_final_check = None
