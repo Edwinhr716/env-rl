@@ -1822,7 +1822,7 @@ async def test_ttl_controller_cancelled_close_async_stops_runner_once() -> None:
 
 
 async def test_ttl_controller_fleet_shared_outage_backoff_caps_rpc_rate() -> None:
-    """FL-44: fleet-wide shared outage backoff caps RPC volume during fast outages and clears on recovery."""
+    """FL-44: fleet-wide shared outage backoff allows one first attempt per env then caps retry volume and clears on recovery."""
     for exc in (RuntimeError("UNAVAILABLE"), FailedPreconditionError("store disabled")):
         clock = _FakeClock(1000.0)
         ctrl, client, _ = _controller(clock, rng_seed=11)
@@ -1833,14 +1833,23 @@ async def test_ttl_controller_fleet_shared_outage_backoff_caps_rpc_rate() -> Non
                 client.always_fail[aid] = exc
                 await ctrl.track_async(aid, 90.0, "held", run_id="r1")
 
-            # Advance across a 40 s outage in 0.5 s increments.
+            # Advance across the first 40 s: each env makes 1 first attempt across [15, 30) plus
+            # pre-detection retries before 16 distinct ids have failed, then retries are throttled
+            # to 1 probe per backoff window (vs > 400 attempts without shared fleet backoff).
             for _ in range(80):
                 clock.advance(0.5)
-                await asyncio.sleep(0.002)
+                await _settle(client)
 
-            # Without shared fleet backoff, 64 envs * ~10 retries each would exceed 400 RPCs;
-            # shared backoff keeps total attempts to the initial detection wave plus ~1 probe/3.75s.
-            assert client.attempts < 60
+            assert client.attempts < n_envs + 40
+            assert ctrl._is_fleet_backoff_active()
+
+            # Over the next 40 s (after every env has consecutive_failures >= 1), retry volume stays
+            # below 0.4 RPC/s (vs > 600 attempts without shared fleet backoff).
+            attempts_at_40s = client.attempts
+            for _ in range(80):
+                clock.advance(0.5)
+                await _settle(client)
+            assert client.attempts - attempts_at_40s < 16
             assert ctrl._is_fleet_backoff_active()
 
             # Server recovers: within RENEWAL_MAX_BACKOFF_S the probe succeeds and drains all envs.
@@ -1854,7 +1863,7 @@ async def test_ttl_controller_fleet_shared_outage_backoff_caps_rpc_rate() -> Non
 
 
 async def test_ttl_controller_fleet_backoff_threshold_probe_order_and_reset() -> None:
-    """FL-44, FL-46: backoff threshold requires max_inflight distinct ids, probes fewest failures first, and resets on one success."""
+    """FL-44, FL-46: backoff threshold, retry probe order, first-attempt bypass, NotFound/removal/close resets, and 2T/3 fallback."""
     # 1. Threshold boundary: 15 distinct failing ids out of 100 do not trip backoff; the 16th does.
     clock = _FakeClock(1000.0)
     ctrl, client, _ = _controller(clock, max_inflight=16, rng_seed=1)
@@ -1883,11 +1892,11 @@ async def test_ttl_controller_fleet_backoff_threshold_probe_order_and_reset() ->
     finally:
         await ctrl.close_async()
 
-    # 2. Outage probe ordering and partial-recovery reset: when earlier-deadline failing ids
-    # (consecutive_failures >= 1), an already-expired untouched id (deadline <= now), and a
-    # still-live untouched id (consecutive_failures == 0, deadline > now) are ready simultaneously,
-    # the probe selects the still-live untouched id first, and its success clears fleet backoff
-    # counters even while other ids remain in _failing_ids.
+    # 2. First-attempt bypass, retry probe ordering, and partial-recovery reset:
+    # - First attempts (consecutive_failures == 0) dispatch immediately even before _fleet_backoff_until.
+    # - Among ready retries (consecutive_failures >= 1), _pick_outage_probe_on_loop prefers the
+    #   fewest consecutive failures, breaking ties by still-live ahead of already-expired.
+    # - A single probe succeeding clears fleet backoff counters even while other ids stay in _failing_ids.
     clock2 = _FakeClock(1000.0)
     ctrl2, client2, _ = _controller(clock2, max_inflight=4, rng_seed=2)
     try:
@@ -1895,33 +1904,53 @@ async def test_ttl_controller_fleet_backoff_threshold_probe_order_and_reset() ->
             aid = f"early-{i}"
             client2.always_fail[aid] = RuntimeError("down")
             await ctrl2.track_async(aid, 90.0, "held", run_id="r1", created_at=940.0)
-        await ctrl2.track_async("later-ok", 90.0, "held", run_id="r1", created_at=990.0)
 
         await _settle(client2)
         assert ctrl2._is_fleet_backoff_active()
-        assert ctrl2._fleet_outage_probes >= 1
-        assert ctrl2._fleet_backoff_until > 1000.0
-        assert all(ctrl2._entries[f"early-{i}"].consecutive_failures >= 1 for i in range(4))
-        assert ctrl2._entries["later-ok"].consecutive_failures == 0
+        # Drive all four early-* retries to consecutive_failures >= 2 while still live (deadline 1030.0).
+        for _ in range(15):
+            clock2.advance(1.0)
+            await _settle(client2)
+            if all(ctrl2._entries[f"early-{i}"].consecutive_failures >= 2 for i in range(4)):
+                break
+        assert all(ctrl2._entries[f"early-{i}"].consecutive_failures >= 2 for i in range(4))
+        assert clock2.now() < 1020.0
 
-        # Track an already-expired untouched id while backoff is active, and gate retries on
-        # early-* and expired-untouched so we observe the exact probe pick and reset state.
-        client2.always_fail["expired-untouched"] = RuntimeError("expired")
+        # Track an already-expired fresh id while backoff is active and before _fleet_backoff_until;
+        # its first attempt (cf == 0) must bypass fleet backoff immediately and move to cf == 1.
+        ctrl2._fleet_backoff_until = clock2.now() + 5.0
+        client2.always_fail["expired-retry"] = RuntimeError("expired")
+        await ctrl2.track_async("expired-retry", 90.0, "held", run_id="r1", created_at=900.0)
+        await _settle(client2)
+        assert ctrl2._entries["expired-retry"].consecutive_failures == 1
+
+        # Track later-retry-ok so its first attempt fails once (cf == 1) and its retry succeeds.
+        client2.fail_queue["later-retry-ok"] = [RuntimeError("transient")]
+        await ctrl2.track_async("later-retry-ok", 90.0, "held", run_id="r1", created_at=990.0)
+        while clock2.now() < 1020.0 and ctrl2._entries["later-retry-ok"].consecutive_failures == 0:
+            clock2.advance(1.0)
+            await _settle(client2)
+        assert ctrl2._entries["later-retry-ok"].consecutive_failures == 1
+        assert ctrl2._is_fleet_backoff_active()
+        assert ctrl2._fleet_outage_probes >= 1
+        assert ctrl2._fleet_backoff_until > clock2.now()
+
+        # Gate early-* and expired-retry retries so we observe the exact probe pick and reset state.
         client2.gate = asyncio.Event()
-        client2.gate_ids = {f"early-{i}" for i in range(4)} | {"expired-untouched"}
-        await ctrl2.track_async("expired-untouched", 90.0, "held", run_id="r1", created_at=900.0)
+        client2.gate_ids = {f"early-{i}" for i in range(4)} | {"expired-retry"}
         attempts_before = client2.attempts
         errors_before = len(client2.raised_errors)
 
-        # At t = 1025.0, early-* (deadline 1030.0, cf >= 1), expired-untouched (deadline 990.0,
-        # cf == 0), and later-ok (deadline 1080.0, cf == 0) are all ready simultaneously.
-        clock2.advance(25.0)
+        # At t = 1026.0, early-* (deadline 1030.0, cf >= 2, live), expired-retry (deadline 990.0,
+        # cf == 1, expired), and later-retry-ok (deadline 1080.0, cf == 1, live) are all ready in
+        # _retry_heap simultaneously.
+        clock2.advance(1026.0 - clock2.now())
         await _wait_until(lambda: len(client2.calls) == 1)
 
-        assert client2.calls[0][0] == "later-ok"
+        assert client2.calls[0][0] == "later-retry-ok"
         assert len(client2.raised_errors) == errors_before
         assert client2.attempts >= attempts_before + 1
-        assert len(ctrl2._failing_ids) == 4
+        assert len(ctrl2._failing_ids) == 5
         assert not ctrl2._is_fleet_backoff_active()
         assert ctrl2._fleet_outage_failing_ids == set()
         assert ctrl2._fleet_outage_probes == 0
@@ -1931,8 +1960,8 @@ async def test_ttl_controller_fleet_backoff_threshold_probe_order_and_reset() ->
         await ctrl2.close_async()
 
     # 3. Recovery blip fallback: if a single probe briefly succeeds and clears backoff while the
-    # remaining environments already have consecutive_failures >= 1, a continued total outage
-    # re-engages fleet backoff once 2T/3 elapses without any renewal succeeding.
+    # remaining environments already have consecutive_failures >= 1, backoff stays inactive past
+    # T/3 (55 s) and re-engages only after 2T/3 (60 s) elapses without any renewal succeeding.
     clock3 = _FakeClock(1000.0)
     ctrl3, client3, _ = _controller(clock3, max_inflight=4, rng_seed=4)
     try:
@@ -1964,13 +1993,200 @@ async def test_ttl_controller_fleet_backoff_threshold_probe_order_and_reset() ->
         client3.always_fail[blip_id] = RuntimeError("down again")
         assert not ctrl3._is_fleet_backoff_active()
 
-        # After > 2T/3 (60 s) with zero successes, no_recent_success re-engages fleet backoff.
-        for _ in range(70):
+        # At 55 s (> T/3 = 30 s, < 2T/3 = 60 s), backoff must still be inactive.
+        for _ in range(55):
+            clock3.advance(1.0)
+            await _settle(client3)
+        assert not ctrl3._is_fleet_backoff_active()
+
+        # After > 2T/3 (70 s total) with zero successes, no_recent_success re-engages fleet backoff.
+        for _ in range(15):
             clock3.advance(1.0)
             await _settle(client3)
         assert ctrl3._is_fleet_backoff_active()
     finally:
         await ctrl3.close_async()
+
+    # 4. NotFoundError during fleet backoff proves the server is reachable, clears backoff,
+    # updates _last_success_at, and marks remaining tracked ids for post-recovery re-stagger.
+    clock4 = _FakeClock(1000.0)
+    ctrl4, client4, events4 = _controller(clock4, max_inflight=4, rng_seed=6)
+    try:
+        for i in range(5):
+            aid = f"nf-{i}"
+            client4.always_fail[aid] = RuntimeError("down")
+            await ctrl4.track_async(aid, 90.0, "held", run_id="r1", created_at=940.0)
+        await _settle(client4)
+        assert ctrl4._is_fleet_backoff_active()
+
+        next_nf = min(
+            ctrl4._entries,
+            key=lambda aid: (
+                ctrl4._entries[aid].consecutive_failures,
+                ctrl4._entries[aid].last_renewed_at + ctrl4._entries[aid].ttl_s <= clock4.now() + 10.0,
+                ctrl4._entries[aid].last_renewed_at + ctrl4._entries[aid].ttl_s,
+                ctrl4._entries[aid].next_due_at,
+                aid,
+            ),
+        )
+        client4.always_fail[next_nf] = NotFoundError("swept")
+        client4.gate = asyncio.Event()
+        client4.gate_ids = {aid for aid in ctrl4._entries if aid != next_nf}
+        clock4.advance(10.0)
+        await _wait_until(lambda: ("ttl_lost", "held") in events4)
+
+        assert next_nf not in ctrl4._entries
+        assert len(ctrl4._failing_ids) == 4
+        assert not ctrl4._is_fleet_backoff_active()
+        assert ctrl4._fleet_outage_failing_ids == set()
+        assert ctrl4._fleet_outage_probes == 0
+        assert ctrl4._fleet_backoff_until == 0.0
+        assert ctrl4._last_success_at is not None
+        assert ctrl4._restagger_ids == set(ctrl4._entries)
+        assert next_nf not in ctrl4._restagger_ids
+        client4.gate.set()
+    finally:
+        await ctrl4.close_async()
+
+    # 5. Removing failing ids or re-tracking a failing id drops it from _fleet_outage_failing_ids
+    # and stops backoff once remaining failing ids fall below the threshold.
+    clock5 = _FakeClock(1000.0)
+    ctrl5, client5, _ = _controller(clock5, max_inflight=16, rng_seed=8)
+    try:
+        for i in range(20):
+            aid = f"rem-{i}"
+            client5.always_fail[aid] = RuntimeError("broken")
+            await ctrl5.track_async(aid, 90.0, "held", run_id="r1", created_at=940.0)
+        for i in range(16):
+            await ctrl5.track_async(f"idle-{i}", 90.0, "held", run_id="r1", created_at=1000.0)
+        await _settle(client5)
+        assert len(ctrl5._fleet_outage_failing_ids) == 20
+        assert ctrl5._is_fleet_backoff_active()
+
+        for i in range(16):
+            await ctrl5.remove_for_delete_async(f"rem-{i}")
+        assert len(ctrl5._failing_ids) == 4
+        assert len(ctrl5._fleet_outage_failing_ids) == 4
+        assert not ctrl5._is_fleet_backoff_active()
+    finally:
+        await ctrl5.close_async()
+
+    clock5b = _FakeClock(1000.0)
+    ctrl5b, client5b, _ = _controller(clock5b, max_inflight=16, rng_seed=9)
+    try:
+        for i in range(16):
+            aid = f"tr-{i}"
+            client5b.always_fail[aid] = RuntimeError("broken")
+            await ctrl5b.track_async(aid, 90.0, "held", run_id="r1", created_at=940.0)
+        for i in range(4):
+            await ctrl5b.track_async(f"idle-{i}", 90.0, "held", run_id="r1", created_at=1000.0)
+        await _settle(client5b)
+        assert len(ctrl5b._fleet_outage_failing_ids) == 16
+        assert ctrl5b._is_fleet_backoff_active()
+
+        # Re-tracking tr-0 clears it from _fleet_outage_failing_ids and drops below threshold.
+        client5b.always_fail.pop("tr-0", None)
+        await ctrl5b.track_async("tr-0", 90.0, "held", run_id="r1", created_at=1000.0)
+        assert "tr-0" not in ctrl5b._fleet_outage_failing_ids
+        assert not ctrl5b._is_fleet_backoff_active()
+    finally:
+        await ctrl5b.close_async()
+
+    # 6. Closing/resetting the controller clears _last_success_at and _restagger_ids.
+    clock6 = _FakeClock(1000.0)
+    ctrl6, client6, _ = _controller(clock6, max_inflight=4, rng_seed=10)
+    try:
+        for i in range(5):
+            aid = f"rs-{i}"
+            client6.always_fail[aid] = RuntimeError("down")
+            await ctrl6.track_async(aid, 90.0, "held", run_id="r1", created_at=940.0)
+        await _settle(client6)
+        assert ctrl6._is_fleet_backoff_active()
+
+        probe_id = min(
+            ctrl6._entries,
+            key=lambda aid: (
+                ctrl6._entries[aid].consecutive_failures,
+                ctrl6._entries[aid].last_renewed_at + ctrl6._entries[aid].ttl_s,
+                ctrl6._entries[aid].next_due_at,
+                aid,
+            ),
+        )
+        client6.always_fail.pop(probe_id)
+        client6.gate = asyncio.Event()
+        client6.gate_ids = {aid for aid in ctrl6._entries if aid != probe_id}
+        clock6.advance(10.0)
+        await _wait_until(lambda: len(client6.calls) == 1)
+        assert ctrl6._last_success_at is not None
+        assert bool(ctrl6._restagger_ids)
+
+        client6.gate.set()
+        await ctrl6.close_async()
+        assert ctrl6._last_success_at is None
+        assert ctrl6._restagger_ids == set()
+    finally:
+        await ctrl6.close_async()
+
+
+async def test_ttl_controller_staggered_permanent_failure_waves_do_not_starve_healthy_envs() -> None:
+    """FL-44, FL-46: permanently failing environments tracked 2 s earlier or arriving in a later wave never starve healthy environments."""
+    # Case 1: 200 permanently failing ids tracked 2 s before 800 healthy ids over 600 s.
+    clock = _FakeClock(1000.0)
+    ctrl, client, _ = _controller(clock, max_inflight=16, rng_seed=17)
+    try:
+        n_bad = 200
+        n_ok = 800
+        for i in range(n_bad):
+            aid = f"bad-{i}"
+            client.always_fail[aid] = FailedPreconditionError("broken")
+            await ctrl.track_async(aid, 90.0, "held", run_id="r1")
+        clock.advance(2.0)
+        for i in range(n_ok):
+            await ctrl.track_async(f"ok-{i}", 90.0, "held", run_id="r1")
+
+        max_healthy_age = 0.0
+        for _ in range(600):
+            clock.advance(1.0)
+            await _settle(client)
+            now = clock.now()
+            step_max = max(now - ctrl._entries[f"ok-{i}"].last_renewed_at for i in range(n_ok))
+            max_healthy_age = max(max_healthy_age, step_max)
+
+        assert max_healthy_age <= 35.0
+        ok_counts: dict[str, int] = {}
+        for aid, _, _ in client.calls:
+            ok_counts[aid] = ok_counts.get(aid, 0) + 1
+        assert len(ok_counts) == n_ok
+        assert min(ok_counts.values()) >= 19
+    finally:
+        await ctrl.close_async()
+
+    # Case 2: 900 healthy ids in steady state, then 100 permanently failing ids arrive.
+    clock2 = _FakeClock(1000.0)
+    ctrl2, client2, _ = _controller(clock2, max_inflight=16, rng_seed=23)
+    try:
+        for i in range(900):
+            await ctrl2.track_async(f"ok-{i}", 90.0, "held", run_id="r1")
+        for _ in range(60):
+            clock2.advance(1.0)
+            await _settle(client2)
+
+        for i in range(100):
+            aid = f"late-bad-{i}"
+            client2.always_fail[aid] = FailedPreconditionError("broken wave")
+            await ctrl2.track_async(aid, 90.0, "held", run_id="r1")
+
+        max_healthy_age2 = 0.0
+        for _ in range(300):
+            clock2.advance(1.0)
+            await _settle(client2)
+            now = clock2.now()
+            step_max = max(now - ctrl2._entries[f"ok-{i}"].last_renewed_at for i in range(900))
+            max_healthy_age2 = max(max_healthy_age2, step_max)
+
+        assert max_healthy_age2 <= 35.0
+    finally:
+        await ctrl2.close_async()
 
 
 async def test_ttl_controller_partial_permanent_failure_preserves_healthy_ages() -> None:

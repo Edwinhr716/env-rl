@@ -191,6 +191,7 @@ class _TtlRenewalController:
         self._entries: dict[str, _RenewalEntry] = {}
         self._due_heap: list[tuple[float, int, str]] = []
         self._ready_heap: list[tuple[float, float, str, int]] = []
+        self._retry_heap: list[tuple[float, float, str, int]] = []
         self._schedule_seq: int = 0
         self._task: asyncio.Task[None] | None = None
         self._wake: asyncio.Event | None = None
@@ -283,19 +284,19 @@ class _TtlRenewalController:
         return threshold >= 2 and len(self._fleet_outage_failing_ids) >= threshold
 
     def _pick_outage_probe_on_loop(self, now: float) -> _RenewalEntry | None:
-        """Select one ready entry to probe while fleet outage backoff is active.
+        """Select one ready retry entry to probe while fleet outage backoff is active.
 
-        Prefers entries with the fewest consecutive failures (breaking ties by
+        Prefers retry entries with the fewest consecutive failures (breaking ties by
         still-live entries ahead of already-expired ones, then earliest
         expiration deadline, next due time, and actor id) so permanently broken
-        actors cannot monopolize the single probe slot and starve healthy
+        actors cannot monopolize the single retry probe slot and starve healthy
         environments after a transient outage.
         """
         valid: list[tuple[float, float, str, int]] = []
         best_idx = -1
         best_key: tuple[int, bool, float, float, str] | None = None
         best_entry: _RenewalEntry | None = None
-        for item in self._ready_heap:
+        for item in self._retry_heap:
             deadline, due_at, aid, gen = item
             entry = self._entries.get(aid)
             if entry is None or entry.in_flight or entry.schedule_gen != gen:
@@ -308,13 +309,27 @@ class _TtlRenewalController:
                 best_idx = idx
                 best_entry = entry
         if best_entry is None:
-            self._ready_heap.clear()
+            self._retry_heap.clear()
             return None
         valid[best_idx] = valid[-1]
         valid.pop()
         heapq.heapify(valid)
-        self._ready_heap = valid
+        self._retry_heap = valid
         return best_entry
+
+    def _prune_ready_heap(self, heap: list[tuple[float, float, str, int]]) -> None:
+        while heap:
+            _deadline, _due_at, aid, gen = heap[0]
+            entry = self._entries.get(aid)
+            if entry is None or entry.in_flight or entry.schedule_gen != gen:
+                heapq.heappop(heap)
+                continue
+            break
+
+    def _clear_heaps_on_loop(self) -> None:
+        self._due_heap.clear()
+        self._ready_heap.clear()
+        self._retry_heap.clear()
 
     def _reset_failure_log_if_clear(self) -> None:
         if not self._failing_ids:
@@ -345,12 +360,14 @@ class _TtlRenewalController:
         self._schedule_seq += 1
         entry.schedule_gen = self._schedule_seq
         heapq.heappush(self._due_heap, (entry.next_due_at, entry.schedule_gen, entry.actor_id))
-        if len(self._due_heap) + len(self._ready_heap) > max(64, 4 * len(self._entries)):
+        if (
+            len(self._due_heap) + len(self._ready_heap) + len(self._retry_heap)
+            > max(64, 4 * len(self._entries))
+        ):
             self._rebuild_heaps_on_loop()
 
     def _rebuild_heaps_on_loop(self) -> None:
-        self._due_heap.clear()
-        self._ready_heap.clear()
+        self._clear_heaps_on_loop()
         for entry in self._entries.values():
             if not entry.in_flight:
                 self._schedule_seq += 1
@@ -461,74 +478,95 @@ class _TtlRenewalController:
                     entry = self._entries.get(aid)
                     if entry is None or entry.in_flight or entry.schedule_gen != gen:
                         continue
+                    target = self._retry_heap if entry.consecutive_failures >= 1 else self._ready_heap
                     heapq.heappush(
-                        self._ready_heap,
+                        target,
                         (entry.last_renewed_at + entry.ttl_s, entry.next_due_at, aid, gen),
                     )
 
                 fleet_backoff_active = self._is_fleet_backoff_active()
-                effective_max_inflight = 1 if fleet_backoff_active else self._max_inflight
-                if not (fleet_backoff_active and now < self._fleet_backoff_until):
-                    if fleet_backoff_active:
-                        if len(inflight) < effective_max_inflight:
-                            entry = self._pick_outage_probe_on_loop(now)
-                            if entry is not None:
-                                entry.in_flight = True
-                                t = loop.create_task(
-                                    self._renew_one(client, entry, inflight, wake),
-                                    name=f"ate-ttl-renew-{entry.actor_id}",
-                                )
-                                inflight[t] = entry
-                    else:
-                        while self._ready_heap and len(inflight) < effective_max_inflight:
-                            _deadline, _due_at, aid, gen = heapq.heappop(self._ready_heap)
-                            entry = self._entries.get(aid)
-                            if entry is None or entry.in_flight or entry.schedule_gen != gen:
-                                continue
+                retry_inflight = sum(1 for e in inflight.values() if e.consecutive_failures >= 1)
+                if fleet_backoff_active:
+                    # First attempts (consecutive_failures == 0) are never held back by
+                    # fleet outage backoff so staggered failing waves cannot starve healthy ids.
+                    while self._ready_heap and len(inflight) < self._max_inflight:
+                        _deadline, _due_at, aid, gen = heapq.heappop(self._ready_heap)
+                        entry = self._entries.get(aid)
+                        if entry is None or entry.in_flight or entry.schedule_gen != gen:
+                            continue
+                        entry.in_flight = True
+                        t = loop.create_task(
+                            self._renew_one(client, entry, inflight, wake),
+                            name=f"ate-ttl-renew-{entry.actor_id}",
+                        )
+                        inflight[t] = entry
+                    if (
+                        now >= self._fleet_backoff_until
+                        and retry_inflight == 0
+                        and len(inflight) < self._max_inflight
+                    ):
+                        entry = self._pick_outage_probe_on_loop(now)
+                        if entry is not None:
                             entry.in_flight = True
                             t = loop.create_task(
                                 self._renew_one(client, entry, inflight, wake),
                                 name=f"ate-ttl-renew-{entry.actor_id}",
                             )
                             inflight[t] = entry
+                            retry_inflight = 1
+                else:
+                    while len(inflight) < self._max_inflight:
+                        self._prune_ready_heap(self._ready_heap)
+                        self._prune_ready_heap(self._retry_heap)
+                        if self._ready_heap and self._retry_heap:
+                            src = (
+                                self._ready_heap
+                                if self._ready_heap[0] <= self._retry_heap[0]
+                                else self._retry_heap
+                            )
+                        elif self._ready_heap:
+                            src = self._ready_heap
+                        elif self._retry_heap:
+                            src = self._retry_heap
+                        else:
+                            break
+                        _deadline, _due_at, aid, gen = heapq.heappop(src)
+                        entry = self._entries.get(aid)
+                        if entry is None or entry.in_flight or entry.schedule_gen != gen:
+                            continue
+                        entry.in_flight = True
+                        t = loop.create_task(
+                            self._renew_one(client, entry, inflight, wake),
+                            name=f"ate-ttl-renew-{entry.actor_id}",
+                        )
+                        inflight[t] = entry
 
                 if not self._entries:
                     break
 
-                if len(inflight) >= effective_max_inflight:
+                if len(inflight) >= self._max_inflight:
                     await wake.wait()
                     self._consecutive_task_crashes = 0
                     continue
 
-                while self._ready_heap:
-                    _deadline, _due_at, aid, gen = self._ready_heap[0]
+                self._prune_ready_heap(self._retry_heap)
+                while self._due_heap:
+                    _next_due, gen, aid = self._due_heap[0]
                     entry = self._entries.get(aid)
                     if entry is None or entry.in_flight or entry.schedule_gen != gen:
-                        heapq.heappop(self._ready_heap)
+                        heapq.heappop(self._due_heap)
                         continue
                     break
 
-                if fleet_backoff_active and self._ready_heap:
-                    next_dispatch_at = self._fleet_backoff_until
-                else:
-                    while self._due_heap:
-                        _next_due, gen, aid = self._due_heap[0]
-                        entry = self._entries.get(aid)
-                        if entry is None or entry.in_flight or entry.schedule_gen != gen:
-                            heapq.heappop(self._due_heap)
-                            continue
-                        break
+                next_dispatch_at: float | None = self._due_heap[0][0] if self._due_heap else None
+                if fleet_backoff_active and self._retry_heap and retry_inflight == 0:
+                    if next_dispatch_at is None or self._fleet_backoff_until < next_dispatch_at:
+                        next_dispatch_at = self._fleet_backoff_until
 
-                    if not self._due_heap:
-                        await wake.wait()
-                        self._consecutive_task_crashes = 0
-                        continue
-
-                    next_dispatch_at = (
-                        max(self._due_heap[0][0], self._fleet_backoff_until)
-                        if fleet_backoff_active
-                        else self._due_heap[0][0]
-                    )
+                if next_dispatch_at is None:
+                    await wake.wait()
+                    self._consecutive_task_crashes = 0
+                    continue
 
                 delay = next_dispatch_at - self._clock()
                 if delay <= 0:
@@ -1048,8 +1086,7 @@ class _TtlRenewalController:
         if self._is_dead_injected_loop(loop):
             entry = self._remove_for_delete_on_loop(actor_id, cancel_if_empty)
             if not self._entries:
-                self._due_heap.clear()
-                self._ready_heap.clear()
+                self._clear_heaps_on_loop()
             self._maybe_recover_injected_loop()
             return entry
         return await self._call_on_loop(
@@ -1062,8 +1099,7 @@ class _TtlRenewalController:
         if self._is_dead_injected_loop(loop):
             self._remove_for_delete_on_loop(actor_id, True)
             if not self._entries:
-                self._due_heap.clear()
-                self._ready_heap.clear()
+                self._clear_heaps_on_loop()
             self._maybe_recover_injected_loop()
             return
         if loop is None or loop.is_closed():
@@ -1077,8 +1113,7 @@ class _TtlRenewalController:
             if not self._owns_client and (loop.is_closed() or not loop.is_running()):
                 self._remove_for_delete_on_loop(actor_id, True)
                 if not self._entries:
-                    self._due_heap.clear()
-                    self._ready_heap.clear()
+                    self._clear_heaps_on_loop()
                 self._maybe_recover_injected_loop()
 
     def _restore_on_loop(
@@ -1197,8 +1232,7 @@ class _TtlRenewalController:
             self._report_warm_claim_not_found_on_loop(actor_id)
             if not self._entries:
                 self._cancel_task_if_empty_on_loop()
-                self._due_heap.clear()
-                self._ready_heap.clear()
+                self._clear_heaps_on_loop()
             self._maybe_recover_injected_loop()
             return
         await self._call_on_loop(
@@ -1233,8 +1267,7 @@ class _TtlRenewalController:
         self._reset_failure_log_if_clear()
         if not self._entries:
             self._cancel_task_if_empty_on_loop()
-            self._due_heap.clear()
-            self._ready_heap.clear()
+            self._clear_heaps_on_loop()
         self._maybe_recover_injected_loop()
 
     async def remove_for_teardown_async(
@@ -1309,8 +1342,7 @@ class _TtlRenewalController:
             self._cancelled_tasks.clear()
             self._ensure_task_on_loop()
         else:
-            self._due_heap.clear()
-            self._ready_heap.clear()
+            self._clear_heaps_on_loop()
             self._loop = running_loop
             self._task = None
             self._wake = None
@@ -1318,8 +1350,7 @@ class _TtlRenewalController:
 
     def _reset_state_on_loop(self, *, cancel_task: bool) -> asyncio.Task[None] | None:
         self._entries.clear()
-        self._due_heap.clear()
-        self._ready_heap.clear()
+        self._clear_heaps_on_loop()
         self._failing_ids.clear()
         self._restagger_ids.clear()
         self._last_success_at = None

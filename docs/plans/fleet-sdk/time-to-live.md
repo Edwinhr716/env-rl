@@ -246,14 +246,17 @@ dependencies (matching `AGENTS.md`).
   which is acceptable at single-environment volume. When `min(max_inflight, N)` (minimum 2) distinct
   environments fail without an intervening success, counting only each environment's first failure
   unless no renewal across the fleet has succeeded within `2T / 3`, the controller enters a
-  fleet-wide shared outage backoff (one probe in flight at a time, choosing the ready entry with the
+  fleet-wide shared outage backoff for retries (`consecutive_failures >= 1`). First attempts
+  (`consecutive_failures == 0`) are never held back and keep dispatching at normal concurrency,
+  while retries are limited to one probe in flight at a time (choosing the ready retry with the
   fewest consecutive failures and breaking ties by live deadline ahead of already-expired entries
-  and then earliest deadline, using the same jittered `1 s, 2 s, 4 s, 5 s` schedule). That drops
-  full-outage retry traffic below 1 RPC/s instead of multiplying the steady-state rate while
-  preventing permanently failing environments from re-triggering backoff and starving healthy ones.
-  The first successful renewal (or `NotFoundError`) clears the shared backoff immediately, resumes
-  full concurrency, and marks tracked environments so their next post-recovery renewal re-staggers
-  across `[T / 6, T / 3)` instead of staying locked in phase across later `T / 3` cycles.
+  and then earliest deadline, on the same jittered `1 s, 2 s, 4 s, 5 s` schedule). That caps a full
+  outage to one first attempt per environment at the steady-state rate and below 1 RPC/s afterward,
+  while preventing permanently failing environments (even starting earlier or arriving in a later
+  wave) from holding back healthy ones. The first successful renewal (or `NotFoundError`) clears the
+  shared backoff immediately, resumes full concurrency for retries, and marks tracked environments
+  so their next post-recovery renewal re-staggers across `[T / 6, T / 3)` instead of staying locked
+  in phase across later `T / 3` cycles.
 - Failure logs are rate-limited at the fleet level: the driver logs the first failure immediately,
   then emits at most one fleet-level summary `WARNING` per `T / 3` interval (reporting the number of
   failing environments, total failed attempts since the last summary, and one representative error,
