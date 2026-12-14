@@ -124,6 +124,18 @@ async def lost_sandbox_error(
     except Exception:
         return None
 
+    mismatch_fn = getattr(env, "_identity_mismatch", None)
+    uid_mismatch, boot_mismatch = (
+        mismatch_fn(result.uid, result.guest_boot_id) if callable(mismatch_fn) else (False, False)
+    )
+    if uid_mismatch:
+        return SandboxLostError(
+            f"sandbox {env.id} was replaced",
+            sandbox_id=env.id,
+            status=cause_status,
+            reason="replaced",
+            crash_reason="",
+        )
     if result.status == EnvironmentStatus.CRASHED:
         msg = f"sandbox {env.id} crashed"
         if result.crash_reason:
@@ -141,18 +153,6 @@ async def lost_sandbox_error(
             sandbox_id=env.id,
             status=cause_status,
             reason="deleted",
-            crash_reason="",
-        )
-    mismatch_fn = getattr(env, "_identity_mismatch", None)
-    uid_mismatch, boot_mismatch = (
-        mismatch_fn(result.uid, result.guest_boot_id) if callable(mismatch_fn) else (False, False)
-    )
-    if uid_mismatch:
-        return SandboxLostError(
-            f"sandbox {env.id} was replaced",
-            sandbox_id=env.id,
-            status=cause_status,
-            reason="replaced",
             crash_reason="",
         )
     if boot_mismatch:

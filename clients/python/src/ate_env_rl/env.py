@@ -203,13 +203,17 @@ class Env:
             self._id, hostnames, atespace=self._atespace, timeout=timeout
         )
 
-    def _record_identity(self, uid: str, guest_boot_id: str) -> None:
+    def _record_and_compare_identity(self, uid: str, guest_boot_id: str) -> tuple[bool, bool]:
         with self._identity_lock:
             if not self._uid and uid:
                 self._uid = uid
             uid_mismatch = bool(self._uid and uid and uid != self._uid)
             if not self._guest_boot_id and guest_boot_id and not uid_mismatch:
                 self._guest_boot_id = guest_boot_id
+            boot_mismatch = bool(
+                self._guest_boot_id and guest_boot_id and guest_boot_id != self._guest_boot_id
+            )
+            return uid_mismatch, boot_mismatch
 
     def _identity_mismatch(self, uid: str, guest_boot_id: str) -> tuple[bool, bool]:
         with self._identity_lock:
@@ -227,7 +231,7 @@ class Env:
         for ``is_alive``.
         """
         result = await self._client.probe(self._id, atespace=self._atespace, timeout=timeout)
-        self._record_identity(result.uid, result.guest_boot_id)
+        self._record_and_compare_identity(result.uid, result.guest_boot_id)
         return result
 
     async def is_alive(self, timeout: float | timedelta | None = None) -> bool:
@@ -242,15 +246,17 @@ class Env:
         error is raised and never answered as False.
         """
         try:
-            result = await self.probe(timeout=timeout)
+            result = await self._client.probe(self._id, atespace=self._atespace, timeout=timeout)
         except NotFoundError:
+            return False
+        uid_mismatch, boot_mismatch = self._record_and_compare_identity(
+            result.uid, result.guest_boot_id
+        )
+        if uid_mismatch or boot_mismatch:
             return False
         if result.status in (EnvironmentStatus.CRASHED, EnvironmentStatus.DELETING):
             return False
         if result.guest == GuestProbe.UNREACHABLE:
-            return False
-        uid_mismatch, boot_mismatch = self._identity_mismatch(result.uid, result.guest_boot_id)
-        if uid_mismatch or boot_mismatch:
             return False
         return True
 

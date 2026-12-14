@@ -255,6 +255,43 @@ func TestAE29IsAlive(t *testing.T) {
 		t.Fatalf("IsAlive(changed uid) = (%v, %v), want (false, nil)", alive, err)
 	}
 
+	// Env.Probe records first non-empty uid and guest_boot_id, and later
+	// Env.Probe calls with a different uid or guest_boot_id do not overwrite
+	// the kept identity.
+	eProbeBoot := client.Env("ate-env", "ident-probe-boot")
+	set(&ateenvv1alpha.ProbeEnvironmentResponse{Status: ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING, Guest: ateenvv1alpha.GuestProbe_GUEST_PROBE_REACHABLE, Uid: "p-uid-1", GuestBootId: "p-boot-1"}, nil)
+	if _, err := eProbeBoot.Probe(ctx); err != nil {
+		t.Fatalf("Probe(first boot): %v", err)
+	}
+	set(&ateenvv1alpha.ProbeEnvironmentResponse{Status: ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING, Guest: ateenvv1alpha.GuestProbe_GUEST_PROBE_REACHABLE, Uid: "p-uid-1", GuestBootId: "p-boot-2"}, nil)
+	if _, err := eProbeBoot.Probe(ctx); err != nil {
+		t.Fatalf("Probe(second boot): %v", err)
+	}
+	if alive, err := eProbeBoot.IsAlive(ctx); err != nil || alive {
+		t.Fatalf("IsAlive after Probe saw changed boot ID = (%v, %v), want (false, nil)", alive, err)
+	}
+	set(&ateenvv1alpha.ProbeEnvironmentResponse{Status: ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING, Guest: ateenvv1alpha.GuestProbe_GUEST_PROBE_REACHABLE, Uid: "p-uid-1", GuestBootId: "p-boot-1"}, nil)
+	if alive, err := eProbeBoot.IsAlive(ctx); err != nil || !alive {
+		t.Fatalf("IsAlive with original boot ID = (%v, %v), want (true, nil)", alive, err)
+	}
+
+	eProbeUID := client.Env("ate-env", "ident-probe-uid")
+	set(&ateenvv1alpha.ProbeEnvironmentResponse{Status: ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING, Guest: ateenvv1alpha.GuestProbe_GUEST_PROBE_REACHABLE, Uid: "p-uid-a", GuestBootId: "p-boot-a"}, nil)
+	if _, err := eProbeUID.Probe(ctx); err != nil {
+		t.Fatalf("Probe(first uid): %v", err)
+	}
+	set(&ateenvv1alpha.ProbeEnvironmentResponse{Status: ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING, Guest: ateenvv1alpha.GuestProbe_GUEST_PROBE_REACHABLE, Uid: "p-uid-b", GuestBootId: "p-boot-a"}, nil)
+	if _, err := eProbeUID.Probe(ctx); err != nil {
+		t.Fatalf("Probe(second uid): %v", err)
+	}
+	if alive, err := eProbeUID.IsAlive(ctx); err != nil || alive {
+		t.Fatalf("IsAlive after Probe saw changed uid = (%v, %v), want (false, nil)", alive, err)
+	}
+	set(&ateenvv1alpha.ProbeEnvironmentResponse{Status: ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING, Guest: ateenvv1alpha.GuestProbe_GUEST_PROBE_REACHABLE, Uid: "p-uid-a", GuestBootId: "p-boot-a"}, nil)
+	if alive, err := eProbeUID.IsAlive(ctx); err != nil || !alive {
+		t.Fatalf("IsAlive with original uid = (%v, %v), want (true, nil)", alive, err)
+	}
+
 	// End-to-end against real stack: delete+recreate changes UID, new guest changes boot ID.
 	f := newFixture(t)
 	eLive := f.create(t, "e2e-live")

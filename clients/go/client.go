@@ -111,9 +111,9 @@ type ClientOptions struct {
 	// get_environment, list_environments, suspend_environment,
 	// delete_environment, set_environment_time_to_live, fork_environment,
 	// set_environment_egress_policy, get_environment_egress_policy,
-	// check_environment_egress, get_server_info, get_image_status,
-	// ensure_image_template, list_placement_domains, warm_image,
-	// start_process, exec, read_file, write_file) with ate.* / ate_env.* attributes, the same as the Python
+	// check_environment_egress, probe_environment, get_server_info,
+	// get_image_status, ensure_image_template, list_placement_domains,
+	// warm_image, start_process, exec, read_file, write_file) with ate.* / ate_env.* attributes, the same as the Python
 	// client's, and send their W3C trace context to ate-env-api so its spans
 	// join the same trace. Nil means no spans; the client never creates an
 	// exporter itself (see NewTracerProvider). With GRPCConn set, the client

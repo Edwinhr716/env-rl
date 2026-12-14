@@ -189,6 +189,15 @@ async def test_ae29_is_alive_states(fake_stack):
     missing = client.env("does-not-exist")
     assert await missing.is_alive() is False
 
+    # Valid explicit timeout (seconds or timedelta) reaches the gRPC deadline.
+    env_dl = await client.create("alive-deadline")
+    server.probe_deadlines.clear()
+    assert await env_dl.is_alive(timeout=22.0) is True
+    assert await env_dl.is_alive(timedelta(seconds=33)) is True
+    dl_sec, dl_td = server.probe_deadlines
+    assert 17 < dl_sec < 23
+    assert 28 < dl_td < 34
+
 
 async def test_ae29_is_alive_identity(fake_stack):
     """AE-29: is_alive tracks first non-empty uid and guest_boot_id, ignores empty, and is concurrency-safe."""
@@ -410,7 +419,8 @@ async def test_ae33_lost_sandbox_error_by_reason(fake_stack):
     assert err.reason == "unreachable"
     assert err.crash_reason == ""
 
-    # replaced (uid changed from kept identity)
+    # replaced (uid changed from kept identity), including when the replacement
+    # actor is CRASHED or DELETING: reports "replaced" with empty crash_reason.
     env_rep = await client.create("ae33-replaced")
     await env_rep.probe()
     await client.delete("ae33-replaced")
@@ -420,6 +430,18 @@ async def test_ae33_lost_sandbox_error_by_reason(fake_stack):
     assert err.sandbox_id == "ae33-replaced"
     assert err.reason == "replaced"
     assert err.crash_reason == ""
+
+    server.crash("ae33-replaced", "replacement actor crashed")
+    err_rep_crashed = await lost_sandbox_error(env_rep)
+    assert isinstance(err_rep_crashed, SandboxLostError)
+    assert err_rep_crashed.reason == "replaced"
+    assert err_rep_crashed.crash_reason == ""
+
+    server.environments[("ate-env", "ae33-replaced")].status = env_pb2.ENVIRONMENT_STATUS_DELETING
+    err_rep_deleting = await lost_sandbox_error(env_rep)
+    assert isinstance(err_rep_deleting, SandboxLostError)
+    assert err_rep_deleting.reason == "replaced"
+    assert err_rep_deleting.crash_reason == ""
 
     # restarted (guest_boot_id changed from kept identity, same uid)
     env_rst = await client.create("ae33-restarted")
@@ -431,8 +453,14 @@ async def test_ae33_lost_sandbox_error_by_reason(fake_stack):
     assert err.reason == "restarted"
     assert err.crash_reason == ""
 
-    # Default timeout is 10.0 s (sent as gRPC deadline).
+    # Default timeout is 10.0 s, and explicit non-default timeout is forwarded.
     assert any(dl is not None and 5 < dl <= 10.5 for dl in server.probe_deadlines)
+    server.probe_deadlines.clear()
+    await lost_sandbox_error(env_rst, timeout=25.0)
+    await lost_sandbox_error(env_rst, timeout=timedelta(seconds=35))
+    dl_sec, dl_td = server.probe_deadlines
+    assert 20 < dl_sec < 26
+    assert 30 < dl_td < 36
 
 
 async def test_ae33_returns_none_when_alive_or_probe_fails(fake_stack):
