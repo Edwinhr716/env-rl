@@ -24,7 +24,10 @@ from collections.abc import AsyncIterator, Iterator, Sequence
 from datetime import timedelta
 from typing import Any
 
+import grpc
+
 from ..client import Client as AteClient
+from ..client import _grpc_timeout
 from ..config import TracerConfig
 from ..env import Env as AteEnv
 from ..errors import (
@@ -35,6 +38,7 @@ from ..errors import (
     NotFoundError,
     PermissionDeniedError,
     RpcError,
+    SandboxLostError,
     SandboxProtocolError,
     SandboxStartError,
     SandboxUnavailableError,
@@ -48,7 +52,9 @@ from ..types import (
     EgressHostCheck,
     EgressPolicy,
     EgressPolicyUpdate,
+    EnvironmentStatus,
     ExecResult,
+    GuestProbe,
     ShellResult,
 )
 from .base import RuntimeGuestHook
@@ -89,6 +95,91 @@ def guest_infra_error(e: Exception, env_id: str) -> InfrastructureError:
     if isinstance(e, RpcError):
         return _rpc_infra_error(e, env_id)
     return InfrastructureError(str(e), sandbox_id=env_id)
+
+
+async def lost_sandbox_error(
+    env: AteEnv,
+    cause: BaseException | None = None,
+    timeout: float | timedelta | None = 10.0,
+) -> SandboxLostError | None:
+    """Probe ``env`` once and return a ``SandboxLostError`` when the sandbox is lost (AE-33).
+
+    Compares the probe answer with the identity kept by ``env`` (AE-29). Returns
+    a ``SandboxLostError`` (FL-88) for ``env.id`` with the ``reason`` and
+    ``crash_reason`` of FL-92 and with ``cause.status`` when ``cause`` is an
+    ``InfrastructureError``. Returns ``None`` when the probe shows the sandbox
+    alive or when the probe fails. Raises the client's ``RpcError`` for
+    ``UNIMPLEMENTED``, ``asyncio.CancelledError``, and bad ``timeout`` values.
+    """
+    _grpc_timeout(timeout)
+    cause_status = cause.status if isinstance(cause, InfrastructureError) else None
+    try:
+        result = await env.probe(timeout=timeout)
+    except NotFoundError:
+        return SandboxLostError(
+            f"sandbox {env.id} was deleted",
+            sandbox_id=env.id,
+            status=cause_status,
+            reason="deleted",
+            crash_reason="",
+        )
+    except asyncio.CancelledError:
+        raise
+    except RpcError as e:
+        if e.code == grpc.StatusCode.UNIMPLEMENTED:
+            raise
+        return None
+    except Exception:
+        return None
+
+    if result.status == EnvironmentStatus.CRASHED:
+        msg = f"sandbox {env.id} crashed"
+        if result.crash_reason:
+            msg = f"{msg}: {result.crash_reason}"
+        return SandboxLostError(
+            msg,
+            sandbox_id=env.id,
+            status=cause_status,
+            reason="crashed",
+            crash_reason=result.crash_reason,
+        )
+    if result.status == EnvironmentStatus.DELETING:
+        return SandboxLostError(
+            f"sandbox {env.id} is being deleted",
+            sandbox_id=env.id,
+            status=cause_status,
+            reason="deleted",
+            crash_reason="",
+        )
+    mismatch_fn = getattr(env, "_identity_mismatch", None)
+    uid_mismatch, boot_mismatch = (
+        mismatch_fn(result.uid, result.guest_boot_id) if callable(mismatch_fn) else (False, False)
+    )
+    if uid_mismatch:
+        return SandboxLostError(
+            f"sandbox {env.id} was replaced",
+            sandbox_id=env.id,
+            status=cause_status,
+            reason="replaced",
+            crash_reason="",
+        )
+    if boot_mismatch:
+        return SandboxLostError(
+            f"sandbox {env.id} guest restarted",
+            sandbox_id=env.id,
+            status=cause_status,
+            reason="restarted",
+            crash_reason="",
+        )
+    if result.status == EnvironmentStatus.RUNNING and result.guest == GuestProbe.UNREACHABLE:
+        return SandboxLostError(
+            f"sandbox {env.id} guest is unreachable",
+            sandbox_id=env.id,
+            status=cause_status,
+            reason="unreachable",
+            crash_reason="",
+        )
+    return None
 
 
 class SubstrateEnvClientRuntime(RuntimeGuestHook):

@@ -66,9 +66,11 @@ defer client.Close()
 ## Create an environment
 
 The `Client` lifecycle methods operate on environments. You can `Create` an environment and get an
-`Env` handle. The `Env` struct exposes `ID`, `Info`, and `Atespace` methods. Other lifecycle
-operations include `Get`, `List`, `SetTimeToLive`, `Fork`, `SetEgressPolicy`, `GetEgressPolicy`,
-`CheckEgress`, `ServerInfo`, `EnsureImageTemplate`, and `ListPlacementDomains`.
+`Env` handle. The `Env` struct exposes `ID`, `Info`, `Probe`, `IsAlive`, and `Atespace` methods.
+Other lifecycle operations include `Get`, `List`, `SetTimeToLive`, `Fork`, `SetEgressPolicy`,
+`GetEgressPolicy`, `CheckEgress`, `Probe`, `ServerInfo`, `EnsureImageTemplate`, and
+`ListPlacementDomains`. `Env.Probe` and `Env.IsAlive` check liveness without waking a suspended
+environment and track the first non-empty actor `uid` and `guest_boot_id` seen on the handle.
 `Environment.GetCrashReason()` returns the control-plane crash message when `Status` is
 `ENVIRONMENT_STATUS_CRASHED`, and an empty string otherwise. `NewClient` sets a 32 MiB per-message
 gRPC max receive size for every RPC on dialed connections (including streams) so a full 1,000-item

@@ -790,6 +790,25 @@ func (c *Client) checkEgress(ctx context.Context, cn *conn, atespace, id string,
 	return resp.GetResults(), nil
 }
 
+// Probe checks whether the environment is usable and returns its status,
+// crash reason, guest reachability, actor UID, and guest boot ID without
+// waking a suspended or paused environment. An environment that does not exist
+// wraps ErrNotFound, a missing id wraps ErrInvalidArgument, and a server that
+// predates the RPC returns codes.Unimplemented.
+func (c *Client) Probe(ctx context.Context, atespace, id string) (*ateenvv1alpha.ProbeEnvironmentResponse, error) {
+	return c.probe(ctx, c.pick(), atespace, id)
+}
+
+func (c *Client) probe(ctx context.Context, cn *conn, atespace, id string) (_ *ateenvv1alpha.ProbeEnvironmentResponse, err error) {
+	ctx, span := c.tracer.startRPC(ctx, opProbeEnvironment, "ProbeEnvironment", AttrActorName.String(id), AttrAtespace.String(atespace))
+	defer func() { endSpan(span, err) }()
+	resp, err := cn.env.ProbeEnvironment(ctx, &ateenvv1alpha.ProbeEnvironmentRequest{Id: id, Atespace: atespace})
+	if err != nil {
+		return nil, fromGRPCError(err)
+	}
+	return resp, nil
+}
+
 // ServerInfo returns the server implementation, its version, the Substrate
 // version it was built against and its optional features (e.g. "time_to_live",
 // "labels", "default_egress_policy"). Check a feature with

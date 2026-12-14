@@ -264,10 +264,12 @@ func setStartFailure(ctx context.Context, reason string) {
 // With Metrics set, a wait (a first probe that found the guest unreachable)
 // is observed in ate_env_api_wake_wait_seconds with its outcome, and the
 // guest's first answer after CreateEnvironment ends create_to_ready.
+const wakeProbeProcessID = "ate-env-wake-probe"
+
 func (s *Server) ensureAwake(ctx context.Context, conn *grpc.ClientConn, atespace, id string) error {
 	client := ateenvv1alpha.NewProcessServiceClient(conn)
 	probe := func(ctx context.Context) error {
-		_, err := client.GetProcess(ctx, &ateenvv1alpha.GetProcessRequest{ProcessId: "ate-env-wake-probe"})
+		_, err := client.GetProcess(ctx, &ateenvv1alpha.GetProcessRequest{ProcessId: wakeProbeProcessID})
 		return err
 	}
 	readStatus := func(ctx context.Context) (*ateapipb.ActorStatus, error) {
