@@ -975,7 +975,12 @@ class SandboxFleet:
                 return self._acquire_task(task_obj, timeout_s)
             except BaseException as exc:
                 if outer_acquire:
-                    metrics.record_client_fault("acquire", exc, FAULT_PHASE_BEFORE_EPISODE)
+                    try:
+                        metrics.record_client_fault("acquire", exc, FAULT_PHASE_BEFORE_EPISODE)
+                    except Exception:
+                        logger.debug(
+                            "Failed to record fault telemetry for acquire", exc_info=True
+                        )
                 raise
 
     def _acquire_task(self, task_obj: Task, timeout_s: float | None) -> SandboxHandle:

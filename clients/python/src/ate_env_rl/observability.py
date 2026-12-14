@@ -625,7 +625,12 @@ class Observer:
             except BaseException as e:
                 status = status_of(e)
                 if fault_phase is not None and span is not None:
-                    set_fault_attributes(span, e, fault_phase)
+                    try:
+                        set_fault_attributes(span, e, fault_phase)
+                    except Exception:
+                        logger.debug(
+                            "Failed to set fault attributes on phase %s", name, exc_info=True
+                        )
                 raise
             finally:
                 self.record_phase(
@@ -720,6 +725,9 @@ class Observer:
             fault = classify_fault(exc, phase)  # type: ignore[arg-type]
             format_fault_detail(exc, fault[0])
         seconds = max(0.0, seconds)
+        if self._in_run and self.report is not None:
+            with self._lock:
+                self.report.add_task(status, exc=exc, phase=phase)
         if self.metrics:
             self._task_latency.labels(
                 strategy=self._strategy, backend=backend, family=family, status=status
@@ -730,9 +738,6 @@ class Observer:
                 self._faults.labels(
                     strategy=self._strategy, backend=backend, tier=tier, category=category
                 ).inc()
-        if self._in_run and self.report is not None:
-            with self._lock:
-                self.report.add_task(status, exc=exc, phase=phase)
 
     def claim(self, backend: str, status: str = "ok") -> None:
         if self.metrics:

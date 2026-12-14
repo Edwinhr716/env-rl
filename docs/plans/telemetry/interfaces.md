@@ -130,7 +130,9 @@ verification suppress all client fault recording, and calling `SandboxHandle.exe
 `create_timeout`, `no_capacity`, `image_pull_unpack`, `transport_error`, or `other`; `tier2_policy`
 with `nonzero_exit`, `command_timeout`, or `guest_oom`; `tier3_during_episode` with
 `wake_resume_failure`, `sandbox_crash`, `snapshot_restore_failure`, `eviction_preemption`, or
-`other`). `operation` comes from the closed 14-value `CLIENT_FAULT_OPERATIONS` set matching the
+`other`). Three of those categories (`image_pull_unpack`, `snapshot_restore_failure`, and
+`eviction_preemption`) are reserved from the Go schema and are not emitted by the Python SDK today
+(`AC-26.4`). `operation` comes from the closed 14-value `CLIENT_FAULT_OPERATIONS` set matching the
 `ate_env_client.<op>` span suffixes: `acquire`, `create_environment`, `get_environment`,
 `suspend_environment`, `set_environment_time_to_live`, `fork_environment`,
 `set_environment_egress_policy`, `get_environment_egress_policy`, `check_environment_egress`,

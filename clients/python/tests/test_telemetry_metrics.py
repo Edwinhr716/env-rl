@@ -462,6 +462,12 @@ async def test_fleet_and_client_fault_metrics_closed_labels_ac25(monkeypatch):
 
         assert fault_names() == set(), fault_names()
         assert metrics._PROM is None
+        # Client metrics off: record_client_fault stays a no-op and registers nothing.
+        assert metrics.record_client_fault(
+            "exec", SandboxUnavailableError("secret_text"), "during_episode"
+        ) == ("tier3_during_episode", "other")
+        assert fault_names() == set(), fault_names()
+        assert metrics._CLIENT_FAULTS is None
         assert metrics.enable_client_metrics() is True
         assert fault_names() == set(), fault_names()
         metrics.record_client_fault("exec", SandboxUnavailableError("secret_text"), "during_episode")
@@ -639,3 +645,35 @@ async def test_fleet_and_client_fault_metrics_closed_labels_ac25(monkeypatch):
                     assert secret not in str(s.labels)
                     seen_ops.add(s.labels["operation"])
     assert seen_ops == expected_ops
+
+    # If RunReport.add_task raises on a classified failure, strategies.py fallback does not
+    # double-count ate_env_fleet_tasks_total or emit stale ate_env_fleet_faults_total.
+    fb_reg = prom.CollectorRegistry()
+    fb_fleet = SandboxFleet(
+        FleetConfig(
+            backend="mock",
+            strategy="naive",
+            observability=ObservabilityConfig(enable_metrics=False),
+        )
+    )
+    fb_fleet._obs = Observer(ObservabilityConfig(enable_metrics=True), registry=fb_reg)
+    fb_fleet.backend.observer = fb_fleet._obs
+    fb_fleet.load_tasks([Task(id="t-fb", image="img")])
+
+    from ate_env_rl.observability import RunReport
+
+    real_add_task = RunReport.add_task
+
+    def flaky_add_task(self, status, *, exc=None, phase=None):
+        if exc is not None:
+            raise RuntimeError("report boom")
+        return real_add_task(self, status, exc=exc, phase=phase)
+
+    monkeypatch.setattr(RunReport, "add_task", flaky_add_task)
+    fb_res = fb_fleet.run(lambda task, handle: (_ for _ in ()).throw(ValueError("task boom")), concurrency=1)
+    assert isinstance(fb_res[0], ValueError)
+    assert (
+        fb_reg.get_sample_value("ate_env_fleet_tasks_total", {"strategy": "naive", "status": "error"})
+        == 1.0
+    )
+    assert _fleet_fault_samples(fb_reg, "naive") == []

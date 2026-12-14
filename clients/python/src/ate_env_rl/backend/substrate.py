@@ -1165,10 +1165,17 @@ class SubstrateBackendDriver(BackendDriver):
                         metrics.observe_subphase("slot_wait", slot_wait_s, status=st, source="direct")
                         raise
                 except BaseException as exc:
-                    if not metrics.client_fault_suppressed(exc):
-                        set_fault_attributes(span, exc, FAULT_PHASE_BEFORE_EPISODE)
-                        if outer_acquire:
-                            metrics.record_client_fault("acquire", exc, FAULT_PHASE_BEFORE_EPISODE)
+                    try:
+                        if not metrics.client_fault_suppressed(exc):
+                            set_fault_attributes(span, exc, FAULT_PHASE_BEFORE_EPISODE)
+                            if outer_acquire:
+                                metrics.record_client_fault(
+                                    "acquire", exc, FAULT_PHASE_BEFORE_EPISODE
+                                )
+                    except Exception:
+                        logger.debug(
+                            "Failed to record fault telemetry for acquire", exc_info=True
+                        )
                     raise
                 self._observe("claim", "ok")
                 claim_source = str(instance.metadata.get("claim_source", "direct"))

@@ -1123,6 +1123,7 @@ async def test_direct_caller_acquire_and_handle_fault_spans_and_metrics_ac25(
         START_FAILURE_CRASHED,
         START_FAILURE_NO_CAPACITY,
         CommandExecutionError,
+        CommandTimeoutError,
         NotFoundError,
         RpcError,
         SandboxProtocolError,
@@ -1133,6 +1134,7 @@ async def test_direct_caller_acquire_and_handle_fault_spans_and_metrics_ac25(
     from ate_env_rl.handle import SandboxHandle
     from ate_env_rl.runtime.substrate_env_client import SubstrateEnvClientRuntime
     from ate_env_rl.telemetry import metrics
+    from ate_env_rl.types import ExecResult
 
     reg = _isolated_client_faults(monkeypatch)
     client, fakes = fake_stack
@@ -1526,6 +1528,45 @@ async def test_direct_caller_acquire_and_handle_fault_spans_and_metrics_ac25(
         assert sp_exs.attributes["ate_env.fault.category"] == "other"
         assert "ate_env.fault.detail" in sp_exs.attributes
         assert _client_fault_counts(reg)[("exec", "tier3_during_episode", "other")] == 1.0
+
+        # sync exec(check=True) returning non-zero exit and timeout (tier 2, no detail, single count)
+        before_exec_nz = _client_fault_counts(reg).get(("exec", "tier2_policy", "nonzero_exit"), 0.0)
+        before_exec_to = _client_fault_counts(reg).get(
+            ("exec", "tier2_policy", "command_timeout"), 0.0
+        )
+        orig_sync_rt_exec = sync_rt.exec
+        monkeypatch.setattr(
+            sync_rt,
+            "exec",
+            lambda *a, **k: ExecResult(exit_code=2, stdout="", stderr="bad", timed_out=False),
+        )
+        spans.clear()
+        with pytest.raises(CommandExecutionError):
+            sync_handle.exec("false", check=True)
+        (sp_ex_nz,) = _by_name(spans.get_finished_spans())["ate_env_client.exec"]
+        assert sp_ex_nz.attributes["ate_env.fault.tier"] == "tier2_policy"
+        assert sp_ex_nz.attributes["ate_env.fault.category"] == "nonzero_exit"
+        assert "ate_env.fault.detail" not in sp_ex_nz.attributes
+        assert _client_fault_counts(reg)[("exec", "tier2_policy", "nonzero_exit")] == (
+            before_exec_nz + 1.0
+        )
+
+        monkeypatch.setattr(
+            sync_rt,
+            "exec",
+            lambda *a, **k: ExecResult(exit_code=None, stdout="", stderr="", timed_out=True),
+        )
+        spans.clear()
+        with pytest.raises(CommandTimeoutError):
+            sync_handle.exec("sleep 99", check=True)
+        monkeypatch.setattr(sync_rt, "exec", orig_sync_rt_exec)
+        (sp_ex_to,) = _by_name(spans.get_finished_spans())["ate_env_client.exec"]
+        assert sp_ex_to.attributes["ate_env.fault.tier"] == "tier2_policy"
+        assert sp_ex_to.attributes["ate_env.fault.category"] == "command_timeout"
+        assert "ate_env.fault.detail" not in sp_ex_to.attributes
+        assert _client_fault_counts(reg)[("exec", "tier2_policy", "command_timeout")] == (
+            before_exec_to + 1.0
+        )
         sync_rt.close()
     finally:
         sync_runner.run(sync_server.stop(None))
@@ -1943,6 +1984,32 @@ def test_before_episode_scope_classifies_nested_client_faults_as_tier1_ac25(
             ]
             == before_pre + 1.0
         )
+
+        # 5. Nested Client.get inside Observer.phase("ensure_template") (propagated across LoopRunner):
+        # get_environment classifies as tier1_before_episode/transport_error (never tier 3).
+        from ate_env_rl.errors import RpcError
+
+        before_et = _client_fault_counts(reg)[
+            ("get_environment", "tier1_before_episode", "transport_error")
+        ]
+        monkeypatch.setattr(client._environments, "GetEnvironment", fail_unavail)
+        spans.clear()
+        with (
+            fleet._obs.phase("ensure_template", backend="substrate", family="fam"),
+            pytest.raises(RpcError),
+        ):
+            fleet.backend._sync(client.get("e-et", atespace=fleet.backend.atespace))
+        monkeypatch.setattr(client._environments, "GetEnvironment", orig_get)
+        (sp_et_get,) = _by_name(spans.get_finished_spans())["ate_env_client.get_environment"]
+        assert sp_et_get.attributes["ate_env.fault.tier"] == "tier1_before_episode"
+        assert sp_et_get.attributes["ate_env.fault.category"] == "transport_error"
+        assert "ate_env.fault.detail" in sp_et_get.attributes
+        assert (
+            _client_fault_counts(reg)[
+                ("get_environment", "tier1_before_episode", "transport_error")
+            ]
+            == before_et + 1.0
+        )
     finally:
         fleet.close()
 
@@ -2133,3 +2200,71 @@ async def test_suppressed_handle_acquire_and_sync_read_file_fault_ac25(
     assert sp_rf.attributes["ate_env.fault.category"] == "other"
     assert sp_rf.attributes["ate_env.fault.detail"] == "RpcError(code=UNAVAILABLE, cause=_FakeRpcError)"
     assert _client_fault_counts(reg) == {("read_file", "tier3_during_episode", "other"): 1.0}
+
+
+async def test_fault_classification_error_never_replaces_caller_exception_ac25(
+    spans, fake_stack, monkeypatch
+):
+    """AC-2.3: a broken exception attribute during fault classification never masks caller errors."""
+    from ate_env_rl.config import ObservabilityConfig
+    from ate_env_rl.errors import RpcError, SandboxStartError
+    from ate_env_rl.handle import SandboxHandle
+    from ate_env_rl.observability import Observer
+
+    _isolated_client_faults(monkeypatch)
+    client, _fakes = fake_stack
+    tracer = tracing.tracer_from_config(TracerConfig(enable_tracing=True))
+    client.tracer = tracer
+
+    class _BrokenCodeRpcError(RpcError):
+        def __init__(self, message: str):
+            Exception.__init__(self, message)
+
+        @property
+        def code(self):
+            raise RuntimeError("broken code property")
+
+    class _BrokenReasonStartError(SandboxStartError):
+        def __init__(self, message: str):
+            Exception.__init__(self, message)
+
+        @property
+        def reason(self):
+            raise RuntimeError("broken reason property")
+
+    # Client._rpc_span preserves caller error when RpcError.code raises.
+    async def fail_broken_rpc(*args, **kwargs):
+        raise _BrokenCodeRpcError("original rpc err")
+
+    monkeypatch.setattr(client._environments, "GetEnvironment", fail_broken_rpc)
+    with pytest.raises(_BrokenCodeRpcError, match="original rpc err"):
+        await client.get("e-broken", atespace="a")
+
+    # Env.start_process preserves caller error when RpcError.code raises.
+    monkeypatch.setattr(client._processes, "StartProcess", fail_broken_rpc)
+    with pytest.raises(_BrokenCodeRpcError, match="original rpc err"):
+        await client.env("e-broken", atespace="a").start_process(["echo", "hi"])
+
+    # SandboxHandle.exec preserves caller error when SandboxStartError.reason raises.
+    class _BrokenStartRuntime:
+        def exec(self, *a, **k):
+            raise _BrokenReasonStartError("original start err")
+
+    handle = SandboxHandle(
+        sandbox_id="sb-broken",
+        endpoint="",
+        task=Task(id="t-broken", image="img"),
+        run_id="r-broken",
+        backend=None,
+        runtime=_BrokenStartRuntime(),
+        tracer=tracer,
+    )
+    with pytest.raises(_BrokenReasonStartError, match="original start err"):
+        handle.exec("echo hi")
+
+    # Observer.phase preserves caller error when RpcError.code raises.
+    obs = Observer(ObservabilityConfig(enable_metrics=False, enable_tracing=True))
+    obs.tracer = tracer
+    with pytest.raises(_BrokenCodeRpcError, match="original rpc err"):
+        with obs.phase("process", backend="mock", family="fam"):
+            raise _BrokenCodeRpcError("original rpc err")

@@ -16,11 +16,12 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Mapping, Sequence
 from contextlib import nullcontext
 from datetime import timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import grpc
 
@@ -57,6 +58,29 @@ from .types import (
 
 if TYPE_CHECKING:
     from .client import Client
+
+logger = logging.getLogger(__name__)
+
+
+def _record_env_fault(
+    span: Any,
+    operation: str,
+    exc: BaseException,
+    phase: str,
+    *,
+    outer: bool,
+    outer_op: bool,
+) -> None:
+    """Attach span fault attributes and record client fault without replacing caller errors."""
+    if not outer:
+        return
+    try:
+        if not metrics.client_fault_suppressed(exc):
+            set_fault_attributes(span, exc, phase)
+            if outer_op:
+                metrics.record_client_fault(operation, exc, phase)
+    except Exception:
+        logger.debug("Failed to record fault telemetry for %s", operation, exc_info=True)
 
 __all__ = ["Env", "Process"]
 
@@ -237,10 +261,9 @@ class Env:
                 except grpc.RpcError as e:
                     raise map_rpc_error(e) from e
             except BaseException as exc:
-                if outer and not metrics.client_fault_suppressed(exc):
-                    set_fault_attributes(span, exc, fault_phase)
-                    if outer_op:
-                        metrics.record_client_fault("start_process", exc, fault_phase)
+                _record_env_fault(
+                    span, "start_process", exc, fault_phase, outer=outer, outer_op=outer_op
+                )
                 raise
         return Process(self, proc.process_id)
 
@@ -359,10 +382,9 @@ class Env:
                         timed_out=exit_info.timed_out,
                     )
                 except BaseException as exc:
-                    if outer and not metrics.client_fault_suppressed(exc):
-                        set_fault_attributes(span, exc, fault_phase)
-                        if outer_op:
-                            metrics.record_client_fault("shell", exc, fault_phase)
+                    _record_env_fault(
+                        span, "shell", exc, fault_phase, outer=outer, outer_op=outer_op
+                    )
                     raise
         finally:
             in_env_span.reset(tok)
@@ -417,10 +439,9 @@ class Env:
             except GeneratorExit:
                 raise
             except BaseException as exc:
-                if outer and not metrics.client_fault_suppressed(exc):
-                    set_fault_attributes(span, exc, fault_phase)
-                    if outer_op:
-                        metrics.record_client_fault("read_file", exc, fault_phase)
+                _record_env_fault(
+                    span, "read_file", exc, fault_phase, outer=outer, outer_op=outer_op
+                )
                 raise
             finally:
                 if call is not None:
@@ -488,10 +509,9 @@ class Env:
                     annotate_span(span, bytes=written)
                 return written
             except BaseException as exc:
-                if outer and not metrics.client_fault_suppressed(exc):
-                    set_fault_attributes(span, exc, fault_phase)
-                    if outer_op:
-                        metrics.record_client_fault("write_file", exc, fault_phase)
+                _record_env_fault(
+                    span, "write_file", exc, fault_phase, outer=outer, outer_op=outer_op
+                )
                 raise
 
     async def _write_requests(

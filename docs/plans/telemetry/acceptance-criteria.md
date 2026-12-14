@@ -639,14 +639,15 @@ Conventions:
   `sum(ate_env_fleet_faults_total{strategy=S}) == ate_env_fleet_tasks_total{strategy=S, status="error"} + ate_env_fleet_tasks_total{strategy=S, status="cancelled"}`,
   and `<=` when legacy callers omit `exc`.
 - 25.2: Lazy client metrics registration in `ate_env_rl.telemetry.metrics` adds
-  `ate_env_client_faults_total` (Counter, labels `operation, tier, category`), incremented on every
-  failing client or handle call across fleet runs and direct callers: `SandboxFleet.acquire`,
-  `AsyncSandboxFleet.acquire`, `SandboxHandle` (`exec`, `exec_async`, `read_file_bytes`,
-  `read_file_bytes_async`, `write_file`, `write_file_async`), `Client` (`create`, `get`, `suspend`,
-  `set_time_to_live`, `fork`, `set_egress_policy`, `get_egress_policy`, `check_egress`), and `Env`
-  (`shell`, `start_process`, `read_file`, `read_file_bytes`, `write_file`, `info`, `suspend`,
-  `set_time_to_live`, `fork`, `set_egress_policy`, `egress_policy`, `check_egress`). Method calls
-  map 1:1 to the `ate_env_client.<op>` span suffixes in the closed `operation` label set:
+  `ate_env_client_faults_total` (Counter, labels `operation, tier, category`), incremented after
+  `enable_client_metrics()` on every failing client or handle call across fleet runs and direct
+  callers: `SandboxFleet.acquire`, `AsyncSandboxFleet.acquire`, `SandboxHandle` (`exec`,
+  `exec_async`, `read_file_bytes`, `read_file_bytes_async`, `write_file`, `write_file_async`),
+  `Client` (`create`, `get`, `suspend`, `set_time_to_live`, `fork`, `set_egress_policy`,
+  `get_egress_policy`, `check_egress`), and `Env` (`shell`, `start_process`, `read_file`,
+  `read_file_bytes`, `write_file`, `info`, `suspend`, `set_time_to_live`, `fork`,
+  `set_egress_policy`, `egress_policy`, `check_egress`). Method calls map 1:1 to the
+  `ate_env_client.<op>` span suffixes in the closed `operation` label set:
   - `SandboxFleet.acquire`, `AsyncSandboxFleet.acquire` -> `acquire`
   - `Client.create` -> `create_environment`
   - `Client.get`, `Env.info` -> `get_environment`
@@ -701,7 +702,8 @@ Conventions:
   `test_nonstrict_exec_result_records_no_fault_ac25`,
   `test_fault_detail_allowlist_and_tier2_omission_ac25`,
   `test_verify_teardown_suppresses_all_client_faults_ac25`,
-  `test_suppressed_handle_acquire_and_sync_read_file_fault_ac25`.
+  `test_suppressed_handle_acquire_and_sync_read_file_fault_ac25`,
+  `test_fault_classification_error_never_replaces_caller_exception_ac25`.
 - Properties: P-25.
 
 ## AC-26: Ordered table classifies faults from execution phase and typed error only

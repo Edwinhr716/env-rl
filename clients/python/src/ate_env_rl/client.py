@@ -19,6 +19,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import dataclasses
+import logging
 import math
 import numbers
 import os
@@ -766,10 +767,16 @@ class Client:
             try:
                 yield span
             except BaseException as exc:
-                if fault_phase is not None and not metrics.client_fault_suppressed(exc):
-                    set_fault_attributes(span, exc, fault_phase)
-                    if outer_op:
-                        metrics.record_client_fault(op, exc, fault_phase)
+                if fault_phase is not None:
+                    try:
+                        if not metrics.client_fault_suppressed(exc):
+                            set_fault_attributes(span, exc, fault_phase)
+                            if outer_op:
+                                metrics.record_client_fault(op, exc, fault_phase)
+                    except Exception:
+                        logging.getLogger(__name__).debug(
+                            "Failed to record fault telemetry for %s", op, exc_info=True
+                        )
                 raise
 
     async def close(self, grace: float | None = None) -> None:
