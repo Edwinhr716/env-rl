@@ -564,6 +564,25 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- OpenHands (`integrations/openhands`): `AteEnvWorkspace` now probes sandbox
+  liveness and identity via `Client.probe` alongside `/health`. After its first
+  health wait succeeds, the workspace probes once (10 s deadline; failures do
+  not fail start and the first later probe records identity) to keep the first
+  `uid` and first non-empty `guest_boot_id` across copies (`model_copy`) and
+  across `resume()`. `AteEnvWorkspace.alive` checks TLS settings first (raising
+  `ValueError` on invalid `proxy_url` or `api_url` TLS settings), probes with a
+  5 s deadline (answering `False` without calling `/health` on `CRASHED`,
+  `DELETING`, `NotFound`, `GUEST_PROBE_UNREACHABLE`, identity mismatch, or
+  probe client errors; falling back to `/health` alone on `Unimplemented`), and
+  otherwise returns `/health` (waking a suspended workspace; up to 10 s total).
+  Ambiguous HTTP error checks on `workspace.client` now probe with
+  `Client.probe` within `STATE_READ_TIMEOUT`, keeping `SandboxStartError` /
+  `SandboxUnavailableError` precedence for `CRASHED`, `DELETING`, and
+  `NotFound`, raising `SandboxLostError` with `reason` `"replaced"`,
+  `"restarted"`, or `"unreachable"` on identity mismatch or a dead guest behind
+  a `RUNNING` actor, and falling back to `GetEnvironment` with its own
+  `STATE_READ_TIMEOUT` on `Unimplemented` (`docs/plans/openhands`, `OH-28` to
+  `OH-31`, Ref #140).
 - OpenHands (`integrations/openhands`, breaking for callers catching
   `RuntimeError` from health waits or expecting failed results on a dead
   sandbox): `AteEnvWorkspace` now classifies lost sandboxes on its shared HTTP
