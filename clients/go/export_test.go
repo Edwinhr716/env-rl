@@ -83,6 +83,7 @@ var SpanOperationsForTest = []string{
 	opSetEnvironmentEgressPolicy,
 	opGetEnvironmentEgressPolicy,
 	opCheckEnvironmentEgress,
+	opProbeEnvironment,
 	opStartProcess,
 	opExec,
 	opReadFile,

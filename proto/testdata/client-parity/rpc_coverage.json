@@ -39,6 +39,10 @@
     "go": "CheckEgress",
     "python": "check_egress"
   },
+  "ProbeEnvironment": {
+    "go": "Probe",
+    "python": "probe"
+  },
   "GetServerInfo": {
     "go": "ServerInfo",
     "python": "server_info"

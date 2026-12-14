@@ -48,6 +48,7 @@ const (
 	EnvironmentService_SetEnvironmentEgressPolicy_FullMethodName = "/ateenv.v1alpha.EnvironmentService/SetEnvironmentEgressPolicy"
 	EnvironmentService_GetEnvironmentEgressPolicy_FullMethodName = "/ateenv.v1alpha.EnvironmentService/GetEnvironmentEgressPolicy"
 	EnvironmentService_CheckEnvironmentEgress_FullMethodName     = "/ateenv.v1alpha.EnvironmentService/CheckEnvironmentEgress"
+	EnvironmentService_ProbeEnvironment_FullMethodName           = "/ateenv.v1alpha.EnvironmentService/ProbeEnvironment"
 	EnvironmentService_GetServerInfo_FullMethodName              = "/ateenv.v1alpha.EnvironmentService/GetServerInfo"
 	EnvironmentService_GetImageStatus_FullMethodName             = "/ateenv.v1alpha.EnvironmentService/GetImageStatus"
 	EnvironmentService_EnsureImageTemplate_FullMethodName        = "/ateenv.v1alpha.EnvironmentService/EnsureImageTemplate"
@@ -130,6 +131,15 @@ type EnvironmentServiceClient interface {
 	// guest's /etc/resolv.conf names no nameserver. A server that predates the
 	// RPC answers UNIMPLEMENTED.
 	CheckEnvironmentEgress(ctx context.Context, in *CheckEnvironmentEgressRequest, opts ...grpc.CallOption) (*CheckEnvironmentEgressResponse, error)
+	// ProbeEnvironment reports whether an environment is usable and returns its
+	// identity (actor uid and guest boot ID), without waking a suspended or
+	// paused environment. It reads the actor's state from the control plane
+	// first and sends ProcessService.GetProcess for the wake probe ID over the
+	// router only when the status is RUNNING, retrying Unavailable within the
+	// server's ProbeRunningBudget (3 s). INVALID_ARGUMENT for a missing id,
+	// NOT_FOUND when the environment does not exist. A server that predates the
+	// RPC answers UNIMPLEMENTED.
+	ProbeEnvironment(ctx context.Context, in *ProbeEnvironmentRequest, opts ...grpc.CallOption) (*ProbeEnvironmentResponse, error)
 	// GetServerInfo reports which server implementation answers, its version, and
 	// the optional features it serves, so a client can check them before it
 	// depends on them.
@@ -273,6 +283,16 @@ func (c *environmentServiceClient) CheckEnvironmentEgress(ctx context.Context, i
 	return out, nil
 }
 
+func (c *environmentServiceClient) ProbeEnvironment(ctx context.Context, in *ProbeEnvironmentRequest, opts ...grpc.CallOption) (*ProbeEnvironmentResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ProbeEnvironmentResponse)
+	err := c.cc.Invoke(ctx, EnvironmentService_ProbeEnvironment_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *environmentServiceClient) GetServerInfo(ctx context.Context, in *GetServerInfoRequest, opts ...grpc.CallOption) (*GetServerInfoResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetServerInfoResponse)
@@ -407,6 +427,15 @@ type EnvironmentServiceServer interface {
 	// guest's /etc/resolv.conf names no nameserver. A server that predates the
 	// RPC answers UNIMPLEMENTED.
 	CheckEnvironmentEgress(context.Context, *CheckEnvironmentEgressRequest) (*CheckEnvironmentEgressResponse, error)
+	// ProbeEnvironment reports whether an environment is usable and returns its
+	// identity (actor uid and guest boot ID), without waking a suspended or
+	// paused environment. It reads the actor's state from the control plane
+	// first and sends ProcessService.GetProcess for the wake probe ID over the
+	// router only when the status is RUNNING, retrying Unavailable within the
+	// server's ProbeRunningBudget (3 s). INVALID_ARGUMENT for a missing id,
+	// NOT_FOUND when the environment does not exist. A server that predates the
+	// RPC answers UNIMPLEMENTED.
+	ProbeEnvironment(context.Context, *ProbeEnvironmentRequest) (*ProbeEnvironmentResponse, error)
 	// GetServerInfo reports which server implementation answers, its version, and
 	// the optional features it serves, so a client can check them before it
 	// depends on them.
@@ -479,6 +508,9 @@ func (UnimplementedEnvironmentServiceServer) GetEnvironmentEgressPolicy(context.
 }
 func (UnimplementedEnvironmentServiceServer) CheckEnvironmentEgress(context.Context, *CheckEnvironmentEgressRequest) (*CheckEnvironmentEgressResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CheckEnvironmentEgress not implemented")
+}
+func (UnimplementedEnvironmentServiceServer) ProbeEnvironment(context.Context, *ProbeEnvironmentRequest) (*ProbeEnvironmentResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ProbeEnvironment not implemented")
 }
 func (UnimplementedEnvironmentServiceServer) GetServerInfo(context.Context, *GetServerInfoRequest) (*GetServerInfoResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetServerInfo not implemented")
@@ -696,6 +728,24 @@ func _EnvironmentService_CheckEnvironmentEgress_Handler(srv interface{}, ctx con
 	return interceptor(ctx, in, info, handler)
 }
 
+func _EnvironmentService_ProbeEnvironment_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ProbeEnvironmentRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(EnvironmentServiceServer).ProbeEnvironment(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: EnvironmentService_ProbeEnvironment_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(EnvironmentServiceServer).ProbeEnvironment(ctx, req.(*ProbeEnvironmentRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _EnvironmentService_GetServerInfo_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(GetServerInfoRequest)
 	if err := dec(in); err != nil {
@@ -825,6 +875,10 @@ var EnvironmentService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "CheckEnvironmentEgress",
 			Handler:    _EnvironmentService_CheckEnvironmentEgress_Handler,
+		},
+		{
+			MethodName: "ProbeEnvironment",
+			Handler:    _EnvironmentService_ProbeEnvironment_Handler,
 		},
 		{
 			MethodName: "GetServerInfo",
