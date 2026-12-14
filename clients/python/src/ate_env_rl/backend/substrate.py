@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
-import inspect
 import logging
 import math
 import os
@@ -94,20 +93,14 @@ from ._ttl import (
     _RenewalEntry,
     _TtlRenewalController,
 )
-from .base import BackendDriver, record_reap_targets, settle_reap_targets
+from .base import (
+    BackendDriver,
+    _accepts_kwarg,
+    record_reap_targets,
+    settle_reap_targets,
+)
 
 logger = logging.getLogger("ate_env_rl.backend.substrate")
-
-
-def _accepts_kwarg(fn: Any, name: str) -> bool:
-    """True when callable ``fn`` accepts keyword argument ``name`` or ``**kwargs``."""
-    try:
-        sig = inspect.signature(fn)
-    except (TypeError, ValueError):
-        return False
-    return name in sig.parameters or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    )
 
 
 def _is_store_or_feature_error(
@@ -566,12 +559,35 @@ class SubstrateBackendDriver(BackendDriver):
         """Synchronous wrapper for :meth:`check_server_features_async`."""
         return self._sync(self.check_server_features_async(features, timeout_s=timeout_s))
 
+    async def verify_server_features_async(
+        self,
+        features: Sequence[str],
+        *,
+        timeout_s: float | None = None,
+    ) -> None:
+        """Fetch ``GetServerInfo`` once and raise ``PreflightError`` if any feature is missing (FL-63)."""
+        requested = tuple(dict.fromkeys(features))
+        if not requested:
+            return
+        what = self._feature_description(requested)
+        info = await self._get_server_info_async(timeout_s=timeout_s, what=what)
+        advertised = set(getattr(info, "features", ()) or ())
+        missing = [self._missing_feature_error(feat) for feat in requested if feat not in advertised]
+        if missing:
+            raise PreflightError("; ".join(missing))
+
+    def verify_server_features(
+        self,
+        features: Sequence[str],
+        *,
+        timeout_s: float | None = None,
+    ) -> None:
+        """Synchronous wrapper for :meth:`verify_server_features_async`."""
+        self._sync(self.verify_server_features_async(features, timeout_s=timeout_s))
+
     async def check_time_to_live_async(self, *, timeout_s: float | None = None) -> None:
         """Verify that the server advertises the ``time_to_live`` feature."""
-        info = await self._get_server_info_async(timeout_s=timeout_s, what="environment TTL")
-        features = set(getattr(info, "features", ()) or ())
-        if "time_to_live" not in features:
-            raise PreflightError(self._missing_feature_error("time_to_live"))
+        await self.verify_server_features_async(("time_to_live",), timeout_s=timeout_s)
 
     def check_time_to_live(self, *, timeout_s: float | None = None) -> None:
         """Synchronous wrapper for :meth:`check_time_to_live_async`."""
@@ -905,10 +921,7 @@ class SubstrateBackendDriver(BackendDriver):
 
     async def check_labels_async(self, *, timeout_s: float | None = None) -> None:
         """Verify the server advertises the ``labels`` feature (FL-61, FL-64)."""
-        info = await self._get_server_info_async(timeout_s=timeout_s, what="environment labels")
-        features = set(getattr(info, "features", ()) or ())
-        if "labels" not in features:
-            raise PreflightError(self._missing_feature_error("labels"))
+        await self.verify_server_features_async(("labels",), timeout_s=timeout_s)
 
     def check_labels(self, *, timeout_s: float | None = None) -> None:
         self._sync(self.check_labels_async(timeout_s=timeout_s))

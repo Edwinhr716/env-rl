@@ -14,11 +14,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import atexit
 import collections
+import concurrent.futures
 import contextvars
 import dataclasses
-import inspect
 import logging
 import os
 import signal
@@ -29,7 +30,7 @@ from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from .backend.base import BackendDriver
+from .backend.base import BackendDriver, _accepts_kwarg
 from .backend.mock import MockBackendDriver
 from .backend.substrate import SubstrateBackendDriver
 from .config import ALLOWED_BACKENDS, FleetConfig, TracerConfig, ValidationError
@@ -586,18 +587,8 @@ class SandboxFleet:
             return dict(self._pool_tally), dict(self._pool_policies)
 
     @staticmethod
-    def _accepts_timeout_s(fn: Any) -> bool:
-        try:
-            sig = inspect.signature(fn)
-        except (TypeError, ValueError):
-            return False
-        return "timeout_s" in sig.parameters or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-        )
-
-    @classmethod
-    def _call_with_timeout(cls, fn: Any, *args: Any, timeout_s: float | None = None) -> Any:
-        if timeout_s is not None and cls._accepts_timeout_s(fn):
+    def _call_with_timeout(fn: Any, *args: Any, timeout_s: float | None = None) -> Any:
+        if timeout_s is not None and _accepts_kwarg(fn, "timeout_s"):
             return fn(*args, timeout_s=timeout_s)
         return fn(*args)
 
@@ -629,9 +620,8 @@ class SandboxFleet:
         start = time.monotonic()
         if timeout_s is not None:
             if timeout_s <= 0 or not self._feature_lock.acquire(timeout=timeout_s):
-                raise PreflightError(
-                    self._feature_timeout_message(need_labels, need_ttl, timeout_s)
-                )
+                msg = self._feature_timeout_message(need_labels, need_ttl, timeout_s)
+                raise SandboxStartError(msg) from TimeoutError(msg)
         else:
             self._feature_lock.acquire()
         try:
@@ -652,13 +642,21 @@ class SandboxFleet:
                     return None
                 rem = timeout_s - (time.monotonic() - start)
                 if rem <= 0:
-                    raise PreflightError(
-                        self._feature_timeout_message(for_labels, for_ttl, timeout_s)
-                    )
+                    msg = self._feature_timeout_message(for_labels, for_ttl, timeout_s)
+                    raise SandboxStartError(msg) from TimeoutError(msg)
                 return rem
 
             try:
-                if (
+                if check_labels_now and check_ttl_now and hasattr(
+                    self.backend, "verify_server_features"
+                ):
+                    rem = _remaining_budget(True, True)
+                    self._call_with_timeout(
+                        self.backend.verify_server_features,
+                        ("labels", "time_to_live"),
+                        timeout_s=rem,
+                    )
+                elif (
                     check_labels_now
                     and check_ttl_now
                     and hasattr(self.backend, "check_server_features")
@@ -686,6 +684,12 @@ class SandboxFleet:
                         self._call_with_timeout(self.backend.check_time_to_live, timeout_s=rem)
             except NotImplementedError as e:
                 raise PreflightError(str(e)) from e
+            except PreflightError as e:
+                if timeout_s is not None and isinstance(
+                    e.__cause__, (TimeoutError, asyncio.TimeoutError, concurrent.futures.TimeoutError)
+                ):
+                    raise SandboxStartError(str(e)) from e.__cause__
+                raise
 
             if check_ttl_now:
                 self._ttl_ready = True
@@ -1181,9 +1185,8 @@ class SandboxFleet:
         if need_features:
             remaining_to_s = to_s - (time.monotonic() - feature_check_start)
             if remaining_to_s <= 0:
-                raise SandboxStartError(
-                    f"Timed out acquiring sandbox for task {task_obj.id} after {to_s:g}s"
-                )
+                msg = f"Timed out acquiring sandbox for task {task_obj.id} after {to_s:g}s"
+                raise SandboxStartError(msg) from TimeoutError(msg)
         # ttfi starts when the caller asked for a sandbox: before the strategy's
         # slot wait, which ran already and left its length in the context.
         acquire_started_at = time.monotonic() - (current_slot_wait_s.get() or 0.0)

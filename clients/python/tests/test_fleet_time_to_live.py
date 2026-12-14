@@ -62,6 +62,12 @@ from ate_env_rl.errors import (
     RpcError,
     SandboxStartError,
 )
+from ate_env_rl.faults import (
+    FAULT_CAT_CREATE_TIMEOUT,
+    FAULT_PHASE_BEFORE_EPISODE,
+    FAULT_TIER_BEFORE_EPISODE,
+    classify_fault,
+)
 from ate_env_rl.loop_runner import LoopRunner
 from ate_env_rl.observability import Observer
 from ate_env_rl.runtime.mock import MockRuntimeHook
@@ -682,6 +688,26 @@ def test_fl37_create_store_off_error_does_not_blame_template() -> None:
             assert "ActorTemplate" not in msg
             assert "environment store" in msg.lower() or "time_to_live" in msg.lower()
 
+        # Multi-replica warm create stops after the first store-off refusal instead of retrying others.
+        _drv.warm_create_budget = 1
+        attempts_seen = 0
+        orig_create = client.create
+
+        async def _counting_create(*args: Any, **kwargs: Any) -> Any:
+            nonlocal attempts_seen
+            attempts_seen += 1
+            return await orig_create(*args, **kwargs)
+
+        client.create = _counting_create  # type: ignore[method-assign]
+        try:
+            with pytest.raises(SandboxStartError) as exc_multi:
+                fleet.warm_image(IMG, replicas=4)
+            assert "ActorTemplate" not in str(exc_multi.value)
+            assert attempts_seen == 1
+        finally:
+            client.create = orig_create  # type: ignore[method-assign]
+            _drv.warm_create_budget = None
+
         # Other store/TTL FailedPreconditionError phrasings also avoid blaming ActorTemplate.
         client.environment_store = True
         for err_text in (
@@ -932,10 +958,17 @@ def test_fl39_concurrent_acquire_timeout_bounds_lock_wait_and_remaining_budget(
         assert w1_entered.wait(timeout=2.0)
 
         start = time.monotonic()
-        with pytest.raises(PreflightError, match="Timed out checking environment TTL support"):
+        with pytest.raises(
+            SandboxStartError, match="Timed out checking environment TTL support"
+        ) as lock_err:
             fleet.acquire(Task(id="t2", image=IMG), timeout_s=0.05)
         elapsed = time.monotonic() - start
         assert elapsed < 1.0
+        assert isinstance(lock_err.value.__cause__, TimeoutError)
+        assert classify_fault(lock_err.value, FAULT_PHASE_BEFORE_EPISODE) == (
+            FAULT_TIER_BEFORE_EPISODE,
+            FAULT_CAT_CREATE_TIMEOUT,
+        )
         assert client.created == []
     finally:
         w1_release.set()
@@ -961,14 +994,20 @@ def test_fl39_concurrent_acquire_timeout_bounds_lock_wait_and_remaining_budget(
         FleetConfig(backend="mock", time_to_live_s=120.0), driver=slow_drv
     )
     try:
-        with pytest.raises(SandboxStartError, match="Timed out acquiring"):
+        with pytest.raises(SandboxStartError, match="Timed out acquiring") as budget_err:
             fleet_slow.acquire(Task(id="t-expired", image=IMG), timeout_s=0.03)
+        assert isinstance(budget_err.value.__cause__, TimeoutError)
+        assert classify_fault(budget_err.value, FAULT_PHASE_BEFORE_EPISODE) == (
+            FAULT_TIER_BEFORE_EPISODE,
+            FAULT_CAT_CREATE_TIMEOUT,
+        )
         assert slow_drv.acquire_calls == 0
     finally:
         fleet_slow.close()
 
-    # Part C: after worker 1 fails check, worker 2 subtracts lock wait from its check timeout_s.
+    # Part C: after worker 1 fails check, worker 2 subtracts wait from both check and backend.acquire timeout_s.
     seen_check_timeouts: list[float | None] = []
+    seen_acquire_timeouts: list[float] = []
     w1_in = threading.Event()
     w1_fail_go = threading.Event()
 
@@ -979,6 +1018,23 @@ def test_fl39_concurrent_acquire_timeout_bounds_lock_wait_and_remaining_budget(
                 w1_in.set()
                 w1_fail_go.wait(timeout=2.0)
                 raise PreflightError("transient check failure")
+
+        def acquire(
+            self,
+            template_id: str,
+            run_id: str,
+            timeout_s: float = 180.0,
+            rootfs_image: str | None = None,
+            egress_policy: EgressPolicy | None = None,
+        ) -> RawSandboxInstance:
+            seen_acquire_timeouts.append(timeout_s)
+            return super().acquire(
+                template_id,
+                run_id,
+                timeout_s=timeout_s,
+                rootfs_image=rootfs_image,
+                egress_policy=egress_policy,
+            )
 
     rec_drv = _RecordingDriver()
     fleet_rec = SandboxFleet(
@@ -994,7 +1050,7 @@ def test_fl39_concurrent_acquire_timeout_bounds_lock_wait_and_remaining_budget(
         assert w1_in.wait(timeout=2.0)
 
         def _release_soon() -> None:
-            time.sleep(0.05)
+            time.sleep(0.06)
             w1_fail_go.set()
 
         t_rel = threading.Thread(target=_release_soon)
@@ -1004,7 +1060,9 @@ def test_fl39_concurrent_acquire_timeout_bounds_lock_wait_and_remaining_budget(
         t_w1.join(timeout=2.0)
         assert len(seen_check_timeouts) == 2
         assert seen_check_timeouts[1] is not None
-        assert 0 < seen_check_timeouts[1] < 0.48
+        assert 0 < seen_check_timeouts[1] <= 0.45
+        assert len(seen_acquire_timeouts) == 1
+        assert 0 < seen_acquire_timeouts[0] <= 0.45
         fleet_rec.release(h)
     finally:
         w1_fail_go.set()
@@ -1015,26 +1073,40 @@ def test_fl39_concurrent_acquire_timeout_bounds_lock_wait_and_remaining_budget(
 def test_fl39_fleet_acquire_timeout_bounds_ttl_check(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """FL-39: fleet.acquire(..., timeout_s=0.1) bounds a stalled GetServerInfo with PreflightError."""
-    client = _FakeTtlClient(environment_store=True)
+    """FL-39: fleet.acquire(..., timeout_s=0.1) bounds a stalled GetServerInfo as create_timeout."""
+    for label_envs in (False, True):
+        client = _FakeTtlClient(environment_store=True)
 
-    async def _stalled_server_info() -> ServerInfo:
-        await asyncio.Event().wait()
-        raise AssertionError("unreachable")
+        async def _stalled_server_info() -> ServerInfo:
+            await asyncio.Event().wait()
+            raise AssertionError("unreachable")
 
-    monkeypatch.setattr(client, "server_info", _stalled_server_info)
-    driver = SubstrateBackendDriver(client=client)
-    fleet = SandboxFleet(
-        FleetConfig(backend="substrate", time_to_live_s=120.0, preflight=False), driver=driver
-    )
-    try:
-        start = time.monotonic()
-        with pytest.raises(PreflightError, match="Timed out checking environment TTL support"):
-            fleet.acquire(Task(id="t1", image=IMG), timeout_s=0.1)
-        assert time.monotonic() - start < 2.0
-        assert client.created == []
-    finally:
-        fleet.close()
+        monkeypatch.setattr(client, "server_info", _stalled_server_info)
+        driver = SubstrateBackendDriver(client=client)
+        fleet = SandboxFleet(
+            FleetConfig(
+                backend="substrate",
+                time_to_live_s=120.0,
+                label_environments=label_envs,
+                preflight=False,
+            ),
+            driver=driver,
+        )
+        try:
+            start = time.monotonic()
+            with pytest.raises(
+                SandboxStartError, match="Timed out checking environment TTL"
+            ) as err:
+                fleet.acquire(Task(id="t1", image=IMG), timeout_s=0.1)
+            assert time.monotonic() - start < 2.0
+            assert isinstance(err.value.__cause__, TimeoutError)
+            assert classify_fault(err.value, FAULT_PHASE_BEFORE_EPISODE) == (
+                FAULT_TIER_BEFORE_EPISODE,
+                FAULT_CAT_CREATE_TIMEOUT,
+            )
+            assert client.created == []
+        finally:
+            fleet.close()
 
 
 async def test_fl39_lazy_ttl_check_obeys_acquire_timeout(
@@ -1379,18 +1451,29 @@ def test_fl40_driver_validates_and_configure_overrides_init() -> None:
         assert client.created[0]["time_to_live"] == 120.0
         fleet.release(h)
 
-    # Direct-TTL driver fails lazily with PreflightError when store is off.
-    with _ttl_fleet(ttl=None, driver_ttl=120.0, environment_store=False) as (
-        fleet_off,
-        _drv_off,
-        client_off,
-        _clk,
+    # Direct-TTL driver fails lazily with PreflightError when store is off (cold and warm).
+    for op in (
+        lambda f: f.acquire(Task(id="t1", image=IMG)),
+        lambda f: f.warm_image(IMG, replicas=1),
     ):
-        with pytest.raises(PreflightError) as err:
-            fleet_off.acquire(Task(id="t1", image=IMG))
-        assert "--environment-store=configmaps" in str(err.value)
-        assert client_off.server_info_calls == 1
-        assert client_off.created == []
+        with _ttl_fleet(ttl=None, driver_ttl=120.0, environment_store=False) as (
+            fleet_off,
+            _drv_off,
+            client_off,
+            _clk,
+        ):
+            with pytest.raises(PreflightError) as err:
+                op(fleet_off)
+            assert "--environment-store=configmaps" in str(err.value)
+            assert client_off.server_info_calls == 1
+            assert client_off.created == []
+
+    # Direct-TTL driver also lazy-checks and sends TTL on warm_image when store is on.
+    with _ttl_fleet(ttl=None, driver_ttl=120.0) as (fleet_warm, drv_warm, client_warm, _clk):
+        fleet_warm.warm_image(IMG, replicas=1)
+        assert drv_warm.time_to_live_s == 120.0
+        assert client_warm.server_info_calls == 1
+        assert client_warm.created[0]["time_to_live"] == 120.0
 
     # FleetConfig.time_to_live_s overrides driver-init time_to_live_s.
     with _ttl_fleet(ttl=180.0, driver_ttl=120.0) as (fleet3, drv3, client3, _clk):
@@ -1538,6 +1621,29 @@ async def test_fl41_shared_driver_rejects_inflight_create_and_post_preflight_con
         finally:
             create_release.set()
             await acq_task
+
+    # Part A2: non-TTL warm create in flight blocks configure_time_to_live.
+    async with _ttl_driver(ttl=None) as (driver_w, client_w, _clock_w):
+        warm_entered = asyncio.Event()
+        warm_release = asyncio.Event()
+        orig_create_w = client_w.create
+
+        async def _gated_warm_create(*args: Any, **kwargs: Any) -> Any:
+            warm_entered.set()
+            await warm_release.wait()
+            return await orig_create_w(*args, **kwargs)
+
+        monkeypatch.setattr(client_w, "create", _gated_warm_create)
+        warm_task = asyncio.create_task(
+            driver_w.warm_pool_async("default-template", 1, wait=True, run_id="run-1")
+        )
+        try:
+            await asyncio.wait_for(warm_entered.wait(), timeout=2.0)
+            with pytest.raises(PreflightError, match="already owns environments"):
+                driver_w.configure_time_to_live(90.0)
+        finally:
+            warm_release.set()
+            await warm_task
 
     # Part B: Fleet A preflights (0 live actors), Fleet B switches TTL & acquires, Fleet A acquire fails.
     clock2 = _FakeClock(1000.0)
@@ -2663,3 +2769,58 @@ async def test_fl48_cancel_or_timeout_during_track_async_reowns_and_stops_renewa
         await asyncio.sleep(0.02)
         assert client.ttl_calls == []
         assert await driver.reap_async("run-other") == 1
+
+
+@pytest.mark.parametrize("wait_flag", [True, False], ids=["wait", "nowait"])
+@pytest.mark.parametrize("cancel_reap", [False, True], ids=["completed-reap", "cancelled-reap"])
+async def test_fl48_failed_delete_of_warm_create_after_teardown_is_not_renewed(
+    wait_flag: bool,
+    cancel_reap: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FL-48: failed delete of a warm create completing after teardown is never re-added to renewal."""
+    async with _ttl_driver() as (driver, client, clock):
+        client.suspend_entered = asyncio.Event()
+        client.suspend_gate = asyncio.Event()
+        warm_task = asyncio.create_task(
+            driver.warm_pool_async("default-template", 1, wait=wait_flag, run_id="run-1")
+        )
+        await asyncio.wait_for(client.suspend_entered.wait(), timeout=2.0)
+        aid = next(iter(driver._ttl._entries))
+
+        if cancel_reap:
+            # Cancel reap before remove_for_teardown_async drops pooled ids so the
+            # post-teardown delete paths (_delete_abandoned / _delete_unpooled_after_teardown)
+            # must themselves strip TTL before attempting the failing delete.
+            reap_entered = asyncio.Event()
+            orig_remove = driver._ttl.remove_for_teardown_async
+
+            async def _cancel_before_remove(*args: Any, **kwargs: Any) -> None:
+                reap_entered.set()
+                await asyncio.Event().wait()
+
+            monkeypatch.setattr(driver._ttl, "remove_for_teardown_async", _cancel_before_remove)
+            reap_task = asyncio.create_task(driver.reap_async("run-1"))
+            await asyncio.wait_for(reap_entered.wait(), timeout=2.0)
+            reap_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await reap_task
+            monkeypatch.setattr(driver._ttl, "remove_for_teardown_async", orig_remove)
+            assert aid in driver._ttl._entries
+        else:
+            await driver.reap_async("run-1")
+
+        client.delete_fail_ids.add(aid)
+        client.delete_entered = asyncio.Event()
+        client.suspend_gate.set()
+        await warm_task
+        await asyncio.wait_for(client.delete_entered.wait(), timeout=2.0)
+        if not wait_flag:
+            await _wait_until(lambda: not driver._background_tasks)
+
+        assert aid in driver._owned_actors
+        assert aid not in driver._ttl._entries
+        assert driver._ttl._task is None
+        clock.advance(120.0)
+        await asyncio.sleep(0.02)
+        assert client.ttl_calls == []
