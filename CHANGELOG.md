@@ -7,6 +7,27 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `clients/python`: fleet liveness checks, identity tracking, and lost-sandbox
+  detection (`SandboxHandle.is_alive`, `SandboxHandle.is_alive_async`,
+  `RuntimeGuestHook.is_alive` / `is_alive_async`,
+  `SubstrateEnvClientRuntime.is_alive` / `is_alive_async`,
+  `MockBackendDriver.lose`, `MockBackendDriver.replace`). `SandboxFleet.acquire`
+  and `AsyncSandboxFleet.acquire` on Substrate probe once (10 s deadline) to
+  record the sandbox's initial identity without waking suspended sandboxes, and
+  successful guest calls run one coalesced fill probe until a probe answers
+  `GUEST_PROBE_REACHABLE`. Failed guest calls hitting `SandboxUnavailableError`
+  probe once via `lost_sandbox_error` and raise `SandboxLostError` from the
+  first error when the sandbox is confirmed lost; after any automatic probe gets
+  `UNIMPLEMENTED`, the runtime stops automatic probes while explicit `is_alive`
+  calls still probe. Recycling a handle after `is_alive` / `is_alive_async`
+  returns `False` deletes the sandbox instead of pooling it (sticky for the
+  handle's lifetime). `classify_fault` maps `SandboxLostError(reason="crashed")`
+  in `during_episode` to `(tier3_during_episode, sandbox_crash)` (extending
+  `AC-26.2`), `format_fault_detail` emits allowlisted `reason=<reason>`, and the
+  R2E-Gym adapter latches `SandboxLostError` of any reason
+  (`docs/plans/fleet-sdk/acceptance-criteria.md`, FL-89 to FL-99;
+  `docs/plans/ate-env-api/acceptance-criteria.md`, AE-33;
+  `docs/plans/telemetry/acceptance-criteria.md`, AC-26.2; Ref #140).
 - Harbor provider (`integrations/harbor`): `start` runs a best-effort 10 s
   liveness probe after readiness (outside `create_timeout_sec`) so `Env` records
   the sandbox's `uid` and guest boot ID. If that probe fails, the first later
@@ -636,6 +657,15 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- `clients/python`: guest calls on a Substrate `SandboxHandle` /
+  `SubstrateEnvClientRuntime` (`exec`, `exec_async`, `write_file`,
+  `write_file_async`, `read_file_bytes`, `read_file_bytes_async`, and
+  `initialize` with a script) now raise `SandboxLostError` (`reason="crashed"`,
+  a subclass of `SandboxUnavailableError`) instead of `SandboxStartError` when
+  the environment crashes, chaining the original `SandboxStartError` as
+  `__cause__` and probing once (10 s deadline) to populate `crash_reason`.
+  Direct `Env` and `Client` calls and `acquire` still raise `SandboxStartError`
+  (`docs/plans/fleet-sdk/acceptance-criteria.md`, FL-93; Ref #140).
 - `integrations/uni-agent` (breaking for callers catching `SandboxStartError`
   after `start`): `AteEnvSandbox.is_alive()` calls `Env.is_alive(timeout=10.0)`
   instead of reading actor status alone. It detects a dead guest behind a
