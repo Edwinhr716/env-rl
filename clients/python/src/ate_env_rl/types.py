@@ -32,11 +32,13 @@ from .errors import SandboxProtocolError
 
 __all__ = [
     "EnvironmentStatus",
+    "GuestProbe",
     "SuspendMode",
     "ProcessState",
     "Signal",
     "Template",
     "EnvironmentInfo",
+    "ProbeResult",
     "EgressPolicy",
     "EgressRule",
     "EgressHostCheck",
@@ -77,6 +79,15 @@ class EnvironmentStatus(enum.IntEnum):
     PAUSED = 6
     CRASHED = 7
     DELETING = 8
+
+
+class GuestProbe(enum.IntEnum):
+    """Outcome of the guest reachability check in ``Client.probe()`` (ateenv.v1alpha.GuestProbe)."""
+
+    UNSPECIFIED = env_pb2.GUEST_PROBE_UNSPECIFIED
+    NOT_PROBED = env_pb2.GUEST_PROBE_NOT_PROBED
+    REACHABLE = env_pb2.GUEST_PROBE_REACHABLE
+    UNREACHABLE = env_pb2.GUEST_PROBE_UNREACHABLE
 
 
 class SuspendMode(enum.IntEnum):
@@ -174,6 +185,24 @@ class EnvironmentInfo:
     # Control-plane crash message when status is EnvironmentStatus.CRASHED;
     # "" in all other states or when talking to an older server.
     crash_reason: str = ""
+
+
+@dataclass(frozen=True)
+class ProbeResult:
+    """Result of ``Client.probe()`` / ``Env.probe()`` (ateenv.v1alpha.ProbeEnvironmentResponse).
+
+    ``status`` and ``crash_reason`` match ``Client.get()``. ``guest`` is the
+    outcome of the in-guest check (``NOT_PROBED`` unless ``status`` is
+    ``RUNNING``). ``uid`` is the actor's control-plane UID, and
+    ``guest_boot_id`` is the guest process's boot ID when reachable (``""``
+    otherwise or against an older guest).
+    """
+
+    status: EnvironmentStatus
+    crash_reason: str = ""
+    guest: GuestProbe = GuestProbe.UNSPECIFIED
+    uid: str = ""
+    guest_boot_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -714,6 +743,24 @@ def _egress_host_check_from_pb(pb: env_pb2.EgressHostCheck) -> EgressHostCheck:
     if which in ("nxdomain", "no_records"):
         return EgressHostCheck(hostname=pb.hostname, result=which)
     raise SandboxProtocolError(f"CheckEnvironmentEgress returned no known result for {pb.hostname!r}")
+
+
+def _probe_result_from_pb(pb: env_pb2.ProbeEnvironmentResponse) -> ProbeResult:
+    try:
+        status = EnvironmentStatus(pb.status)
+    except ValueError:
+        status = EnvironmentStatus.UNSPECIFIED
+    try:
+        guest = GuestProbe(pb.guest)
+    except ValueError:
+        guest = GuestProbe.UNSPECIFIED
+    return ProbeResult(
+        status=status,
+        crash_reason=pb.crash_reason,
+        guest=guest,
+        uid=pb.uid,
+        guest_boot_id=pb.guest_boot_id,
+    )
 
 
 def _image_status_from_pb(pb: env_pb2.ImageStatus) -> ImageStatus:

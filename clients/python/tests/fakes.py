@@ -189,6 +189,17 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         # An environment created without a known domain reports no node, as
         # before its placement; creates hand the domain's nodes out round-robin.
         self.first_node_creates = 0
+        # ProbeEnvironment state: per-environment UIDs, guest boot IDs, guest
+        # probe overrides, recorded deadlines, and failure knobs.
+        self._uid_seq = 0
+        self.env_uids: dict[tuple[str, str], str] = {}
+        self.guest_boot_ids: dict[tuple[str, str], str] = {}
+        self.probe_guest: dict[tuple[str, str], int] = {}
+        self.probe_deadlines: list[float | None] = []
+        self.probe_calls = 0
+        self.probe_unimplemented = False
+        self.probe_fail: tuple[grpc.StatusCode, str] | None = None
+        self.probe_delay_s = 0.0
 
     async def _check_auth(self, context) -> None:
         if self.required_auth_token is None:
@@ -411,6 +422,10 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
             environment.node = nodes[0 if first else n % len(nodes)]
             self._domain_counter[domain] = n + 1
         self.environments[key] = environment
+        self._uid_seq += 1
+        self.env_uids[key] = f"uid-{self._uid_seq}"
+        self.guest_boot_ids[key] = f"{self._uid_seq:032x}"
+        self.probe_guest.pop(key, None)
         return environment
 
     def crash(self, env_id: str, reason: str = "", *, atespace: str = "ate-env") -> None:
@@ -423,6 +438,46 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         await self._check_auth(context)
         environment = await self._lookup(request, context)
         return env_pb2.GetEnvironmentResponse(environment=environment)
+
+    async def ProbeEnvironment(self, request, context):
+        await self._check_auth(context)
+        self.probe_calls += 1
+        self.probe_deadlines.append(context.time_remaining())
+        if self.probe_unimplemented:
+            await context.abort(grpc.StatusCode.UNIMPLEMENTED, "ProbeEnvironment not implemented")
+        if self.probe_fail is not None:
+            code, msg = self.probe_fail
+            await context.abort(code, msg)
+        if self.probe_delay_s > 0:
+            await asyncio.sleep(self.probe_delay_s)
+        if not request.id:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, "id is required")
+        environment = await self._lookup(request, context)
+        key = (environment.atespace, environment.id)
+        uid = self.env_uids.get(key, "")
+        crash_reason = (
+            environment.crash_reason
+            if environment.status == env_pb2.ENVIRONMENT_STATUS_CRASHED
+            else ""
+        )
+        if key in self.probe_guest:
+            guest = self.probe_guest[key]
+        elif environment.status == env_pb2.ENVIRONMENT_STATUS_RUNNING:
+            guest = env_pb2.GUEST_PROBE_REACHABLE
+        else:
+            guest = env_pb2.GUEST_PROBE_NOT_PROBED
+        boot_id = (
+            self.guest_boot_ids.get(key, "")
+            if guest == env_pb2.GUEST_PROBE_REACHABLE
+            else ""
+        )
+        return env_pb2.ProbeEnvironmentResponse(
+            status=environment.status,
+            crash_reason=crash_reason,
+            guest=guest,
+            uid=uid,
+            guest_boot_id=boot_id,
+        )
 
     @property
     def time_to_live(self) -> bool:
@@ -600,6 +655,9 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
                 await context.abort(grpc.StatusCode.NOT_FOUND, f'environment "{request.id}" not found')
             del self.environments[(request.atespace or "ate-env", request.id)]
             self.egress_policies.pop((request.atespace or "ate-env", request.id), None)
+            self.env_uids.pop((request.atespace or "ate-env", request.id), None)
+            self.guest_boot_ids.pop((request.atespace or "ate-env", request.id), None)
+            self.probe_guest.pop((request.atespace or "ate-env", request.id), None)
             return env_pb2.DeleteEnvironmentResponse()
         finally:
             self._active_deletes -= 1

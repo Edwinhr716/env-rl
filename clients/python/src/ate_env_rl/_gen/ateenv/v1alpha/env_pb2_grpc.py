@@ -103,6 +103,11 @@ class EnvironmentServiceStub:
                 request_serializer=ateenv_dot_v1alpha_dot_env__pb2.CheckEnvironmentEgressRequest.SerializeToString,
                 response_deserializer=ateenv_dot_v1alpha_dot_env__pb2.CheckEnvironmentEgressResponse.FromString,
                 _registered_method=True)
+        self.ProbeEnvironment = channel.unary_unary(
+                '/ateenv.v1alpha.EnvironmentService/ProbeEnvironment',
+                request_serializer=ateenv_dot_v1alpha_dot_env__pb2.ProbeEnvironmentRequest.SerializeToString,
+                response_deserializer=ateenv_dot_v1alpha_dot_env__pb2.ProbeEnvironmentResponse.FromString,
+                _registered_method=True)
         self.GetServerInfo = channel.unary_unary(
                 '/ateenv.v1alpha.EnvironmentService/GetServerInfo',
                 request_serializer=ateenv_dot_v1alpha_dot_env__pb2.GetServerInfoRequest.SerializeToString,
@@ -257,6 +262,20 @@ class EnvironmentServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def ProbeEnvironment(self, request, context):
+        """ProbeEnvironment reports whether an environment is usable and returns its
+        identity (actor uid and guest boot ID), without waking a suspended or
+        paused environment. It reads the actor's state from the control plane
+        first and sends ProcessService.GetProcess for the wake probe ID over the
+        router only when the status is RUNNING, retrying Unavailable within the
+        server's ProbeRunningBudget (3 s). INVALID_ARGUMENT for a missing id,
+        NOT_FOUND when the environment does not exist. A server that predates the
+        RPC answers UNIMPLEMENTED.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def GetServerInfo(self, request, context):
         """GetServerInfo reports which server implementation answers, its version, and
         the optional features it serves, so a client can check them before it
@@ -367,6 +386,11 @@ def add_EnvironmentServiceServicer_to_server(servicer, server):
                     servicer.CheckEnvironmentEgress,
                     request_deserializer=ateenv_dot_v1alpha_dot_env__pb2.CheckEnvironmentEgressRequest.FromString,
                     response_serializer=ateenv_dot_v1alpha_dot_env__pb2.CheckEnvironmentEgressResponse.SerializeToString,
+            ),
+            'ProbeEnvironment': grpc.unary_unary_rpc_method_handler(
+                    servicer.ProbeEnvironment,
+                    request_deserializer=ateenv_dot_v1alpha_dot_env__pb2.ProbeEnvironmentRequest.FromString,
+                    response_serializer=ateenv_dot_v1alpha_dot_env__pb2.ProbeEnvironmentResponse.SerializeToString,
             ),
             'GetServerInfo': grpc.unary_unary_rpc_method_handler(
                     servicer.GetServerInfo,
@@ -669,6 +693,33 @@ class EnvironmentService:
             '/ateenv.v1alpha.EnvironmentService/CheckEnvironmentEgress',
             ateenv_dot_v1alpha_dot_env__pb2.CheckEnvironmentEgressRequest.SerializeToString,
             ateenv_dot_v1alpha_dot_env__pb2.CheckEnvironmentEgressResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ProbeEnvironment(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/ateenv.v1alpha.EnvironmentService/ProbeEnvironment',
+            ateenv_dot_v1alpha_dot_env__pb2.ProbeEnvironmentRequest.SerializeToString,
+            ateenv_dot_v1alpha_dot_env__pb2.ProbeEnvironmentResponse.FromString,
             options,
             channel_credentials,
             insecure,

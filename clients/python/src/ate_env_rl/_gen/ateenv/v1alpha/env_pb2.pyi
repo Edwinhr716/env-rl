@@ -44,6 +44,13 @@ class SuspendMode(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     SUSPEND_MODE_DURABLE: _ClassVar[SuspendMode]
     SUSPEND_MODE_LOCAL: _ClassVar[SuspendMode]
 
+class GuestProbe(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    GUEST_PROBE_UNSPECIFIED: _ClassVar[GuestProbe]
+    GUEST_PROBE_NOT_PROBED: _ClassVar[GuestProbe]
+    GUEST_PROBE_REACHABLE: _ClassVar[GuestProbe]
+    GUEST_PROBE_UNREACHABLE: _ClassVar[GuestProbe]
+
 class GoldenSnapshotState(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     GOLDEN_SNAPSHOT_STATE_UNSPECIFIED: _ClassVar[GoldenSnapshotState]
@@ -63,6 +70,10 @@ ENVIRONMENT_STATUS_DELETING: EnvironmentStatus
 SUSPEND_MODE_UNSPECIFIED: SuspendMode
 SUSPEND_MODE_DURABLE: SuspendMode
 SUSPEND_MODE_LOCAL: SuspendMode
+GUEST_PROBE_UNSPECIFIED: GuestProbe
+GUEST_PROBE_NOT_PROBED: GuestProbe
+GUEST_PROBE_REACHABLE: GuestProbe
+GUEST_PROBE_UNREACHABLE: GuestProbe
 GOLDEN_SNAPSHOT_STATE_UNSPECIFIED: GoldenSnapshotState
 GOLDEN_SNAPSHOT_STATE_NONE: GoldenSnapshotState
 GOLDEN_SNAPSHOT_STATE_PENDING: GoldenSnapshotState
@@ -438,6 +449,28 @@ class EgressHostAddresses(_message.Message):
     IPS_FIELD_NUMBER: _ClassVar[int]
     ips: _containers.RepeatedScalarFieldContainer[str]
     def __init__(self, ips: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class ProbeEnvironmentRequest(_message.Message):
+    __slots__ = ("id", "atespace")
+    ID_FIELD_NUMBER: _ClassVar[int]
+    ATESPACE_FIELD_NUMBER: _ClassVar[int]
+    id: str
+    atespace: str
+    def __init__(self, id: _Optional[str] = ..., atespace: _Optional[str] = ...) -> None: ...
+
+class ProbeEnvironmentResponse(_message.Message):
+    __slots__ = ("status", "crash_reason", "guest", "uid", "guest_boot_id")
+    STATUS_FIELD_NUMBER: _ClassVar[int]
+    CRASH_REASON_FIELD_NUMBER: _ClassVar[int]
+    GUEST_FIELD_NUMBER: _ClassVar[int]
+    UID_FIELD_NUMBER: _ClassVar[int]
+    GUEST_BOOT_ID_FIELD_NUMBER: _ClassVar[int]
+    status: EnvironmentStatus
+    crash_reason: str
+    guest: GuestProbe
+    uid: str
+    guest_boot_id: str
+    def __init__(self, status: _Optional[_Union[EnvironmentStatus, str]] = ..., crash_reason: _Optional[str] = ..., guest: _Optional[_Union[GuestProbe, str]] = ..., uid: _Optional[str] = ..., guest_boot_id: _Optional[str] = ...) -> None: ...
 
 class GetServerInfoRequest(_message.Message):
     __slots__ = ()

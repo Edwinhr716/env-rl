@@ -65,6 +65,7 @@ from .types import (
     EnvironmentStatus,
     ImageStatus,
     PlacementDomain,
+    ProbeResult,
     ServerInfo,
     SuspendMode,
     WarmImageCoverage,
@@ -76,6 +77,7 @@ from .types import (
     _environment_info_from_pb,
     _image_status_from_pb,
     _placement_domain_from_pb,
+    _probe_result_from_pb,
     _server_info_from_pb,
     _warm_coverage_from_pb,
     _warm_probe_from_pb,
@@ -1306,6 +1308,37 @@ class Client:
             except grpc.RpcError as e:
                 raise map_rpc_error(e) from e
         return [_egress_host_check_from_pb(r) for r in resp.results]
+
+    async def probe(
+        self,
+        id: str,
+        *,
+        atespace: str = DEFAULT_ATESPACE,
+        timeout: float | timedelta | None = None,
+    ) -> ProbeResult:
+        """Check whether an environment is usable and return its identity.
+
+        Reads the actor's state first and asks the guest only when the status is
+        ``RUNNING``, so a ``SUSPENDED`` or ``PAUSED`` environment is not resumed.
+        ``timeout`` (seconds or a ``timedelta``) is the gRPC deadline of the
+        call, checked before the call as in ``check_egress``; None sets none.
+        A server that predates the RPC raises ``RpcError`` with code
+        ``UNIMPLEMENTED``.
+        """
+        deadline = _grpc_timeout(timeout)
+        req = env_pb2.ProbeEnvironmentRequest(id=id, atespace=atespace)
+        with self._rpc_span(
+            "probe_environment",
+            "ProbeEnvironment",
+            lambda: {"ate.actor.name": id, "ate.atespace": atespace},
+        ):
+            try:
+                resp = await self._environments.ProbeEnvironment(
+                    req, metadata=self._auth_metadata(), timeout=deadline
+                )
+            except grpc.RpcError as e:
+                raise map_rpc_error(e) from e
+        return _probe_result_from_pb(resp)
 
     async def server_info(
         self,

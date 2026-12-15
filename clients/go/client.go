@@ -111,9 +111,9 @@ type ClientOptions struct {
 	// get_environment, list_environments, suspend_environment,
 	// delete_environment, set_environment_time_to_live, fork_environment,
 	// set_environment_egress_policy, get_environment_egress_policy,
-	// check_environment_egress, get_server_info, get_image_status,
-	// ensure_image_template, list_placement_domains, warm_image,
-	// start_process, exec, read_file, write_file) with ate.* / ate_env.* attributes, the same as the Python
+	// check_environment_egress, probe_environment, get_server_info,
+	// get_image_status, ensure_image_template, list_placement_domains,
+	// warm_image, start_process, exec, read_file, write_file) with ate.* / ate_env.* attributes, the same as the Python
 	// client's, and send their W3C trace context to ate-env-api so its spans
 	// join the same trace. Nil means no spans; the client never creates an
 	// exporter itself (see NewTracerProvider). With GRPCConn set, the client
@@ -788,6 +788,25 @@ func (c *Client) checkEgress(ctx context.Context, cn *conn, atespace, id string,
 		return nil, fromGRPCError(markEnv(err, md, atespace, id))
 	}
 	return resp.GetResults(), nil
+}
+
+// Probe checks whether the environment is usable and returns its status,
+// crash reason, guest reachability, actor UID, and guest boot ID without
+// waking a suspended or paused environment. An environment that does not exist
+// wraps ErrNotFound, a missing id wraps ErrInvalidArgument, and a server that
+// predates the RPC returns codes.Unimplemented.
+func (c *Client) Probe(ctx context.Context, atespace, id string) (*ateenvv1alpha.ProbeEnvironmentResponse, error) {
+	return c.probe(ctx, c.pick(), atespace, id)
+}
+
+func (c *Client) probe(ctx context.Context, cn *conn, atespace, id string) (_ *ateenvv1alpha.ProbeEnvironmentResponse, err error) {
+	ctx, span := c.tracer.startRPC(ctx, opProbeEnvironment, "ProbeEnvironment", AttrActorName.String(id), AttrAtespace.String(atespace))
+	defer func() { endSpan(span, err) }()
+	resp, err := cn.env.ProbeEnvironment(ctx, &ateenvv1alpha.ProbeEnvironmentRequest{Id: id, Atespace: atespace})
+	if err != nil {
+		return nil, fromGRPCError(err)
+	}
+	return resp, nil
 }
 
 // ServerInfo returns the server implementation, its version, the Substrate

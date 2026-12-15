@@ -518,6 +518,9 @@ func TestCA29AtespaceResolvers(t *testing.T) {
 		ateenvv1alpha.EnvironmentService_CheckEnvironmentEgress_FullMethodName: func(s string) any {
 			return &ateenvv1alpha.CheckEnvironmentEgressRequest{Atespace: s}
 		},
+		ateenvv1alpha.EnvironmentService_ProbeEnvironment_FullMethodName: func(s string) any {
+			return &ateenvv1alpha.ProbeEnvironmentRequest{Atespace: s}
+		},
 	}
 	byTemplate := map[string]reqFor{
 		ateenvv1alpha.EnvironmentService_CreateEnvironment_FullMethodName: func(s string) any {

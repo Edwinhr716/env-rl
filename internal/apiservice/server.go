@@ -81,6 +81,10 @@ type Server struct {
 	// WakeRunningBudget bounds the wait once the control plane reports the
 	// environment RUNNING; see ensureAwake. Zero means DefaultWakeRunningBudget.
 	WakeRunningBudget time.Duration
+	// ProbeRunningBudget bounds how long ProbeEnvironment retries Unavailable
+	// answers while the environment is RUNNING. Zero or less means
+	// DefaultProbeRunningBudget (3 s). No flag exposes this field.
+	ProbeRunningBudget time.Duration
 	// WakeNoCapacityGrace, when positive, fails a guest call with
 	// ResourceExhausted once the router has said for this long that no
 	// worker has room for the environment; see ensureAwake. Zero (the
@@ -177,6 +181,7 @@ func New(client *ate.Client, routerAddr, hostSuffix string) *Server {
 		hostSuffix:           hostSuffix,
 		WakeBudget:           DefaultWakeBudget,
 		WakeRunningBudget:    DefaultWakeRunningBudget,
+		ProbeRunningBudget:   DefaultProbeRunningBudget,
 		EgressPolicyCacheTTL: DefaultEgressPolicyCacheTTL,
 		awakeEnvs:            newBoundedAwakeCache(defaultAwakeCapacity, defaultAwakeTTL),
 	}
@@ -1295,9 +1300,9 @@ func (s *Server) guestSession(ctx context.Context, atespace, id string, forceWak
 
 // routerConn prepares a router gRPC connection and outgoing context for the
 // guest of atespace/id, without a wake: guestSession adds the wake, and the
-// wait of SetEnvironmentEgressPolicy calls it directly so that its probes do
-// not resume an environment. The returned closeFn is always non-nil (a no-op
-// on error or when pooled).
+// wait of SetEnvironmentEgressPolicy and ProbeEnvironment call it directly so
+// that their probes do not resume an environment. The returned closeFn is
+// always non-nil (a no-op on error or when pooled).
 func (s *Server) routerConn(ctx context.Context, atespace, id string) (*grpc.ClientConn, context.Context, func(), error) {
 	if s.routerAddr == "" {
 		return nil, nil, noopClose, status.Error(codes.FailedPrecondition, "router address not configured for guest operations")
@@ -1340,12 +1345,6 @@ func ActorToEnvironment(actor *ateapipb.Actor) *ateenvv1alpha.Environment {
 		templateName = tmpl.GetName()
 		templateAtespace = tmpl.GetAtespace()
 	}
-	// ate-env-api forwards status.crash.message verbatim and relies on
-	// Substrate (newActorCrash) to enforce valid UTF-8 and the 4,096-byte bound.
-	crashReason := ""
-	if actor.GetStatus().GetState() == ateapipb.ActorState_ACTOR_STATE_CRASHED {
-		crashReason = actor.GetStatus().GetCrash().GetMessage()
-	}
 	return &ateenvv1alpha.Environment{
 		Id:       actor.GetMetadata().GetName(),
 		Atespace: actor.GetMetadata().GetAtespace(),
@@ -1357,8 +1356,19 @@ func ActorToEnvironment(actor *ateapipb.Actor) *ateenvv1alpha.Environment {
 		Node:           actorNode(actor.GetStatus()),
 		WorkerSelector: actor.GetWorkerSelector().GetMatchLabels(),
 		CreateTime:     actor.GetMetadata().GetCreateTime(),
-		CrashReason:    crashReason,
+		CrashReason:    actorCrashReason(actor.GetStatus()),
 	}
+}
+
+// actorCrashReason returns Substrate's crash message when st is CRASHED and
+// empty in all other states (AE-20). ate-env-api forwards status.crash.message
+// verbatim and relies on Substrate (newActorCrash) to enforce valid UTF-8 and
+// the 4,096-byte bound.
+func actorCrashReason(st *ateapipb.ActorStatus) string {
+	if st.GetState() == ateapipb.ActorState_ACTOR_STATE_CRASHED {
+		return st.GetCrash().GetMessage()
+	}
+	return ""
 }
 
 // actorNode is the node an actor is on: the one hosting its worker, or its

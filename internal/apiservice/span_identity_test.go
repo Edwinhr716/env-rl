@@ -166,6 +166,20 @@ func TestServerSpansCarryEnvironmentIdentity(t *testing.T) {
 	})
 	wantActor(t, "GetEnvironment", got, full, actor())
 
+	// Suspend ident so ProbeEnvironment does not dial the router here.
+	te.control.SetState("ident", ateapipb.ActorState_ACTOR_STATE_SUSPENDED)
+	got = st.call(envService+"ProbeEnvironment", func() error {
+		_, err := te.envClient.ProbeEnvironment(ctx, &ateenvv1alpha.ProbeEnvironmentRequest{Id: "ident"})
+		return err
+	})
+	wantActor(t, "ProbeEnvironment", got, full, actor())
+	got = st.call(envService+"ProbeEnvironment", func() error {
+		_, err := te.envClient.ProbeEnvironment(ctx, &ateenvv1alpha.ProbeEnvironmentRequest{Id: "missing", Atespace: "team-a"})
+		return err
+	})
+	wantNames(t, "ProbeEnvironment (missing)", got, map[string]string{"ate.atespace": "team-a", "ate.actor.name": "missing"})
+	te.control.SetState("ident", ateapipb.ActorState_ACTOR_STATE_RUNNING)
+
 	got = st.call(envService+"GetEnvironment", func() error {
 		_, err := te.envClient.GetEnvironment(ctx, &ateenvv1alpha.GetEnvironmentRequest{Id: "missing", Atespace: "team-a"})
 		return err

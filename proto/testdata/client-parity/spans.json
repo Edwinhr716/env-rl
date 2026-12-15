@@ -262,6 +262,35 @@
     }
   },
   {
+    "operation": "probe_environment",
+    "inputs": {
+      "id": "traced",
+      "atespace": "t-space"
+    },
+    "expected_span": "probe_environment",
+    "expected_attributes": {
+      "ate.actor.name": "traced",
+      "ate.atespace": "t-space"
+    }
+  },
+  {
+    "name": "probe_environment/default_atespace",
+    "operation": "probe_environment",
+    "inputs": {
+      "id": "traced"
+    },
+    "expected_span": "probe_environment",
+    "expected_attributes": {
+      "ate.actor.name": "traced"
+    },
+    "python_only": {
+      "attributes": {
+        "ate.atespace": "ate-env"
+      },
+      "reason": "Python Client.probe defaults atespace to ate-env; Go takes a positional atespace and omits ate.atespace when empty, as for set_time_to_live"
+    }
+  },
+  {
     "operation": "get_server_info",
     "inputs": {},
     "expected_span": "get_server_info",

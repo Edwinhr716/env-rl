@@ -681,6 +681,8 @@ func TestSpansParity(t *testing.T) {
 			case "check_environment_egress":
 				// No hostnames: the server answers without a guest.
 				_, err = c.CheckEgress(ctx, atespace, id, nil)
+			case "probe_environment":
+				_, err = c.Probe(ctx, atespace, id)
 			case "suspend_environment":
 				err = c.Suspend(ctx, atespace, id)
 			case "delete_environment":
