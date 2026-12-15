@@ -34,6 +34,7 @@ __all__ = [
     "SandboxUnavailableError",
     "SandboxProtocolError",
     "CommandStartError",
+    "ProcessLostError",
     "SandboxStartError",
     "START_FAILURE_CRASHED",
     "START_FAILURE_KEY",
@@ -210,6 +211,70 @@ class CommandStartError(InfrastructureError):
     default_retryable = False
 
 
+class ProcessLostError(InfrastructureError, NotFoundError):
+    """The guest no longer has a process whose output the SDK was following.
+
+    ``Env.shell()``, ``Process.wait()`` and ``SandboxHandle.exec`` raise it
+    when the guest answers ``NOT_FOUND`` for the process (a cold boot on
+    resume, or the retention of exited processes ran out). The exit status
+    is unknown, so no partial result comes with it. Retrying the command on
+    a fresh sandbox can succeed. It is a ``NotFoundError``, as the Go
+    client's ``ProcessLostError`` matches ``ErrNotFound``.
+
+    Attributes:
+        process_id: The process the guest no longer has.
+        received: How many output bytes, stdout and stderr together, the
+            call received before the loss.
+    """
+
+    default_retryable = True
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        sandbox_id: str | None = None,
+        status: str | None = None,
+        retryable: bool | None = None,
+        process_id: str = "",
+        received: int = 0,
+    ):
+        super().__init__(message, sandbox_id=sandbox_id, status=status, retryable=retryable)
+        self.process_id = process_id
+        self.received = received
+
+    def __reduce__(self):
+        return (
+            _rebuild_process_lost_error,
+            (
+                str(self),
+                self.sandbox_id,
+                self.status,
+                self.retryable,
+                self.process_id,
+                self.received,
+            ),
+        )
+
+
+def _rebuild_process_lost_error(
+    message: str,
+    sandbox_id: str | None,
+    status: str | None,
+    retryable: bool,
+    process_id: str,
+    received: int,
+) -> ProcessLostError:
+    return ProcessLostError(
+        message,
+        sandbox_id=sandbox_id,
+        status=status,
+        retryable=retryable,
+        process_id=process_id,
+        received=received,
+    )
+
+
 class SandboxStartError(InfrastructureError):
     """Raised when sandbox instantiation, template lookup, or boot fails.
 
@@ -363,7 +428,16 @@ def _is_sandbox_loss_error(exc: BaseException, *, not_found_means_lost: bool = F
     ``InfrastructureError``, ``CommandStartError``, ``SandboxProtocolError``,
     and ``ProcessExitedError`` return False; callers that want to discard a
     sandbox after timeouts or cancellations should call ``release()``.
+
+    ``ProcessLostError`` returns False, so the handle goes back to the pool
+    on recycle. The guest answered, so the sandbox runs: after the retention
+    of exited processes ran out nothing is wrong with it, and after a cold
+    boot on resume the guest started again with an empty process table, as
+    a fresh sandbox does. Only the lost command's state is gone, and the
+    caller retries the command.
     """
+    if isinstance(exc, ProcessLostError):
+        return False
     if isinstance(exc, (SandboxUnavailableError, SandboxStartError)):
         return True
     if isinstance(exc, RpcError):

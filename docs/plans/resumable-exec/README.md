@@ -2,10 +2,11 @@
 
 Status: proposal, 2026-12-07, checked against `main` at `27f4031` and Substrate `v1.0.0`. The
 criteria are rows `RS-1` to `RS-46` of [acceptance-criteria.md](./acceptance-criteria.md): `RS-1`,
-`RS-2` and `RS-46` are met by #129; `RS-3` to `RS-17`, `RS-28` and `RS-39` are met by #203, and the
-Go halves of `RS-29`, `RS-38` and `RS-42` are met by #203; the other rows are open. Decisions `RS-A`
-to `RS-I` are proposals until the review, and `RS-J` is decided. Issue: the "Resumable exec streams"
-item of the production-readiness issue #44.
+`RS-2` and `RS-46` are met by #129; `RS-3` to `RS-17`, `RS-28` and `RS-39` are met by #203; `RS-18`
+to `RS-27`, `RS-40`, `RS-41` and `RS-45` are met by #204; `RS-29`, `RS-38` and `RS-42` are met by
+#203 (Go) and #204 (Python); the other rows are open. Decisions `RS-A` to `RS-I` are proposals until
+the review, and `RS-J` is decided. Issue: the "Resumable exec streams" item of the
+production-readiness issue #44.
 
 ## Goal
 
@@ -212,8 +213,7 @@ the count and the wait. Two signals count as progress: the attempt delivers a me
 open until its window end. When the budget runs out, the call fails with an error that wraps the
 last failure, so the SDK's error mapping and `Retryable` read it as before, and that names the
 process and the attempt count. Python raises the last failure's mapped type with its `code`. The
-Python helper bounds the window with `asyncio.wait_for` or the `hasattr(asyncio, "timeout")` check
-that `exec_async` uses, because the SDK supports Python 3.10.
+Python helper bounds the window with `asyncio.wait(..., timeout=)`, which Python 3.10 has.
 
 The window-end signal covers a silent stream. `Process.Wait` follows with offsets at `MaxInt64`
 (`clients/go/process.go:81-85`), so it receives no message before the exit, and a command that
@@ -272,8 +272,10 @@ span through `in_handle_span`, also for the argv path of `exec_async`.
 failure to their caller, who passes offsets in (`RS-F`). The streamed `Run` still does not kill the
 process on a caller cancel. `exec_async` keeps its outer `timeout_s + 5` deadline: a suspend and
 wake that push the command past it still return `timed_out=True`, and only the argv path kills the
-process, with no timeout on the `kill()`. The resume makes `SandboxHandle.exec` survive a break, and
-the deadline still bounds it.
+process. That `kill()` waits through the same resume, so `exec_async` bounds it at 30 s: when the
+bound expires, it logs a warning and still returns `timed_out=True` (changed with #204, approved in
+its review). The resume makes `SandboxHandle.exec` survive a break, and the deadline still bounds
+it.
 
 ### Guest: bounded reads
 
