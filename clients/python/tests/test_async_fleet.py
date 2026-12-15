@@ -1323,7 +1323,10 @@ async def test_fl49_async_duck_driver_without_ttl_fails():
         finally:
             await f_bad.close_async()
 
-    # Hybrid driver: sync preflight() with async check_server_features_async() works in preflight_report.
+    # Hybrid driver: sync preflight() with async check_server_features_async() works in preflight_report
+    # and preflight(), including non-dict Mapping results such as MappingProxyType.
+    from types import MappingProxyType
+
     from ate_env_rl.types import PreflightCheck
 
     class _HybridDriver(MockBackendDriver):
@@ -1333,7 +1336,7 @@ async def test_fl49_async_duck_driver_without_ttl_fails():
 
         async def check_server_features_async(self, features, *, timeout_s=None):
             self.shared_calls += 1
-            return {f: PreflightCheck(f, "ok") for f in features}
+            return MappingProxyType({f: PreflightCheck(f, "ok") for f in features})
 
     hybrid = _HybridDriver()
     f_hybrid = AsyncSandboxFleet(
@@ -1345,6 +1348,8 @@ async def test_fl49_async_duck_driver_without_ttl_fails():
         assert rep_h.check("labels").status == "ok"
         assert rep_h.check("time_to_live").status == "ok"
         assert hybrid.shared_calls == 1
+        await f_hybrid.preflight()
+        assert hybrid.shared_calls == 2
     finally:
         await f_hybrid.close_async()
 
@@ -1764,6 +1769,53 @@ async def test_fl49_async_mixed_timeout_and_partial_cancellation_single_flight(
     finally:
         dl_release.set()
         await fleet_dl.close_async()
+
+    # Case E: custom sync-only driver raising raw TimeoutError (not wrapped in PreflightError)
+    # does not get misclassified as a local wait_for timeout for a longer waiter.
+    raw_seen_timeouts: list[float | None] = []
+    raw_entered = threading.Event()
+    raw_release = threading.Event()
+
+    class _SyncRawTimeoutDriver(MockBackendDriver):
+        def check_time_to_live(self, *, timeout_s: float | None = None) -> None:
+            raw_seen_timeouts.append(timeout_s)
+            if timeout_s is not None and timeout_s < 0.2:
+                raw_entered.set()
+                raw_release.wait(timeout=2.0)
+                raise TimeoutError("raw sync deadline")
+
+    fleet_raw = AsyncSandboxFleet(
+        FleetConfig(backend="mock", time_to_live_s=120.0),
+        driver=_SyncRawTimeoutDriver(),
+    )
+    try:
+        r_short = asyncio.create_task(
+            fleet_raw.acquire(Task(id="raw-1", image=POL_IMG), timeout_s=0.05)
+        )
+        await asyncio.to_thread(raw_entered.wait, 2.0)
+        assert raw_entered.is_set()
+        r_long = asyncio.create_task(
+            fleet_raw.acquire(Task(id="raw-2", image=POL_IMG), timeout_s=2.0)
+        )
+        await asyncio.sleep(0)
+        raw_release.set()
+        res_short, res_long = await asyncio.gather(r_short, r_long, return_exceptions=True)
+        assert isinstance(res_short, SandboxStartError)
+        assert "raw sync deadline" in str(res_short)
+        assert isinstance(res_short.__cause__, TimeoutError)
+        assert classify_fault(res_short, FAULT_PHASE_BEFORE_EPISODE) == (
+            FAULT_TIER_BEFORE_EPISODE,
+            FAULT_CAT_CREATE_TIMEOUT,
+        )
+        assert not isinstance(res_long, BaseException)
+        assert len(raw_seen_timeouts) == 2
+        assert raw_seen_timeouts[0] is not None and raw_seen_timeouts[0] <= 0.05
+        assert raw_seen_timeouts[1] is not None and 0 < raw_seen_timeouts[1] <= 2.0
+        await fleet_raw.release(res_long)
+    finally:
+        raw_release.set()
+        await fleet_raw.teardown()
+        await fleet_raw.close_async()
 
 
 async def test_fl49_async_acquire_expired_remaining_budget_raises_without_backend_acquire():

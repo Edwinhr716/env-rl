@@ -28,7 +28,7 @@ import logging
 import threading
 import time
 import weakref
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from typing import Any
 
 import grpc
@@ -360,7 +360,7 @@ class AsyncSandboxFleet:
                                     )
                                     details: list[str] = []
                                     for name in ("labels", "time_to_live"):
-                                        if not isinstance(results, dict) or name not in results:
+                                        if not isinstance(results, Mapping) or name not in results:
                                             details.append(
                                                 f"{type(self.backend).__name__}."
                                                 f"check_server_features omitted {name!r}"
@@ -437,7 +437,6 @@ class AsyncSandboxFleet:
                         if not task.done():
                             self._feature_check_inflight[loop] = inflight
                     inflight.waiters += 1
-                timed_out_locally = False
                 try:
                     if rem_timeout is not None:
                         try:
@@ -445,7 +444,12 @@ class AsyncSandboxFleet:
                                 asyncio.shield(inflight.task), timeout=rem_timeout
                             )
                         except asyncio.TimeoutError as e:
-                            timed_out_locally = True
+                            if (
+                                inflight.task.done()
+                                and not inflight.task.cancelled()
+                                and inflight.task.exception() is e
+                            ):
+                                raise
                             assert timeout_s is not None
                             msg = SandboxFleet._feature_timeout_message(
                                 check_labels_now, check_ttl_now, timeout_s
@@ -454,12 +458,20 @@ class AsyncSandboxFleet:
                     else:
                         await asyncio.shield(inflight.task)
                     return
-                except PreflightError as e:
+                except (
+                    PreflightError,
+                    TimeoutError,
+                    asyncio.TimeoutError,
+                    concurrent.futures.TimeoutError,
+                ) as e:
+                    is_timeout_err = isinstance(
+                        e, (TimeoutError, asyncio.TimeoutError, concurrent.futures.TimeoutError)
+                    )
+                    timeout_cause = e if is_timeout_err else e.__cause__
                     # If we joined a sync-thread check whose shorter sync_timeout_s expired
                     # before our own remaining budget, retry with our remaining budget.
                     if (
                         not created_by_me
-                        and not timed_out_locally
                         and inflight.sync_timeout_s is not None
                         and (
                             timeout_s is None
@@ -467,11 +479,14 @@ class AsyncSandboxFleet:
                         )
                         and inflight.task.done()
                         and not inflight.task.cancelled()
-                        and _is_timeout_cause(e.__cause__)
+                        and _is_timeout_cause(timeout_cause)
                     ):
                         continue
-                    if timeout_s is not None and _is_timeout_cause(e.__cause__):
-                        raise SandboxStartError(str(e)) from e.__cause__
+                    if timeout_s is not None and _is_timeout_cause(timeout_cause):
+                        msg = str(e) or SandboxFleet._feature_timeout_message(
+                            check_labels_now, check_ttl_now, timeout_s
+                        )
+                        raise SandboxStartError(msg) from timeout_cause
                     raise
                 finally:
                     with self._feature_check_lock:
