@@ -163,7 +163,9 @@ applied) select the base:
 ## What a trial looks like
 
 1. `start`: resolve the image, create the environment from the class template,
-   wait for the guest to answer, learn the image's user, create the working
+   wait for the guest to answer, probe once for the sandbox identity (`uid` and
+   guest boot ID, 10 s deadline outside `create_timeout_sec`; failures are
+   ignored), learn the image's user, create the working
    directory when the image lacks it, upload `environment/` for prebuilt-image
    tasks, and write `trial_dir/ate_env.json` (environment id, atespace,
    template, image digest, worker selector, session and context ids; never the token). A verifier that Harbor runs in a separate environment
@@ -399,6 +401,34 @@ override_error_policy:
 `FailedPreconditionError`, `InvalidArgumentError`) are also unknown names in Harbor 0.26; add
 them to `override_error_policy` as well if you want trials that fail during `start` left ungraded
 (with `should_retry: false` on non-retryable create errors).
+
+### Liveness checks (`lost`)
+
+Harbor has no built-in liveness hook. If a sandbox is deleted and recreated under the same ID or
+cold-boots on resume, subsequent commands can still succeed without raising an error.
+
+Call `await env.lost(timeout=10.0)` between steps and before grading to verify that the sandbox is
+still the same live instance:
+
+- `start` runs one best-effort liveness probe right after readiness succeeds (10 s deadline,
+  outside `create_timeout_sec`) so the underlying `Env` records the sandbox's `uid` and guest boot
+  ID. A failed probe during `start` does not fail `start`. The first later probe on the `Env` (such
+  as the first `lost()` call) records the identity instead.
+- `lost(timeout=10.0)` calls `lost_sandbox_error` on the underlying `Env` with `timeout` (seconds,
+  `timedelta`, or `None`) as the gRPC deadline. It returns a `SandboxLostError` with `reason`
+  (`"crashed"`, `"deleted"`, `"unreachable"`, `"replaced"`, or `"restarted"`) and `crash_reason`
+  (populated for `"crashed"`, empty otherwise) when the sandbox is lost.
+- It returns `None` when the sandbox is alive (including one suspended while started, without
+  waking it), when the probe fails transiently, or before `start` and after `stop` (with no RPC).
+- It raises `SandboxProtocolError` when the server answers `UNIMPLEMENTED` so an older
+  `ate-env-api` cannot silently disable liveness checks. Task cancellation
+  (`asyncio.CancelledError`) and invalid `timeout` values (`ValueError` or `TypeError`) also
+  propagate.
+
+The provider's raised error classes (`SandboxStartError`, `SandboxUnavailableError`,
+`SandboxProtocolError`, `CommandStartError`) and the Harbor 0.26 `override_error_policy` names
+above stay unchanged. The provider never raises `SandboxLostError`: `lost()` returns it so
+harnesses can inspect `reason` and `crash_reason` directly.
 
 ## Limits
 
