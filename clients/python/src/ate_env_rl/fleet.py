@@ -780,7 +780,16 @@ class SandboxFleet:
         ):
             try:
                 res = self.backend.check_server_features(("labels", "time_to_live"))
-                return [res["labels"], res["time_to_live"]]
+                return [
+                    res[name]
+                    if name in res
+                    else PreflightCheck(
+                        name,
+                        "failed",
+                        f"{type(self.backend).__name__}.check_server_features omitted {name!r}",
+                    )
+                    for name in ("labels", "time_to_live")
+                ]
             except Exception as e:  # noqa: BLE001 - reported, not raised unless strict=True
                 detail = f"{type(e).__name__}: {e}"
                 return [

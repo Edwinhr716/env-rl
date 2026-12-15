@@ -1383,8 +1383,9 @@ def test_fl63_shared_server_info_checks_ttl_and_labels() -> None:
         finally:
             f.close()
 
-    # 5. Custom driver whose check_server_features omits a requested key fails cleanly instead
-    # of raising KeyError in preflight_report() or passing silently in preflight()/acquire().
+    # 5. Custom driver whose check_server_features omits a requested key fails only that key in
+    # preflight_report() and raises PreflightError in preflight()/acquire(); an empty detail
+    # falls back to "<feature> check failed (<status>)".
     class _PartialFeaturesDriver(MockBackendDriver):
         def check_server_features(self, features: Any) -> dict[str, PreflightCheck]:
             return {"labels": PreflightCheck("labels", "ok")}
@@ -1402,9 +1403,9 @@ def test_fl63_shared_server_info_checks_ttl_and_labels() -> None:
         rep = partial_fleet.preflight_report()
         lbl_chk = rep.check("labels")
         ttl_chk = rep.check("time_to_live")
-        assert lbl_chk is not None and lbl_chk.status == "failed"
+        assert lbl_chk is not None and lbl_chk.status == "ok"
         assert ttl_chk is not None and ttl_chk.status == "failed"
-        assert "KeyError" in ttl_chk.detail
+        assert "omitted 'time_to_live'" in ttl_chk.detail
         with pytest.raises(PreflightError, match="omitted 'time_to_live'"):
             partial_fleet.preflight()
         with pytest.raises(PreflightError, match="omitted 'time_to_live'"):
@@ -1412,7 +1413,29 @@ def test_fl63_shared_server_info_checks_ttl_and_labels() -> None:
     finally:
         partial_fleet.close()
 
-    # 5. Connectivity failure skips both checks with 0 GetServerInfo calls.
+    class _EmptyDetailFeaturesDriver(MockBackendDriver):
+        def check_server_features(self, features: Any) -> dict[str, PreflightCheck]:
+            return {
+                "labels": PreflightCheck("labels", "failed", ""),
+                "time_to_live": PreflightCheck("time_to_live", "ok"),
+            }
+
+    empty_detail_fleet = SandboxFleet(
+        FleetConfig(
+            backend="mock",
+            time_to_live_s=120.0,
+            label_environments=True,
+            preflight=False,
+        ),
+        driver=_EmptyDetailFeaturesDriver(),
+    )
+    try:
+        with pytest.raises(PreflightError, match=r"labels check failed \(failed\)"):
+            empty_detail_fleet.preflight()
+    finally:
+        empty_detail_fleet.close()
+
+    # 6. Connectivity failure skips both checks with 0 GetServerInfo calls.
     c_conn = _FakeTtlClient(environment_store=True)
     c_conn.preflight_fail = True
     f_conn = SandboxFleet(
