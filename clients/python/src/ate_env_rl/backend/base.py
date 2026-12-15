@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import inspect
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -25,6 +26,17 @@ from ..types import EgressPolicy, EnvironmentSpec, RawSandboxInstance, TeardownR
 # many runs the least recently reaped is dropped. A fleet verifies right after
 # its reap, so the run it reads is the newest.
 REAP_TARGET_RUNS = 64
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    """True when callable ``fn`` accepts keyword argument ``name`` or ``**kwargs``."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return name in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
 
 
 def record_reap_targets(store: dict[str, list[str]], run_id: str, targets: Sequence[str]) -> None:
@@ -68,6 +80,14 @@ class BackendDriver(ABC):
         obs = self.observer
         if obs is not None:
             getattr(obs, event)(self.backend_name, *args)
+
+    def check_time_to_live(self) -> None:
+        """Verify that the backend and server support environment TTL."""
+        raise NotImplementedError(f"{type(self).__name__} does not support time_to_live_s")
+
+    def configure_time_to_live(self, time_to_live_s: float) -> None:
+        """Enable TTL creation and background renewal on this driver."""
+        raise NotImplementedError(f"{type(self).__name__} does not support time_to_live_s")
 
     def preflight_images(self, images: Sequence[str], **kwargs: Any) -> Any:
         """Put the images on the nodes their environments can land on before
