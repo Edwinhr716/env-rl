@@ -619,6 +619,21 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- `integrations/uni-agent`: `AteEnvSandbox.is_alive()` now probes via
+  `Env.is_alive(timeout=10.0)` instead of reading actor status alone, detecting
+  a dead guest behind a `RUNNING` actor and a replaced or restarted sandbox
+  without waking a suspended environment (falling back to status read with a
+  10 s deadline on `Unimplemented`). `AteEnvSandbox.start()` probes once after
+  its readiness probe succeeds to record sandbox identity (`uid` and guest boot
+  ID). On post-start `exec`, `AteEnvShell.run`, `read_file`, `write_file`,
+  `upload_file`, and `download_file` calls, `SandboxUnavailableError` (after
+  retries) and a lost-process `CommandStartError` on an output stream probe once
+  with `lost_sandbox_error` and raise `SandboxLostError` when the sandbox is
+  confirmed lost, and a crashed environment (`ate-env-start-failure: crashed`)
+  now raises `SandboxLostError(reason="crashed")` with `crash_reason` from one
+  probe instead of `SandboxStartError`. `start()` keeps `SandboxStartError` and
+  sends no lost-sandbox probe (`docs/plans/uni-agent/acceptance-criteria.md`,
+  UA-7 to UA-11, Ref #140).
 - OpenHands (`integrations/openhands`, breaking for callers catching
   `RuntimeError` from health waits or expecting failed results on a dead
   sandbox): `AteEnvWorkspace` now classifies lost sandboxes on its shared HTTP
