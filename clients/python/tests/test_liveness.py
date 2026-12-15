@@ -249,6 +249,31 @@ async def test_ae29_is_alive_identity(fake_stack):
     assert server.env_uids[key] != saved_uid
     assert await env.is_alive() is False
 
+    # Replacement after SUSPENDED: initial SUSPENDED probe records uid only
+    # (empty guest_boot_id); a RUNNING probe on a replacement sandbox returns
+    # False and must NOT record the replacement's guest_boot_id.
+    env_susp = await client.create("ident-repl-after-suspend")
+    susp_key = ("ate-env", "ident-repl-after-suspend")
+    orig_susp_uid = server.env_uids[susp_key]
+    orig_susp_boot = server.guest_boot_ids[susp_key]
+    server.environments[susp_key].status = env_pb2.ENVIRONMENT_STATUS_SUSPENDED
+    assert await env_susp.is_alive() is True
+
+    await client.delete("ident-repl-after-suspend")
+    await client.create("ident-repl-after-suspend")
+    repl_boot = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    server.guest_boot_ids[susp_key] = repl_boot
+    assert server.env_uids[susp_key] != orig_susp_uid
+    assert await env_susp.is_alive() is False
+
+    # Original uid with orig_susp_boot still succeeds (repl_boot was not recorded),
+    # and now records orig_susp_boot so repl_boot mismatches afterward.
+    server.env_uids[susp_key] = orig_susp_uid
+    server.guest_boot_ids[susp_key] = orig_susp_boot
+    assert await env_susp.is_alive() is True
+    server.guest_boot_ids[susp_key] = repl_boot
+    assert await env_susp.is_alive() is False
+
 
 async def test_ae29_probe_records_identity(fake_stack):
     """AE-29: Env.probe records the first non-empty uid and guest_boot_id for subsequent is_alive."""

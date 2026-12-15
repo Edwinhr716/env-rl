@@ -198,18 +198,22 @@ func TestAE26ProbeUnreachableAfterBudget(t *testing.T) {
 			t.Errorf("custom budget: elapsed = %s, guest = %v; want 1s, UNREACHABLE", elapsed, resp.GetGuest())
 		}
 
-		// Zero Server.ProbeRunningBudget falls back to DefaultProbeRunningBudget.
-		guest.calls = 0
-		guest.deadlines = nil
-		srv.ProbeRunningBudget = 0
-		start = time.Now()
-		resp, err = srv.ProbeEnvironment(context.Background(), &ateenvv1alpha.ProbeEnvironmentRequest{Id: "dead-guest"})
-		elapsed = time.Since(start)
-		if err != nil {
-			t.Fatalf("ProbeEnvironment(0): %v", err)
-		}
-		if elapsed != DefaultProbeRunningBudget || resp.GetGuest() != ateenvv1alpha.GuestProbe_GUEST_PROBE_UNREACHABLE {
-			t.Errorf("zero budget fallback: elapsed = %s, guest = %v; want %s, UNREACHABLE", elapsed, resp.GetGuest(), DefaultProbeRunningBudget)
+		// Zero or negative Server.ProbeRunningBudget falls back to DefaultProbeRunningBudget
+		// and returns an empty guest_boot_id when unreachable (AE-26).
+		for _, badBudget := range []time.Duration{0, -1 * time.Second} {
+			guest.calls = 0
+			guest.deadlines = nil
+			srv.ProbeRunningBudget = badBudget
+			start = time.Now()
+			resp, err = srv.ProbeEnvironment(context.Background(), &ateenvv1alpha.ProbeEnvironmentRequest{Id: "dead-guest"})
+			elapsed = time.Since(start)
+			if err != nil {
+				t.Fatalf("ProbeEnvironment(%s): %v", badBudget, err)
+			}
+			if elapsed != DefaultProbeRunningBudget || resp.GetGuest() != ateenvv1alpha.GuestProbe_GUEST_PROBE_UNREACHABLE || resp.GetGuestBootId() != "" {
+				t.Errorf("budget %s fallback: elapsed = %s, guest = %v, boot_id = %q; want %s, UNREACHABLE, empty",
+					badBudget, elapsed, resp.GetGuest(), resp.GetGuestBootId(), DefaultProbeRunningBudget)
+			}
 		}
 	})
 }

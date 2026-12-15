@@ -292,6 +292,30 @@ func TestAE29IsAlive(t *testing.T) {
 		t.Fatalf("IsAlive with original uid = (%v, %v), want (true, nil)", alive, err)
 	}
 
+	// Replacement after SUSPENDED (AE-29): initial SUSPENDED probe records uid
+	// only (empty guest_boot_id). A subsequent RUNNING probe from a replaced
+	// sandbox with a different uid returns false and does not record the
+	// replacement's guest_boot_id.
+	eReplAfterSuspend := client.Env("ate-env", "ident-repl-after-suspend")
+	set(&ateenvv1alpha.ProbeEnvironmentResponse{Status: ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_SUSPENDED, Guest: ateenvv1alpha.GuestProbe_GUEST_PROBE_NOT_PROBED, Uid: "orig-uid", GuestBootId: ""}, nil)
+	if alive, err := eReplAfterSuspend.IsAlive(ctx); err != nil || !alive {
+		t.Fatalf("IsAlive(initial suspended) = (%v, %v), want (true, nil)", alive, err)
+	}
+	set(&ateenvv1alpha.ProbeEnvironmentResponse{Status: ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING, Guest: ateenvv1alpha.GuestProbe_GUEST_PROBE_REACHABLE, Uid: "repl-uid", GuestBootId: "repl-boot"}, nil)
+	if alive, err := eReplAfterSuspend.IsAlive(ctx); err != nil || alive {
+		t.Fatalf("IsAlive(replaced after suspended) = (%v, %v), want (false, nil)", alive, err)
+	}
+	// Original uid with its own boot ID still records orig-boot (proving repl-boot was not kept).
+	set(&ateenvv1alpha.ProbeEnvironmentResponse{Status: ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING, Guest: ateenvv1alpha.GuestProbe_GUEST_PROBE_REACHABLE, Uid: "orig-uid", GuestBootId: "orig-boot"}, nil)
+	if alive, err := eReplAfterSuspend.IsAlive(ctx); err != nil || !alive {
+		t.Fatalf("IsAlive(original uid after ignored repl-boot) = (%v, %v), want (true, nil)", alive, err)
+	}
+	// Now orig-boot is kept, so repl-boot under orig-uid mismatches.
+	set(&ateenvv1alpha.ProbeEnvironmentResponse{Status: ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING, Guest: ateenvv1alpha.GuestProbe_GUEST_PROBE_REACHABLE, Uid: "orig-uid", GuestBootId: "repl-boot"}, nil)
+	if alive, err := eReplAfterSuspend.IsAlive(ctx); err != nil || alive {
+		t.Fatalf("IsAlive(mismatched boot after orig-boot recorded) = (%v, %v), want (false, nil)", alive, err)
+	}
+
 	// End-to-end against real stack: delete+recreate changes UID, new guest changes boot ID.
 	f := newFixture(t)
 	eLive := f.create(t, "e2e-live")
