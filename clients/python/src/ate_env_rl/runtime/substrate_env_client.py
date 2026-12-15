@@ -41,7 +41,9 @@ from ..errors import (
     _is_environment_not_found,
     _rpc_infra_error,
 )
+from ..follow import follow_output
 from ..loop_runner import LoopRunner
+from ..telemetry.trace_recorder import handle_exec_span
 from ..types import (
     EgressHostCheck,
     EgressPolicy,
@@ -53,11 +55,17 @@ from .base import RuntimeGuestHook
 
 logger = logging.getLogger("ate_env_rl.runtime.substrate_env_client")
 
+# How long exec_async waits for the kill it sends once its outer deadline
+# fired, resumes of the kill's wait included, so it cannot run far past it.
+_DEADLINE_KILL_BOUND_S = 30.0
+
 
 def guest_infra_error(e: Exception, env_id: str) -> InfrastructureError:
     """The InfrastructureError exec_async raises for e, a failed guest call.
 
-    A start failure keeps its own error. NOT_FOUND for the environment or
+    A start failure keeps its own error, and so does any other
+    InfrastructureError, such as the retryable ProcessLostError of a process
+    the guest no longer has. NOT_FOUND for the environment or
     its actor is retryable on a fresh sandbox, as are UNAVAILABLE,
     DEADLINE_EXCEEDED, INTERNAL and ABORTED; the rest (INVALID_ARGUMENT,
     PERMISSION_DENIED, FAILED_PRECONDITION, another NOT_FOUND,
@@ -209,23 +217,14 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
                             argv, cwd=cwd, env=env, timeout=timeout_s
                         )
                         active_proc = proc
-                        stdout = bytearray()
-                        stderr = bytearray()
-                        exit_info = None
-                        async for out in proc.output(follow=True):
-                            if out.stdout is not None:
-                                stdout.extend(out.stdout)
-                            elif out.stderr is not None:
-                                stderr.extend(out.stderr)
-                            elif out.exit is not None:
-                                exit_info = out.exit
-                        if exit_info is None:
-                            raise RuntimeError("ate_env_rl: output stream ended before process exited")
+                        # Resumes a broken stream as Env.shell() does.
+                        out = await follow_output(proc, offset=0, span=handle_exec_span.get())
+                        assert out.exit is not None
                         return ShellResult(
-                            stdout=stdout.decode("utf-8", errors="replace"),
-                            stderr=stderr.decode("utf-8", errors="replace"),
-                            exit_code=exit_info.exit_code,
-                            timed_out=exit_info.timed_out,
+                            stdout=out.stdout.decode("utf-8", errors="replace"),
+                            stderr=out.stderr.decode("utf-8", errors="replace"),
+                            exit_code=out.exit.exit_code,
+                            timed_out=out.exit.timed_out,
                         )
 
                     if hasattr(asyncio, "timeout"):
@@ -247,7 +246,15 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
             except (builtins.TimeoutError, asyncio.TimeoutError):
                 if active_proc is not None:
                     try:
-                        await active_proc.kill()
+                        await asyncio.wait_for(active_proc.kill(), _DEADLINE_KILL_BOUND_S)
+                    except (builtins.TimeoutError, asyncio.TimeoutError):
+                        logger.warning(
+                            "environment %s: gave up waiting for the kill of process %s "
+                            "after %gs past the exec deadline",
+                            self.env_id,
+                            active_proc.id,
+                            _DEADLINE_KILL_BOUND_S,
+                        )
                     except Exception:
                         pass
                 duration = time.monotonic() - t0

@@ -7,6 +7,20 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `swebench-loader convert-trace` and trajectory replayability improvements
+  ([docs/plans/swebench-loader/acceptance-criteria.md](docs/plans/swebench-loader/acceptance-criteria.md),
+  `SL-24` to `SL-28`, #170): preserve POSIX `argv` quoting (including
+  single-element paths with spaces and empty args) and escape literal `{{`
+  braces for `text/template` rendering; support `Step.Read` (`read: {path}`)
+  over `FileReader` on Substrate backends (refused up front on
+  `-backend agent-sandbox` and `render-plan`); add opt-in `-safe-replay-writes`
+  (cleaning paths before `/tmp/` checks, preserving compound `/r2e_tests`
+  commands with warnings, and reporting stats to stderr and
+  `convert-stats.json`) and `-pace-start-to-start` (also available on
+  `run -convert-trace`, refused by `render-plan`); and accept multi-shard
+  inputs via repeatable `-in`, positional arguments, directories, or globs
+  (checking literal paths first, deduplicating by cleaned absolute path, naming
+  files on schema errors, and rejecting duplicate events across shards).
 - `clients/python`: `ate-env-fleet` CLI (`reap`, `reap-orphans`, `verify`,
   `check`, `runs`, with `--deadline-s` and `SIGINT`/`SIGTERM` exits `130`/`143`
   with verify guidance) plus server setup and reap/verify documentation for
@@ -33,6 +47,33 @@ user needs to know across them.
   `fault_phase_scope`, `current_fault_phase`, and `ate_env_rl.telemetry.tracing`
   exports `set_fault_attributes` (docs/plans/telemetry/acceptance-criteria.md,
   AC-25, AC-27, #141, #181).
+- Python client: `Env.shell()`, `Process.wait()` (and `Process.kill()`
+  through it) and the argv path of `SubstrateEnvClientRuntime.exec_async`
+  (so `SandboxHandle.exec` with a list) reopen a broken
+  `StreamProcessOutput` from the bytes received per stream, as the Go
+  client does: the same retried codes, budget of 11 attempts in a row
+  without a message, 50 ms to 2 s jittered backoff and 4-minute window that
+  ends a stream only once its response headers arrived. Until `ate-env-api`
+  sends response headers on open, a silent command or `wait()` has no
+  window and fails after 11 route timeouts (55 minutes by default). A
+  `SandboxStartError` and a closed client are not retried,
+  `asyncio.CancelledError` always propagates, `exec_async` keeps its outer
+  `timeout_s + 5` deadline, and `StartProcess` is still sent once. The
+  `kill()` that `exec_async` sends when that deadline fires now waits at
+  most 30 s, resumes included, then logs a warning and still returns
+  `timed_out=True`. A reopen wakes a suspended environment, so a call without a
+  deadline can wait up to 11 wake budgets. A guest `NOT_FOUND` for the
+  process raises the new `ProcessLostError`, a retryable
+  `InfrastructureError` and `NotFoundError`, where `shell()` and `wait()`
+  raised `NotFoundError` and `SandboxHandle.exec` the non-retryable
+  `CommandStartError`. `classify_fault` thus puts a lost process during an
+  episode in `tier3_during_episode`, `other` (an infrastructure fault in
+  `ate_env.fault.tier` and the fault counters) where it was
+  `tier2_policy`, `nonzero_exit`. A client closed during the call now raises its
+  `CANCELLED` `RpcError` where it raised `asyncio.CancelledError`. The
+  `shell` span, or the handle's `exec` span, adds `ate_env.output_resumes`.
+  `Process.output()` is unchanged (RS-18 to RS-27, RS-29, RS-38, RS-40 to
+  RS-42, RS-45, Ref #44).
 - Go client: `Env.Run` (streamed, and the output read of `ShellRequest.Poll`)
   and `Process.Wait` (and `Process.Kill` through it) reopen a broken
   `StreamProcessOutput` from the bytes received per stream, so the router's
@@ -548,6 +589,25 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- OpenHands (`integrations/openhands`, breaking for callers catching
+  `RuntimeError` from health waits or expecting failed results on a dead
+  sandbox): `AteEnvWorkspace` now classifies lost sandboxes on its shared HTTP
+  client and in `_wait_for_health`, raising
+  `SandboxStartError(reason="crashed")` on `410`, `X-Env-State: CRASHED`, or
+  control-plane `CRASHED`, and `SandboxUnavailableError` (`retryable=True`) on
+  `X-Env-State: DELETING`, control-plane `DELETING`/`NotFound`, or peer
+  transport drops (`httpx.NetworkError`, `httpx.RemoteProtocolError`,
+  excluding fatal TLS errors). Ambiguous `text/plain` `404`/`502`/`503`/`504`
+  and empty-body `500` responses confirm control-plane state within
+  `STATE_READ_TIMEOUT` (5 s), sharing one in-flight read and throttling for
+  `STATE_CHECK_INTERVAL` (5 s) after a non-final read, RPC error, or
+  full-budget timeout (a caller-shortened timeout below `STATE_READ_TIMEOUT`
+  does not arm the throttle, and a concurrent waiter with a larger budget
+  retries once within its remaining time). Workspace
+  catch-all methods propagate these errors, `RemoteConversation.run()`
+  attaches them as `ConversationRunError.__cause__`, in-guest failures and
+  timeouts stay `CommandResult` values, and `release_runtime()` suppresses
+  lost-sandbox errors (`docs/plans/openhands`, `OH-15` to `OH-21`, #139, #198).
 - `ate-env manifest` (breaking for clients): `--api-tls` defaults to
   `podcert`, so `ate-env-api` serves TLS with a servicedns certificate for
   `ate-env-api.<namespace>.svc` only. To upgrade, point clients at
