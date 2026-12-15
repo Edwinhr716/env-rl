@@ -21,7 +21,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from ..config import FLEET_OWNER_LABEL, FLEET_RUN_ID_LABEL, validate_time_to_live_s
-from ..errors import SandboxStartError
+from ..errors import PreflightError, SandboxStartError
 from ..telemetry import metrics
 from ..telemetry.trace_recorder import current_slot_wait_s, is_measure_mode
 from ..types import (
@@ -82,7 +82,22 @@ class MockBackendDriver(BackendDriver):
         return None
 
     def configure_time_to_live(self, time_to_live_s: float) -> None:
-        self._time_to_live_s = validate_time_to_live_s(time_to_live_s, allow_none=False)
+        validated = validate_time_to_live_s(time_to_live_s, allow_none=False)
+        if self._time_to_live_s == validated:
+            return
+        if self.instances or any(v > 0 for v in self.warm_pools.values()):
+            if self._time_to_live_s is None:
+                raise PreflightError(
+                    "Cannot enable time_to_live on a MockBackendDriver that already "
+                    "owns environments created without a TTL; configure time_to_live_s before "
+                    "creating or warming environments, or use a dedicated driver."
+                )
+            raise PreflightError(
+                f"Cannot change time_to_live_s from {self._time_to_live_s:g}s to {validated:g}s "
+                "on a MockBackendDriver that already owns live or pooled environments; "
+                "use a dedicated driver per TTL."
+            )
+        self._time_to_live_s = validated
 
     def preflight_checks(self, images: Sequence[str]) -> list[PreflightCheck]:
         """The mock serves every image and has room: each check is ok."""

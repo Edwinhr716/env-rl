@@ -40,7 +40,7 @@ import pytest
 import ate_env_rl.backend._ttl as _ttl_mod
 from ate_env_rl import FleetConfig, ObservabilityConfig, SandboxFleet, Task
 from ate_env_rl._gen.ateenv.v1alpha import env_pb2, env_pb2_grpc
-from ate_env_rl.backend.base import BackendDriver
+from ate_env_rl.backend.base import BackendDriver, _accepts_kwarg
 from ate_env_rl.backend.mock import MockBackendDriver
 from ate_env_rl.backend.substrate import (
     RENEWAL_CALL_TIMEOUT_S,
@@ -80,6 +80,7 @@ from ate_env_rl.types import (
     FleetPlan,
     HttpsRule,
     PlacementDomain,
+    PreflightCheck,
     RawSandboxInstance,
     ServerInfo,
     Template,
@@ -1069,6 +1070,49 @@ def test_fl39_concurrent_acquire_timeout_bounds_lock_wait_and_remaining_budget(
         t_w1.join(timeout=2.0)
         fleet_rec.close()
 
+    # Part D: when check_labels consumes the acquire budget before check_time_to_live runs,
+    # _remaining_budget raises SandboxStartError caused by TimeoutError without calling check_time_to_live.
+    class _SlowLabelsDriver(MockBackendDriver):
+        def __init__(self) -> None:
+            super().__init__()
+            self.ttl_checks = 0
+            self.acquire_calls = 0
+
+        def check_labels(self) -> None:
+            time.sleep(0.06)
+
+        def check_time_to_live(self) -> None:
+            self.ttl_checks += 1
+
+        def acquire(self, *args: Any, **kwargs: Any) -> RawSandboxInstance:
+            self.acquire_calls += 1
+            return super().acquire(*args, **kwargs)
+
+    slow_lbl_drv = _SlowLabelsDriver()
+    fleet_slow_lbl = SandboxFleet(
+        FleetConfig(
+            backend="mock",
+            time_to_live_s=120.0,
+            label_environments=True,
+            preflight=False,
+        ),
+        driver=slow_lbl_drv,
+    )
+    try:
+        with pytest.raises(
+            SandboxStartError, match="Timed out checking environment TTL"
+        ) as rem_err:
+            fleet_slow_lbl.acquire(Task(id="t-rem", image=IMG), timeout_s=0.03)
+        assert isinstance(rem_err.value.__cause__, TimeoutError)
+        assert classify_fault(rem_err.value, FAULT_PHASE_BEFORE_EPISODE) == (
+            FAULT_TIER_BEFORE_EPISODE,
+            FAULT_CAT_CREATE_TIMEOUT,
+        )
+        assert slow_lbl_drv.ttl_checks == 0
+        assert slow_lbl_drv.acquire_calls == 0
+    finally:
+        fleet_slow_lbl.close()
+
 
 def test_fl39_fleet_acquire_timeout_bounds_ttl_check(
     monkeypatch: pytest.MonkeyPatch,
@@ -1107,6 +1151,66 @@ def test_fl39_fleet_acquire_timeout_bounds_ttl_check(
             assert client.created == []
         finally:
             fleet.close()
+
+
+def test_fl39_acquire_server_info_deadline_exceeded_maps_to_create_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FL-39: GetServerInfo RpcError(DEADLINE_EXCEEDED) during acquire maps to create_timeout."""
+    for label_envs in (False, True):
+        client = _FakeTtlClient(environment_store=True)
+
+        async def _deadline_server_info(*_args: Any, **_kwargs: Any) -> ServerInfo:
+            raise RpcError("Deadline Exceeded", code=grpc.StatusCode.DEADLINE_EXCEEDED)
+
+        monkeypatch.setattr(client, "server_info", _deadline_server_info)
+        driver = SubstrateBackendDriver(client=client)
+        fleet = SandboxFleet(
+            FleetConfig(
+                backend="substrate",
+                time_to_live_s=120.0,
+                label_environments=label_envs,
+                preflight=False,
+            ),
+            driver=driver,
+        )
+        try:
+            with pytest.raises(SandboxStartError) as err:
+                fleet.acquire(Task(id="t-dl", image=IMG), timeout_s=0.05)
+            assert isinstance(err.value.__cause__, RpcError)
+            assert err.value.__cause__.code == grpc.StatusCode.DEADLINE_EXCEEDED
+            assert classify_fault(err.value, FAULT_PHASE_BEFORE_EPISODE) == (
+                FAULT_TIER_BEFORE_EPISODE,
+                FAULT_CAT_CREATE_TIMEOUT,
+            )
+            assert client.created == []
+
+            # preflight() without acquire timeout_s still raises PreflightError.
+            with pytest.raises(PreflightError) as pre_err:
+                fleet.preflight()
+            assert isinstance(pre_err.value.__cause__, RpcError)
+            assert pre_err.value.__cause__.code == grpc.StatusCode.DEADLINE_EXCEEDED
+        finally:
+            fleet.close()
+
+    # Non-deadline RpcError still raises PreflightError during acquire.
+    client_unavail = _FakeTtlClient(environment_store=True)
+
+    async def _unavail_server_info(*_args: Any, **_kwargs: Any) -> ServerInfo:
+        raise RpcError("Unavailable", code=grpc.StatusCode.UNAVAILABLE)
+
+    monkeypatch.setattr(client_unavail, "server_info", _unavail_server_info)
+    fleet_unavail = SandboxFleet(
+        FleetConfig(backend="substrate", time_to_live_s=120.0, preflight=False),
+        driver=SubstrateBackendDriver(client=client_unavail),
+    )
+    try:
+        with pytest.raises(PreflightError) as unavail_err:
+            fleet_unavail.acquire(Task(id="t-unavail", image=IMG), timeout_s=0.5)
+        assert isinstance(unavail_err.value.__cause__, RpcError)
+        assert unavail_err.value.__cause__.code == grpc.StatusCode.UNAVAILABLE
+    finally:
+        fleet_unavail.close()
 
 
 async def test_fl39_lazy_ttl_check_obeys_acquire_timeout(
@@ -1267,12 +1371,46 @@ def test_fl63_shared_server_info_checks_ttl_and_labels() -> None:
                     assert "time_to_live" in str(err.value)
                 # Lazy acquire also fails in one RPC without creating anything.
                 before = c.server_info_calls
-                with pytest.raises(PreflightError):
+                with pytest.raises(PreflightError) as acq_err:
                     f.acquire(Task(id="t-fail", image=IMG))
                 assert c.server_info_calls == before + 1
                 assert c.created == []
+                if not unimpl:
+                    if exp_labels == "failed":
+                        assert "environment labels" in str(acq_err.value)
+                    if exp_ttl == "failed":
+                        assert "environment TTL" in str(acq_err.value)
         finally:
             f.close()
+
+    # 5. Custom driver whose check_server_features omits a requested key fails cleanly instead
+    # of raising KeyError in preflight_report() or passing silently in preflight()/acquire().
+    class _PartialFeaturesDriver(MockBackendDriver):
+        def check_server_features(self, features: Any) -> dict[str, PreflightCheck]:
+            return {"labels": PreflightCheck("labels", "ok")}
+
+    partial_fleet = SandboxFleet(
+        FleetConfig(
+            backend="mock",
+            time_to_live_s=120.0,
+            label_environments=True,
+            preflight=False,
+        ),
+        driver=_PartialFeaturesDriver(),
+    )
+    try:
+        rep = partial_fleet.preflight_report()
+        lbl_chk = rep.check("labels")
+        ttl_chk = rep.check("time_to_live")
+        assert lbl_chk is not None and lbl_chk.status == "failed"
+        assert ttl_chk is not None and ttl_chk.status == "failed"
+        assert "KeyError" in ttl_chk.detail
+        with pytest.raises(PreflightError, match="omitted 'time_to_live'"):
+            partial_fleet.preflight()
+        with pytest.raises(PreflightError, match="omitted 'time_to_live'"):
+            partial_fleet.acquire(Task(id="t-partial", image=IMG))
+    finally:
+        partial_fleet.close()
 
     # 5. Connectivity failure skips both checks with 0 GetServerInfo calls.
     c_conn = _FakeTtlClient(environment_store=True)
@@ -1475,6 +1613,48 @@ def test_fl40_driver_validates_and_configure_overrides_init() -> None:
         assert client_warm.server_info_calls == 1
         assert client_warm.created[0]["time_to_live"] == 120.0
 
+    # _accepts_kwarg ignores positional-only and var-positional parameters unless **kwargs exists.
+    def _pos_only(timeout_s: float, /) -> None:
+        pass
+
+    def _pos_only_with_kwargs(timeout_s: float, /, **kwargs: Any) -> None:
+        pass
+
+    def _var_pos(*timeout_s: Any) -> None:
+        pass
+
+    def _kw_only(*, timeout_s: float | None = None) -> None:
+        pass
+
+    def _pos_or_kw(timeout_s: float | None = None) -> None:
+        pass
+
+    assert _accepts_kwarg(_pos_only, "timeout_s") is False
+    assert _accepts_kwarg(_var_pos, "timeout_s") is False
+    assert _accepts_kwarg(_pos_only_with_kwargs, "timeout_s") is True
+    assert _accepts_kwarg(_kw_only, "timeout_s") is True
+    assert _accepts_kwarg(_pos_or_kw, "timeout_s") is True
+
+    # MockBackendDriver.configure_time_to_live rejects enabling or changing TTL when live or
+    # warm-pooled environments exist, allows idempotent re-configuration, and succeeds once empty.
+    mock_drv = MockBackendDriver()
+    inst_m = mock_drv.acquire("default-template", "run-1")
+    with pytest.raises(PreflightError, match="without a TTL"):
+        mock_drv.configure_time_to_live(120.0)
+    mock_drv.release(inst_m.instance_id, recycle=False)
+    mock_drv.warm_pool("default-template", 1)
+    with pytest.raises(PreflightError, match="without a TTL"):
+        mock_drv.configure_time_to_live(120.0)
+    mock_drv.unwarm_pool("default-template")
+    mock_drv.configure_time_to_live(120.0)
+    inst_m2 = mock_drv.acquire("default-template", "run-2")
+    mock_drv.configure_time_to_live(120.0)  # idempotent same TTL succeeds
+    with pytest.raises(PreflightError, match="Cannot change time_to_live_s"):
+        mock_drv.configure_time_to_live(180.0)
+    mock_drv.release(inst_m2.instance_id, recycle=False)
+    mock_drv.configure_time_to_live(180.0)
+    assert mock_drv.time_to_live_s == 180.0
+
     # FleetConfig.time_to_live_s overrides driver-init time_to_live_s.
     with _ttl_fleet(ttl=180.0, driver_ttl=120.0) as (fleet3, drv3, client3, _clk):
         fleet3.preflight()
@@ -1673,6 +1853,17 @@ async def test_fl41_shared_driver_rejects_inflight_create_and_post_preflight_con
 async def test_fl41_renews_pooled_and_recycled_environments(wait_flag: bool) -> None:
     """FL-41: renews during warm suspend (wait=True & wait=False), idle pool, claim, and recycle."""
     async with _ttl_driver() as (driver, client, clock):
+        state_lock_checks: list[tuple[str, bool, bool]] = []
+        orig_set_state = driver._ttl.set_state_nowait
+
+        def _spy_set_state(
+            actor_id: str, state: Any, *, run_id: str | None = None
+        ) -> None:
+            in_pool = any(actor_id in ids for ids in driver._warm_paused_pool.values())
+            state_lock_checks.append((state, driver._lock.locked(), in_pool))
+            orig_set_state(actor_id, state, run_id=run_id)
+
+        driver._ttl.set_state_nowait = _spy_set_state  # type: ignore[method-assign]
         client.suspend_gate = asyncio.Event()
         client.suspend_entered = asyncio.Event()
         warm_task = asyncio.create_task(
@@ -1712,6 +1903,7 @@ async def test_fl41_renews_pooled_and_recycled_environments(wait_flag: bool) -> 
         client.suspend_gate.set()
         await rec_task
         assert driver._ttl._entries[aid].state == "pooled"
+        assert state_lock_checks == [("held", True, False), ("pooled", True, False)]
         before_repool = len(client.ttl_calls)
         clock.advance(30.0)
         await _wait_until(lambda: len(client.ttl_calls) > before_repool)

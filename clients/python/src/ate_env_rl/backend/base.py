@@ -34,9 +34,13 @@ def _accepts_kwarg(fn: Any, name: str) -> bool:
         sig = inspect.signature(fn)
     except (TypeError, ValueError):
         return False
-    return name in sig.parameters or any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    )
+    param = sig.parameters.get(name)
+    if param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
 
 
 def record_reap_targets(store: dict[str, list[str]], run_id: str, targets: Sequence[str]) -> None:

@@ -1555,6 +1555,13 @@ class SubstrateBackendDriver(BackendDriver):
                         self._own_for_any_reap(actor_id, instance)
                     else:
                         self._owned_actors[actor_id] = instance
+                    if not reaped_since and self._time_to_live_s is not None:
+                        owner_run = (
+                            None
+                            if (run_reaped or instance.run_id == WARM_POOL_RUN_ID)
+                            else instance.run_id
+                        )
+                        self._ttl.set_state_nowait(actor_id, "held", run_id=owner_run)
                 if reaped_since:
                     # A reap ran during get(). It deleted the actor if it
                     # matched it (the actor's run, or WARM_POOL_RUN_ID); one of
@@ -1577,13 +1584,6 @@ class SubstrateBackendDriver(BackendDriver):
                             actor_id, "after teardown", torn_down=True
                         )
                     continue
-                if self._time_to_live_s is not None:
-                    owner_run = (
-                        None
-                        if (run_reaped or instance.run_id == WARM_POOL_RUN_ID)
-                        else instance.run_id
-                    )
-                    self._ttl.set_state_nowait(actor_id, "held", run_id=owner_run)
                 wire_dur = time.monotonic() - claim_start
                 metrics.observe("warm_claim", wire_dur)
                 metrics.observe_subphase("wire_claim", wire_dur, status="ok", source="warm_pool")
@@ -2747,11 +2747,11 @@ class SubstrateBackendDriver(BackendDriver):
                     with self._lock:
                         pooled = self._may_pool(teardowns)
                         if pooled:
+                            if self._time_to_live_s is not None:
+                                self._ttl.set_state_nowait(instance_id, "pooled")
                             self._warm_paused_pool.setdefault(pool_key, []).append(instance_id)
                             self._owned_actors[instance_id] = instance
                     if pooled:
-                        if self._time_to_live_s is not None:
-                            self._ttl.set_state_nowait(instance_id, "pooled")
                         self._observe("warm_add", 1)
                         logger.info("Recycled actor %s to paused warm pool", instance_id)
                         return

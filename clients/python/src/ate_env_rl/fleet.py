@@ -30,11 +30,13 @@ from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
+import grpc
+
 from .backend.base import BackendDriver, _accepts_kwarg
 from .backend.mock import MockBackendDriver
 from .backend.substrate import SubstrateBackendDriver
 from .config import ALLOWED_BACKENDS, FleetConfig, TracerConfig, ValidationError
-from .errors import PreflightError, SandboxStartError
+from .errors import PreflightError, RpcError, SandboxStartError
 from .faults import FAULT_PHASE_BEFORE_EPISODE
 from .handle import SandboxHandle
 from .observability import Observer, RunReport, repo_family
@@ -667,14 +669,20 @@ class SandboxFleet:
                         ("labels", "time_to_live"),
                         timeout_s=rem,
                     )
-                    failed = [
-                        results[name]
-                        for name in ("labels", "time_to_live")
-                        if name in results and results[name].status != "ok"
-                    ]
-                    if failed:
-                        details = list(dict.fromkeys(c.detail for c in failed))
-                        raise PreflightError("; ".join(details))
+                    details: list[str] = []
+                    for name in ("labels", "time_to_live"):
+                        if name not in results:
+                            details.append(
+                                f"{type(self.backend).__name__}.check_server_features "
+                                f"omitted {name!r}"
+                            )
+                        elif results[name].status != "ok":
+                            details.append(
+                                results[name].detail
+                                or f"{name} check failed ({results[name].status})"
+                            )
+                    if details:
+                        raise PreflightError("; ".join(dict.fromkeys(details)))
                 else:
                     if check_labels_now:
                         rem = _remaining_budget(True, False)
@@ -685,8 +693,15 @@ class SandboxFleet:
             except NotImplementedError as e:
                 raise PreflightError(str(e)) from e
             except PreflightError as e:
-                if timeout_s is not None and isinstance(
-                    e.__cause__, (TimeoutError, asyncio.TimeoutError, concurrent.futures.TimeoutError)
+                if timeout_s is not None and (
+                    isinstance(
+                        e.__cause__,
+                        (TimeoutError, asyncio.TimeoutError, concurrent.futures.TimeoutError),
+                    )
+                    or (
+                        isinstance(e.__cause__, RpcError)
+                        and e.__cause__.code == grpc.StatusCode.DEADLINE_EXCEEDED
+                    )
                 ):
                     raise SandboxStartError(str(e)) from e.__cause__
                 raise
@@ -765,13 +780,13 @@ class SandboxFleet:
         ):
             try:
                 res = self.backend.check_server_features(("labels", "time_to_live"))
+                return [res["labels"], res["time_to_live"]]
             except Exception as e:  # noqa: BLE001 - reported, not raised unless strict=True
                 detail = f"{type(e).__name__}: {e}"
                 return [
                     PreflightCheck("labels", "failed", detail),
                     PreflightCheck("time_to_live", "failed", detail),
                 ]
-            return [res["labels"], res["time_to_live"]]
         out: list[PreflightCheck] = []
         if need_labels:
             out.append(self._labels_preflight_check())
