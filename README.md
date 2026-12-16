@@ -1,4 +1,8 @@
-# Env-RL
+<p align="center">
+  <img src="./docs/images/env-rl-logo.png" alt="Env-RL logo" width="160">
+</p>
+
+<h1 align="center">Env-RL</h1>
 
 > [!WARNING]
 > This is an alpha API and is likely to change until v1.0 is released.
