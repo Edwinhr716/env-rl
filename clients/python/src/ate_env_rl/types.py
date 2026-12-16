@@ -195,7 +195,8 @@ class ProbeResult:
     outcome of the in-guest check (``NOT_PROBED`` unless ``status`` is
     ``RUNNING``). ``uid`` is the actor's control-plane UID, and
     ``guest_boot_id`` is the guest process's boot ID when reachable (``""``
-    otherwise or against an older guest).
+    otherwise, against an older guest, or when the server rejects an invalid,
+    non-UTF-8, oversized, or multi-value trailer).
     """
 
     status: EnvironmentStatus

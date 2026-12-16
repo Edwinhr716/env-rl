@@ -2750,8 +2750,9 @@ type ProbeEnvironmentResponse struct {
 	// environment is deleted and created again under the same ID.
 	Uid string `protobuf:"bytes,4,opt,name=uid,proto3" json:"uid,omitempty"`
 	// Random boot ID of the guest process (from the x-ate-env-guest-boot-id
-	// trailer) when guest is GUEST_PROBE_REACHABLE; empty otherwise or when
-	// talking to an older guest that sends none.
+	// trailer) when guest is GUEST_PROBE_REACHABLE; empty otherwise, when
+	// talking to an older guest that sends none, or when the server rejects an
+	// invalid, non-UTF-8, oversized, or multi-value trailer.
 	GuestBootId   string `protobuf:"bytes,5,opt,name=guest_boot_id,json=guestBootId,proto3" json:"guest_boot_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

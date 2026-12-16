@@ -139,7 +139,7 @@ async def lost_sandbox_error(
             reason="deleted",
             crash_reason="",
         )
-    except TimeoutError:
+    except (builtins.TimeoutError, asyncio.TimeoutError):
         return None
     except RpcError as e:
         if e.code in _TRANSIENT_PROBE_CODES:

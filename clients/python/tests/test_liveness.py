@@ -587,17 +587,19 @@ async def test_ae33_returns_none_when_alive_or_probe_fails(fake_stack):
         assert await lost_sandbox_error(env) is None
     server.probe_fail = None
 
-    # Local TimeoutError also returns None (AE-33).
+    # Local TimeoutError and asyncio.TimeoutError also return None (AE-33).
     orig_probe = env.probe
 
-    async def _raise_timeout(timeout=None):
-        raise TimeoutError("local probe timeout")
+    for exc in (TimeoutError("local probe timeout"), asyncio.TimeoutError("async probe timeout")):
 
-    env.probe = _raise_timeout  # type: ignore[method-assign]
-    try:
-        assert await lost_sandbox_error(env) is None
-    finally:
-        env.probe = orig_probe  # type: ignore[method-assign]
+        async def _raise_timeout(timeout=None, _exc=exc):
+            raise _exc
+
+        env.probe = _raise_timeout  # type: ignore[method-assign]
+        try:
+            assert await lost_sandbox_error(env) is None
+        finally:
+            env.probe = orig_probe  # type: ignore[method-assign]
 
 
 async def test_ae33_permanent_probe_error_is_raised(fake_stack):

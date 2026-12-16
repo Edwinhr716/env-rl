@@ -799,9 +799,11 @@ func TestAE32ProbeCallerDeadline(t *testing.T) {
 			ctrlWrap := &probeControlWrapper{}
 			ctrlWrap.onGet = func(getCtx context.Context, call int, req *ateapipb.GetActorRequest) (*ateapipb.Actor, error, bool) {
 				if call == 2 {
-					// Cancel caller context while reread succeeds with RUNNING before budget deadline.
+					// Fetch RUNNING actor cleanly while canceling caller context so the
+					// reread succeeds and hits callerContextErr(ctx) after the reread branch.
+					a, err := ctrlWrap.ControlClient.GetActor(context.WithoutCancel(getCtx), req)
 					cancel()
-					return nil, nil, false
+					return a, err, true
 				}
 				return nil, nil, false
 			}
@@ -831,12 +833,14 @@ func TestAE32ProbeCallerDeadline(t *testing.T) {
 			ctrlWrap := &probeControlWrapper{}
 			ctrlWrap.onGet = func(getCtx context.Context, call int, req *ateapipb.GetActorRequest) (*ateapipb.Actor, error, bool) {
 				if call == 2 {
-					// Advance to the exact budget deadline, cancel caller, and return RUNNING actor.
+					// Advance to the exact budget deadline, cancel caller, and still return
+					// the RUNNING actor so the reread succeeds and hits callerContextErr(ctx).
 					if dl, ok := getCtx.Deadline(); ok {
 						time.Sleep(time.Until(dl))
 					}
+					a, err := ctrlWrap.ControlClient.GetActor(context.WithoutCancel(getCtx), req)
 					cancel()
-					return nil, nil, false
+					return a, err, true
 				}
 				return nil, nil, false
 			}
