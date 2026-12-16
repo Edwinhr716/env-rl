@@ -66,44 +66,134 @@ class _TerminatedBySignal(Exception):
 
 
 def _run_async(coro: Coroutine[Any, Any, _T]) -> _T:
+    sigterm_received = False
+    sigint_received = False
     cancelled_by_sigterm = False
+    cancelled_by_sigint = False
+    cancel_requested = False
+    active_loop: asyncio.AbstractEventLoop | None = None
+    active_task: asyncio.Task[_T] | None = None
+
+    def _cancel_active() -> None:
+        nonlocal cancel_requested
+        if not cancel_requested and active_task is not None:
+            cancel_requested = True
+            active_task.cancel()
+
+    def _on_sigterm_loop() -> None:
+        nonlocal sigterm_received
+        sigterm_received = True
+        _cancel_active()
+
+    def _on_sigint_loop() -> None:
+        nonlocal sigint_received
+        sigint_received = True
+        _cancel_active()
+
+    def _on_sigterm_outer(_signum: int, _frame: Any) -> None:
+        nonlocal sigterm_received
+        sigterm_received = True
+        loop = active_loop
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(_cancel_active)
+            except RuntimeError:
+                pass
+
+    def _on_sigint_outer(_signum: int, _frame: Any) -> None:
+        nonlocal sigint_received
+        sigint_received = True
+        loop = active_loop
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(_cancel_active)
+            except RuntimeError:
+                pass
+
+    outer_installed: list[tuple[signal.Signals, Any, Any, Any]] = []
 
     async def _runner() -> _T | None:
-        nonlocal cancelled_by_sigterm
+        nonlocal active_loop, active_task, cancelled_by_sigterm, cancelled_by_sigint
         loop = asyncio.get_running_loop()
-        task = asyncio.ensure_future(coro)
-        sigterm_received = False
-        prev_sigterm = None
-        installed = False
-
-        def _on_sigterm() -> None:
-            nonlocal sigterm_received
-            sigterm_received = True
-            task.cancel()
-
-        if threading.current_thread() is threading.main_thread() and hasattr(signal, "SIGTERM"):
-            prev_sigterm = signal.getsignal(signal.SIGTERM)
-            try:
-                loop.add_signal_handler(signal.SIGTERM, _on_sigterm)
-                installed = True
-            except (NotImplementedError, RuntimeError):
-                installed = False
+        loop_installed: list[tuple[signal.Signals, Any]] = []
         try:
-            return await task
+            for signum, _prev, outer_handler, loop_handler in outer_installed:
+                try:
+                    loop.add_signal_handler(signum, loop_handler)
+                    loop_installed.append((signum, outer_handler))
+                except (NotImplementedError, RuntimeError, ValueError):
+                    continue
+            if sigterm_received:
+                cancelled_by_sigterm = True
+                return None
+            if sigint_received:
+                cancelled_by_sigint = True
+                return None
+            active_loop = loop
+            active_task = loop.create_task(coro)
+            if sigterm_received or sigint_received:
+                _cancel_active()
+            return await active_task
         except asyncio.CancelledError:
             if sigterm_received:
                 cancelled_by_sigterm = True
                 return None
+            if sigint_received:
+                cancelled_by_sigint = True
+                return None
             raise
         finally:
-            if installed:
-                loop.remove_signal_handler(signal.SIGTERM)
-                if prev_sigterm is not None:
-                    signal.signal(signal.SIGTERM, prev_sigterm)
+            active_task = None
+            active_loop = None
+            for signum, outer_handler in reversed(loop_installed):
+                loop.remove_signal_handler(signum)
+                signal.signal(signum, outer_handler)
 
-    result = asyncio.run(_runner())
-    if cancelled_by_sigterm:
+    runner_coro: Coroutine[Any, Any, _T | None] | None = None
+    try:
+        # Guard SIGINT and SIGTERM outside asyncio.run so asyncio.Runner.run never
+        # installs Runner._on_sigint and late signals during grpc.aio / Runner.close
+        # teardown neither raise tracebacks nor hit SIG_DFL before main prints guidance.
+        if threading.current_thread() is threading.main_thread():
+            for signum, outer_handler, loop_handler in (
+                (getattr(signal, "SIGINT", None), _on_sigint_outer, _on_sigint_loop),
+                (getattr(signal, "SIGTERM", None), _on_sigterm_outer, _on_sigterm_loop),
+            ):
+                if signum is None:
+                    continue
+                prev = signal.getsignal(signum)
+                if prev == signal.SIG_IGN:
+                    continue
+                try:
+                    signal.signal(signum, outer_handler)
+                    outer_installed.append((signum, prev, outer_handler, loop_handler))
+                except (OSError, RuntimeError, ValueError):
+                    continue
+        runner_coro = _runner()
+        result = asyncio.run(runner_coro)
+    finally:
+        try:
+            if runner_coro is not None:
+                runner_coro.close()
+        finally:
+            try:
+                coro.close()
+            finally:
+                for signum, prev, _outer_handler, _loop_handler in reversed(outer_installed):
+                    if prev is None:
+                        fallback = (
+                            signal.default_int_handler
+                            if signum == signal.SIGINT
+                            else signal.SIG_DFL
+                        )
+                        signal.signal(signum, fallback)
+                    else:
+                        signal.signal(signum, prev)
+
+    if cancelled_by_sigterm or (cancelled_by_sigint and sigterm_received):
         raise _TerminatedBySignal
+    if cancelled_by_sigint:
+        raise KeyboardInterrupt
     return result  # type: ignore[return-value]
 
 
