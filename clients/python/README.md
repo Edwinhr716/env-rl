@@ -731,7 +731,7 @@ By default (`label_environments=False`), `run_id` stays in the client, no
 `GetServerInfo` check runs for `"labels"`, and `teardown()` cleans up only what
 this process created. To enable cross-process cleanup across hard kills
 (`SIGKILL` or node preemption), enable the metadata store on `ate-env-api` (see
-[Server setup for fleet labeling and reaping](../../README.md#server-setup-for-fleet-labeling-and-reaping))
+[Server setup for fleet labeling and reaping](../../docs/deployment.md#server-setup-for-fleet-labeling-and-reaping))
 and set `label_environments=True`:
 
 - **Per-start `owner` uniqueness:** Leaving `owner=None` generates a fresh

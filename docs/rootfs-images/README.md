@@ -34,7 +34,7 @@ MCP, and suspend and resume all work unchanged.
   guest. Substrate requires this because a changed image invalidates snapshots.
 - Worker nodes that can pull the rootfs image's registry.
 - A base template registered with `ate-env manifest template` (the quickstart
-  in the root README does this). Its guest image is the one injected.
+  in the root README and the deployment guide do this). Its guest image is the one injected.
 
 What the rootfs image needs:
 

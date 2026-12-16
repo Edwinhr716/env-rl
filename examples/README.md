@@ -8,7 +8,7 @@ CI compiles and tests them; the Python examples with a `tests/` directory are
 tested in CI too.
 
 Each row names what the example needs beyond a cluster that runs Substrate and
-`ate-env-api` ([deployment guide](../README.md#deployment-guide)).
+`ate-env-api` ([deployment guide](../docs/deployment.md)).
 
 | Example | What it shows | Language | Needs | Entry point |
 |---|---|---|---|---|

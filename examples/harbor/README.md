@@ -7,7 +7,7 @@ works the same way.
 
 ## 1. Prerequisites
 
-- A cluster with ate-env deployed ([deployment guide](../../README.md#deployment-guide))
+- A cluster with ate-env deployed ([deployment guide](../../docs/deployment.md))
   and `ate-env-api` port-forwarded:
 
   ```bash
