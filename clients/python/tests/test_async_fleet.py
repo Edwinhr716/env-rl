@@ -13,6 +13,10 @@
 # limitations under the License.
 
 import asyncio
+import logging
+import random
+import time
+from datetime import timedelta
 
 import grpc
 import pytest
@@ -20,6 +24,7 @@ import pytest
 from ate_env_rl.async_fleet import AsyncSandboxFleet
 from ate_env_rl.backend.base import BackendDriver
 from ate_env_rl.backend.mock import MockBackendDriver
+from ate_env_rl.backend.substrate import SubstrateBackendDriver
 from ate_env_rl.config import FLEET_OWNER_LABEL, FLEET_RUN_ID_LABEL, FleetConfig
 from ate_env_rl.errors import (
     START_FAILURE_CRASHED,
@@ -33,6 +38,12 @@ from ate_env_rl.errors import (
     SandboxProtocolError,
     SandboxStartError,
     SandboxUnavailableError,
+)
+from ate_env_rl.faults import (
+    FAULT_CAT_CREATE_TIMEOUT,
+    FAULT_PHASE_BEFORE_EPISODE,
+    FAULT_TIER_BEFORE_EPISODE,
+    classify_fault,
 )
 from ate_env_rl.runtime.mock import MockRuntimeHook
 from ate_env_rl.types import (
@@ -1003,3 +1014,1379 @@ async def test_fl58_async_read_file_bytes_env_not_found_deletes_and_missing_file
     finally:
         await fleet.teardown()
         await fleet.close_async()
+
+
+# ---------------------------------------------------------------------------
+# FL-49: AsyncSandboxFleet TTL support
+# ---------------------------------------------------------------------------
+
+
+async def test_fl49_async_init_makes_no_rpc_and_checks_server(fake_stack):
+    """FL-49: AsyncSandboxFleet init makes no RPCs; preflight_report is read-only; check reuses once."""
+    unreach = AsyncSandboxFleet(
+        FleetConfig(backend="substrate", endpoint="127.0.0.1:1", time_to_live_s=120.0)
+    )
+    await unreach.close_async()
+
+    client, fakes = fake_stack
+    fakes.environments.environment_store = True
+    fakes.environments.server_info_calls = 0
+    f_ok = _async_fleet(client, time_to_live_s=120.0, preflight=False, max_warmpool_replicas=1)
+    configured_calls: list[float] = []
+    real_configure = f_ok.backend.configure_time_to_live
+
+    def _spy_configure(val: float) -> None:
+        configured_calls.append(val)
+        real_configure(val)
+
+    f_ok.backend.configure_time_to_live = _spy_configure  # type: ignore[method-assign]
+    try:
+        rep_ok = await f_ok.preflight_report()
+        assert any(c.name == "time_to_live" and c.status == "ok" for c in rep_ok.checks)
+        assert configured_calls == []
+        assert f_ok.backend._ttl_needs_lazy_check is True
+        assert f_ok._fleet._ttl_ready is False
+
+        fakes.environments.server_info_calls = 0
+        await f_ok.setup([Task(id="t1", image=POL_IMG)])
+        assert fakes.environments.last_create_request.time_to_live.ToTimedelta() == timedelta(
+            seconds=120
+        )
+        h = await f_ok.acquire(Task(id="t2", image=POL_IMG2))
+        assert fakes.environments.last_create_request.time_to_live.ToTimedelta() == timedelta(
+            seconds=120
+        )
+        await f_ok.warm_image(POL_IMG2, replicas=1, egress_policy=PYPI)
+        assert fakes.environments.last_create_request.time_to_live.ToTimedelta() == timedelta(
+            seconds=120
+        )
+        await f_ok.warm_images([POL_IMG], replicas=1, egress_policy=GITHUB)
+        assert fakes.environments.last_create_request.time_to_live.ToTimedelta() == timedelta(
+            seconds=120
+        )
+        await f_ok.set_pool_replicas(POL_IMG2, 2, egress_policy=PYPI)
+        assert fakes.environments.last_create_request.time_to_live.ToTimedelta() == timedelta(
+            seconds=120
+        )
+        assert fakes.environments.server_info_calls == 1
+        await f_ok.release(h)
+    finally:
+        await f_ok.teardown()
+        await f_ok.close_async()
+
+
+async def test_fl49_async_default_none_skips_ttl_and_preserves_driver_ttl(fake_stack):
+    """FL-49 (FL-36, FL-40): unset time_to_live_s skips GetServerInfo/renewal and preserves driver TTL."""
+    from .test_fleet_time_to_live import _FakeTtlClient, _ttl_thread_names
+
+    client, fakes = fake_stack
+    fakes.environments.server_info_calls = 0
+    f_none = _async_fleet(client, preflight=False, max_warmpool_replicas=1)
+    try:
+        await f_none.setup([Task(id="t1", image=POL_IMG)])
+        h = await f_none.acquire(Task(id="t2", image=POL_IMG2))
+        assert fakes.environments.server_info_calls == 0
+        assert not fakes.environments.last_create_request.HasField("time_to_live")
+        assert _ttl_thread_names() == []
+        await f_none.release(h)
+    finally:
+        await f_none.teardown()
+        await f_none.close_async()
+
+    # FL-40: FleetConfig(time_to_live_s=None) does not overwrite a preconfigured driver TTL.
+    fake_client = _FakeTtlClient(environment_store=True)
+    pre_drv = SubstrateBackendDriver(client=fake_client, time_to_live_s=120.0)
+    f_inherit = AsyncSandboxFleet(
+        FleetConfig(backend="substrate", time_to_live_s=None, preflight=False),
+        driver=pre_drv,
+    )
+    try:
+        h2 = await f_inherit.acquire(Task(id="t3", image=POL_IMG))
+        assert pre_drv.time_to_live_s == 120.0
+        assert fake_client.created[0]["time_to_live"] == 120.0
+        await f_inherit.release(h2)
+    finally:
+        await f_inherit.teardown()
+        await f_inherit.close_async()
+
+
+@pytest.mark.parametrize(
+    "op",
+    [
+        "preflight",
+        "setup",
+        "acquire",
+        "warm_image",
+        "warm_images",
+        "set_pool_replicas",
+        "acquire_batch",
+        "run",
+    ],
+)
+async def test_fl49_async_store_off_fails_preflight_error(fake_stack, op: str):
+    """FL-49: every TTL-enabled entry point fails with PreflightError when store is off."""
+    client, fakes = fake_stack
+    assert fakes.environments.environment_store is False
+    fleet = _async_fleet(client, time_to_live_s=120.0, preflight=False)
+    try:
+        with pytest.raises(PreflightError) as err:
+            if op == "preflight":
+                await fleet.preflight()
+            elif op == "setup":
+                await fleet.setup([Task(id="t1", image=POL_IMG)])
+            elif op == "acquire":
+                await fleet.acquire(Task(id="t1", image=POL_IMG))
+            elif op == "warm_image":
+                await fleet.warm_image(POL_IMG, replicas=1)
+            elif op == "warm_images":
+                await fleet.warm_images([POL_IMG], replicas=1)
+            elif op == "set_pool_replicas":
+                await fleet.set_pool_replicas(POL_IMG, 1)
+            elif op == "acquire_batch":
+                await fleet.acquire_batch([Task(id="t1", image=POL_IMG)])
+            else:
+                fleet.load_tasks([Task(id="t1", image=POL_IMG)])
+                await fleet.run(lambda _t, _h: "ok")
+        assert "--environment-store=configmaps" in str(err.value)
+        assert fakes.environments.environments == {}
+    finally:
+        await fleet.close_async()
+
+
+async def test_fl49_async_run_with_preflight_checks_ttl_before_image_preflight(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """FL-49: AsyncSandboxFleet.run(preflight=True) checks TTL before running image preflight."""
+    from .test_fleet_time_to_live import _FakeTtlClient
+
+    client = _FakeTtlClient(environment_store=False)
+    driver = SubstrateBackendDriver(client=client)
+    preflight_images_calls: list[list[str]] = []
+
+    async def _spy_preflight_images(images, **kwargs):
+        preflight_images_calls.append(list(images))
+        return None
+
+    monkeypatch.setattr(driver, "preflight_images_async", _spy_preflight_images)
+    fleet = AsyncSandboxFleet(
+        FleetConfig(backend="substrate", time_to_live_s=120.0, preflight=True),
+        driver=driver,
+    )
+    try:
+        fleet.load_tasks([Task(id="t1", image=POL_IMG)])
+        with pytest.raises(PreflightError, match="--environment-store=configmaps"):
+            await fleet.run(lambda _t, _h: "ok")
+        assert preflight_images_calls == []
+        assert client.created == []
+    finally:
+        await fleet.close_async()
+
+
+async def test_fl49_async_preflight_report_off_unimplemented_and_skip(fake_stack):
+    """FL-49: preflight_report reports failed on store-off/UNIMPLEMENTED and skipped on conn failure."""
+    from .test_fleet_time_to_live import _FakeTtlClient
+
+    client, fakes = fake_stack
+    assert fakes.environments.environment_store is False
+    f_rep_off = _async_fleet(client, time_to_live_s=120.0)
+    try:
+        rep_off = await f_rep_off.preflight_report()
+        assert any(c.name == "time_to_live" and c.status == "failed" for c in rep_off.checks)
+    finally:
+        await f_rep_off.close_async()
+
+    fake_unimpl = _FakeTtlClient(environment_store=False, unimplemented_server_info=True)
+    f_unimpl = AsyncSandboxFleet(
+        FleetConfig(backend="substrate", time_to_live_s=120.0, preflight=False),
+        driver=SubstrateBackendDriver(client=fake_unimpl),
+    )
+    try:
+        with pytest.raises(PreflightError) as err_u1:
+            await f_unimpl.preflight()
+        assert "--environment-store=configmaps" in str(err_u1.value)
+        with pytest.raises(PreflightError) as err_u2:
+            await f_unimpl.setup([Task(id="t1", image=POL_IMG)])
+        assert "--environment-store=configmaps" in str(err_u2.value)
+        rep_u = await f_unimpl.preflight_report()
+        assert any(c.name == "time_to_live" and c.status == "failed" for c in rep_u.checks)
+        with pytest.raises(PreflightError) as err_u3:
+            await f_unimpl.preflight_report(strict=True)
+        assert "time_to_live" in str(err_u3.value)
+    finally:
+        await f_unimpl.close_async()
+
+    fake_conn_fail = _FakeTtlClient(environment_store=True)
+    fake_conn_fail.preflight_fail = True
+    f_conn = AsyncSandboxFleet(
+        FleetConfig(backend="substrate", time_to_live_s=120.0),
+        driver=SubstrateBackendDriver(client=fake_conn_fail),
+    )
+    try:
+        rep_skip = await f_conn.preflight_report()
+        by_name = {c.name: c for c in rep_skip.checks}
+        assert by_name["connectivity"].status == "failed"
+        assert by_name["time_to_live"].status == "skipped"
+    finally:
+        await f_conn.close_async()
+
+    # FL-4 parity: TimeoutError from server_info() with no acquire timeout formats without "after 180s".
+    fake_timeout = _FakeTtlClient(environment_store=True)
+
+    async def _timeout_server_info():
+        raise asyncio.TimeoutError("simulated server_info timeout")
+
+    fake_timeout.server_info = _timeout_server_info  # type: ignore[method-assign]
+    f_timeout = AsyncSandboxFleet(
+        FleetConfig(backend="substrate", time_to_live_s=120.0),
+        driver=SubstrateBackendDriver(client=fake_timeout),
+    )
+    try:
+        rep_to = await f_timeout.preflight_report()
+        ttl_chk = rep_to.check("time_to_live")
+        assert ttl_chk is not None and ttl_chk.status == "failed"
+        assert "Timed out checking environment TTL support on " in ttl_chk.detail
+        assert "after 180s" not in ttl_chk.detail
+    finally:
+        await f_timeout.close_async()
+
+
+async def test_fl49_async_duck_driver_without_ttl_fails():
+    """FL-49 (FL-40): duck-typed and BackendDriver drivers without TTL fail cleanly with TTL set."""
+
+    class _DuckSyncDriver:
+        backend_name = "mock"
+
+        def preflight(self) -> None:
+            pass
+
+        def ensure_template(self, image: str) -> str:
+            return "tmpl"
+
+        def warm_pool(self, template_id, replicas, wait=True, run_id=None, rootfs_image=None, **kw):
+            return None
+
+        def unwarm_pool(self, template_id, rootfs_image=None, **kw):
+            return None
+
+        def pool_size(self, template_id, rootfs_image=None, **kw):
+            return 0
+
+        def acquire(self, template_id, run_id, timeout_s=180.0, rootfs_image=None, **kw):
+            return RawSandboxInstance("drv-1", "http://127.0.0.1:8000", template_id, run_id)
+
+        def release(self, instance_id, recycle=False):
+            return None
+
+        def reap(self, run_id):
+            return 0
+
+        def build_runtime(self, instance, data_plane="ate_env"):
+            return MockRuntimeHook(), None
+
+    class _DuckAsyncPreflightDriver(_DuckSyncDriver):
+        async def preflight_async(self) -> None:
+            pass
+
+    class _LegacySubclassDriver(_DuckSyncDriver, BackendDriver):
+        pass
+
+    for drv in (_DuckSyncDriver(), _DuckAsyncPreflightDriver(), _LegacySubclassDriver()):
+        f_ok = AsyncSandboxFleet(
+            FleetConfig(backend="mock", time_to_live_s=None), driver=drv  # type: ignore[arg-type]
+        )
+        try:
+            await f_ok.setup([Task(id="ok1", image=POL_IMG)])
+            await f_ok.release(await f_ok.acquire(Task(id="ok2", image=POL_IMG)))
+        finally:
+            await f_ok.close_async()
+
+        f_bad = AsyncSandboxFleet(
+            FleetConfig(backend="mock", time_to_live_s=120.0), driver=drv  # type: ignore[arg-type]
+        )
+        try:
+            rep = await f_bad.preflight_report()
+            assert any(c.name == "time_to_live" and c.status == "failed" for c in rep.checks)
+            with pytest.raises(PreflightError):
+                await f_bad.preflight_report(strict=True)
+            for coro in (
+                f_bad.preflight(),
+                f_bad.setup([Task(id="t1", image=POL_IMG)]),
+                f_bad.acquire(Task(id="t1", image=POL_IMG)),
+                f_bad.warm_image(POL_IMG, replicas=1),
+                f_bad.set_pool_replicas(POL_IMG, 1),
+            ):
+                with pytest.raises(PreflightError):
+                    await coro
+            f_bad.load_tasks([Task(id="t-run", image=POL_IMG)])
+            with pytest.raises(PreflightError):
+                await f_bad.run(lambda _t, _h: "ok")
+        finally:
+            await f_bad.close_async()
+
+    # Hybrid driver: sync preflight() with async check_server_features_async() works in preflight_report
+    # and preflight(), including non-dict Mapping results such as MappingProxyType.
+    from types import MappingProxyType
+
+    from ate_env_rl.types import PreflightCheck
+
+    class _HybridDriver(MockBackendDriver):
+        def __init__(self) -> None:
+            super().__init__()
+            self.shared_calls = 0
+
+        async def check_server_features_async(self, features, *, timeout_s=None):
+            self.shared_calls += 1
+            return MappingProxyType({f: PreflightCheck(f, "ok") for f in features})
+
+    hybrid = _HybridDriver()
+    f_hybrid = AsyncSandboxFleet(
+        FleetConfig(backend="mock", time_to_live_s=120.0, label_environments=True),
+        driver=hybrid,
+    )
+    try:
+        rep_h = await f_hybrid.preflight_report(strict=True)
+        assert rep_h.check("labels").status == "ok"
+        assert rep_h.check("time_to_live").status == "ok"
+        assert hybrid.shared_calls == 1
+        await f_hybrid.preflight()
+        assert hybrid.shared_calls == 2
+    finally:
+        await f_hybrid.close_async()
+
+    # Missing key from check_server_features_async reports only the omitted key as failed.
+    class _MissingKeyDriver(MockBackendDriver):
+        async def check_server_features_async(self, features, *, timeout_s=None):
+            return {"labels": PreflightCheck("labels", "ok")}
+
+    f_missing = AsyncSandboxFleet(
+        FleetConfig(backend="mock", time_to_live_s=120.0, label_environments=True),
+        driver=_MissingKeyDriver(),
+    )
+    try:
+        rep_m = await f_missing.preflight_report()
+        assert rep_m.check("labels").status == "ok"
+        assert rep_m.check("time_to_live").status == "failed"
+        assert "omitted 'time_to_live'" in rep_m.check("time_to_live").detail
+        with pytest.raises(PreflightError, match="omitted 'time_to_live'"):
+            await f_missing.preflight()
+    finally:
+        await f_missing.close_async()
+
+
+async def test_fl49_async_concurrent_first_acquire_batch_checks_server_once(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """FL-49: concurrent first acquire_batch deduplicates GetServerInfo to 1 call."""
+    from .test_fleet_time_to_live import _FakeTtlClient
+
+    client = _FakeTtlClient(environment_store=True)
+    orig_server_info = client.server_info
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _gated_server_info():
+        entered.set()
+        await release.wait()
+        return await orig_server_info()
+
+    monkeypatch.setattr(client, "server_info", _gated_server_info)
+    driver = SubstrateBackendDriver(client=client)
+    fleet = AsyncSandboxFleet(
+        FleetConfig(backend="substrate", time_to_live_s=120.0, preflight=False),
+        driver=driver,
+    )
+    try:
+        assert fleet._fleet._ttl_ready is False
+        batch_task = asyncio.create_task(
+            fleet.acquire_batch([Task(id=f"b-{i}", image=POL_IMG) for i in range(4)])
+        )
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        release.set()
+        handles = await batch_task
+        assert len(handles) == 4
+        assert client.server_info_calls == 1
+        for h in handles:
+            await fleet.release(h)
+    finally:
+        await fleet.teardown()
+        await fleet.close_async()
+
+
+async def test_fl49_async_rechecks_configure_time_to_live_when_ttl_ready():
+    """FL-49: async fast path still calls configure_time_to_live even when _ttl_ready is True."""
+    from ate_env_rl.fleet import SandboxFleet
+
+    from .test_fleet_time_to_live import _FakeTtlClient
+
+    # Case A: sync_fleet has _ttl_ready=True but configure_time_to_live fails -> acquire raises PreflightError.
+    client_a = _FakeTtlClient(environment_store=True)
+    driver_a = SubstrateBackendDriver(client=client_a)
+    sync_fleet = SandboxFleet(
+        FleetConfig(backend="substrate", time_to_live_s=90.0, preflight=False), driver=driver_a
+    )
+    async_fleet = AsyncSandboxFleet(
+        FleetConfig(backend="substrate", time_to_live_s=90.0, preflight=False),
+        sync_fleet=sync_fleet,
+    )
+
+    def _boom_configure(_ttl: float) -> None:
+        raise PreflightError("configure conflict")
+
+    try:
+        sync_fleet._ttl_ready = True
+        driver_a.configure_time_to_live = _boom_configure  # type: ignore[method-assign]
+        with pytest.raises(PreflightError, match="configure conflict"):
+            await async_fleet.acquire(Task(id="t1", image=POL_IMG))
+        assert client_a.created == []
+    finally:
+        await async_fleet.close_async()
+
+    # Case B: shared driver with live actor at 90s rejects a second AsyncSandboxFleet at 120s.
+    client_b = _FakeTtlClient(environment_store=True)
+    driver_b = SubstrateBackendDriver(client=client_b)
+    fleet_90 = AsyncSandboxFleet(
+        FleetConfig(backend="substrate", time_to_live_s=90.0, preflight=False), driver=driver_b
+    )
+    fleet_120 = AsyncSandboxFleet(
+        FleetConfig(backend="substrate", time_to_live_s=120.0, preflight=False), driver=driver_b
+    )
+    try:
+        h = await fleet_90.acquire(Task(id="t90", image=POL_IMG))
+        with pytest.raises(PreflightError, match="Cannot change time_to_live"):
+            await fleet_120.acquire(Task(id="t120", image=POL_IMG))
+        await fleet_90.release(h)
+    finally:
+        await fleet_120.teardown()
+        await fleet_90.teardown()
+        await driver_b.close_async()
+
+
+async def test_fl49_async_acquire_timeout_bounds_ttl_check(monkeypatch: pytest.MonkeyPatch):
+    """FL-49: stalled GetServerInfo during concurrent async acquires obeys timeout_s without leaks."""
+    from .test_fleet_time_to_live import _FakeTtlClient
+
+    client = _FakeTtlClient(environment_store=True)
+    server_info_attempts = 0
+
+    async def _stalled_server_info():
+        nonlocal server_info_attempts
+        server_info_attempts += 1
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(client, "server_info", _stalled_server_info)
+    fleet = AsyncSandboxFleet(
+        FleetConfig(backend="substrate", time_to_live_s=120.0, preflight=False),
+        driver=SubstrateBackendDriver(client=client),
+    )
+    try:
+        results = await asyncio.wait_for(
+            asyncio.gather(
+                *[
+                    fleet.acquire(Task(id=f"t-{i}", image=POL_IMG), timeout_s=0.1)
+                    for i in range(5)
+                ],
+                return_exceptions=True,
+            ),
+            timeout=5.0,
+        )
+        assert len(results) == 5
+        assert all(
+            isinstance(r, SandboxStartError)
+            and isinstance(r.__cause__, (TimeoutError, asyncio.TimeoutError))
+            and classify_fault(r, FAULT_PHASE_BEFORE_EPISODE)
+            == (FAULT_TIER_BEFORE_EPISODE, FAULT_CAT_CREATE_TIMEOUT)
+            and "Timed out checking environment TTL support" in str(r)
+            for r in results
+        )
+        assert server_info_attempts == 1
+        assert len(fleet._feature_check_inflight) == 0
+        assert client.created == []
+    finally:
+        await fleet.close_async()
+
+
+async def test_fl49_async_acquire_server_info_deadline_exceeded_maps_to_create_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """FL-49 (FL-39): GetServerInfo RpcError(DEADLINE_EXCEEDED) during acquire maps to create_timeout."""
+    from .test_fleet_time_to_live import _FakeTtlClient
+
+    for label_envs in (False, True):
+        client = _FakeTtlClient(environment_store=True)
+
+        async def _deadline_server_info(*_args, **_kwargs):
+            raise RpcError("Deadline Exceeded", code=grpc.StatusCode.DEADLINE_EXCEEDED)
+
+        monkeypatch.setattr(client, "server_info", _deadline_server_info)
+        fleet = AsyncSandboxFleet(
+            FleetConfig(
+                backend="substrate",
+                time_to_live_s=120.0,
+                label_environments=label_envs,
+                preflight=False,
+            ),
+            driver=SubstrateBackendDriver(client=client),
+        )
+        try:
+            with pytest.raises(SandboxStartError) as err:
+                await fleet.acquire(Task(id="t-dl", image=POL_IMG), timeout_s=0.05)
+            assert isinstance(err.value.__cause__, RpcError)
+            assert err.value.__cause__.code == grpc.StatusCode.DEADLINE_EXCEEDED
+            assert classify_fault(err.value, FAULT_PHASE_BEFORE_EPISODE) == (
+                FAULT_TIER_BEFORE_EPISODE,
+                FAULT_CAT_CREATE_TIMEOUT,
+            )
+            assert client.created == []
+
+            # preflight() without acquire timeout_s still raises PreflightError.
+            with pytest.raises(PreflightError) as pre_err:
+                await fleet.preflight()
+            assert isinstance(pre_err.value.__cause__, RpcError)
+            assert pre_err.value.__cause__.code == grpc.StatusCode.DEADLINE_EXCEEDED
+        finally:
+            await fleet.close_async()
+
+    # Non-deadline RpcError still raises PreflightError during acquire.
+    client_unavail = _FakeTtlClient(environment_store=True)
+
+    async def _unavail_server_info(*_args, **_kwargs):
+        raise RpcError("Unavailable", code=grpc.StatusCode.UNAVAILABLE)
+
+    monkeypatch.setattr(client_unavail, "server_info", _unavail_server_info)
+    fleet_unavail = AsyncSandboxFleet(
+        FleetConfig(backend="substrate", time_to_live_s=120.0, preflight=False),
+        driver=SubstrateBackendDriver(client=client_unavail),
+    )
+    try:
+        with pytest.raises(PreflightError):
+            await fleet_unavail.acquire(Task(id="t-unavail", image=POL_IMG), timeout_s=0.05)
+    finally:
+        await fleet_unavail.close_async()
+
+
+async def test_fl49_async_mixed_timeout_and_partial_cancellation_single_flight(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """FL-49: short timeout or waiter cancel does not poison longer waiters; sole cancel cleans up."""
+    from .test_fleet_time_to_live import _FakeTtlClient
+
+    # Case A: waiter 1 times out at 0.05s while waiter 2 (timeout_s=5.0 > acquire_timeout_s=0.1)
+    # completes on the same single GetServerInfo RPC after 0.15s.
+    client_a = _FakeTtlClient(environment_store=True)
+    orig_si_a = client_a.server_info
+    entered_a = asyncio.Event()
+
+    async def _slow_si_a():
+        entered_a.set()
+        await asyncio.sleep(0.15)
+        return await orig_si_a()
+
+    monkeypatch.setattr(client_a, "server_info", _slow_si_a)
+    fleet_a = AsyncSandboxFleet(
+        FleetConfig(
+            backend="substrate",
+            time_to_live_s=120.0,
+            acquire_timeout_s=0.1,
+            preflight=False,
+        ),
+        driver=SubstrateBackendDriver(client=client_a),
+    )
+    try:
+        t1 = asyncio.create_task(
+            fleet_a.acquire(Task(id="short", image=POL_IMG), timeout_s=0.05)
+        )
+        await asyncio.wait_for(entered_a.wait(), timeout=2.0)
+        t2 = asyncio.create_task(
+            fleet_a.acquire(Task(id="long", image=POL_IMG), timeout_s=5.0)
+        )
+        r1, r2 = await asyncio.gather(t1, t2, return_exceptions=True)
+        assert isinstance(r1, SandboxStartError)
+        assert isinstance(r1.__cause__, (TimeoutError, asyncio.TimeoutError))
+        assert classify_fault(r1, FAULT_PHASE_BEFORE_EPISODE) == (
+            FAULT_TIER_BEFORE_EPISODE,
+            FAULT_CAT_CREATE_TIMEOUT,
+        )
+        assert "Timed out checking environment TTL support after 0.05s" in str(r1)
+        assert not isinstance(r2, BaseException)
+        assert client_a.server_info_calls == 1
+        assert len(fleet_a._feature_check_inflight) == 0
+        await fleet_a.release(r2)
+    finally:
+        await fleet_a.teardown()
+        await fleet_a.close_async()
+
+    # Case B: cancelling one waiter lets another waiter finish; cancelling the sole waiter
+    # cancels the in-flight RPC and cleans up _feature_check_inflight.
+    client_b = _FakeTtlClient(environment_store=True)
+    orig_si_b = client_b.server_info
+    entered_b = asyncio.Event()
+    release_b = asyncio.Event()
+
+    async def _gated_si_b():
+        entered_b.set()
+        await release_b.wait()
+        return await orig_si_b()
+
+    monkeypatch.setattr(client_b, "server_info", _gated_si_b)
+    fleet_b = AsyncSandboxFleet(
+        FleetConfig(backend="substrate", time_to_live_s=120.0, preflight=False),
+        driver=SubstrateBackendDriver(client=client_b),
+    )
+    try:
+        w1 = asyncio.create_task(fleet_b.acquire(Task(id="c1", image=POL_IMG)))
+        await asyncio.wait_for(entered_b.wait(), timeout=2.0)
+        w2 = asyncio.create_task(fleet_b.acquire(Task(id="c2", image=POL_IMG)))
+        await asyncio.sleep(0)
+        w1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await w1
+        release_b.set()
+        h2 = await w2
+        assert client_b.server_info_calls == 1
+        assert len(fleet_b._feature_check_inflight) == 0
+        await fleet_b.release(h2)
+    finally:
+        await fleet_b.teardown()
+        await fleet_b.close_async()
+
+    # Sole waiter cancellation cancels underlying server_info task cleanly.
+    client_c = _FakeTtlClient(environment_store=True)
+    entered_c = asyncio.Event()
+    cancelled_c = asyncio.Event()
+
+    async def _cancel_track_si():
+        entered_c.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled_c.set()
+            raise
+
+    monkeypatch.setattr(client_c, "server_info", _cancel_track_si)
+    fleet_c = AsyncSandboxFleet(
+        FleetConfig(backend="substrate", time_to_live_s=120.0, preflight=False),
+        driver=SubstrateBackendDriver(client=client_c),
+    )
+    try:
+        sole = asyncio.create_task(fleet_c.acquire(Task(id="sole", image=POL_IMG)))
+        await asyncio.wait_for(entered_c.wait(), timeout=2.0)
+        sole.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await sole
+        await asyncio.wait_for(cancelled_c.wait(), timeout=2.0)
+        assert len(fleet_c._feature_check_inflight) == 0
+    finally:
+        await fleet_c.close_async()
+
+    # Case C: sync-only driver receives caller's actual timeout_s (not acquire_timeout_s)
+    # and a longer waiter joining a short-timeout sync check retries with remaining budget.
+    import threading
+
+    seen_timeouts: list[float | None] = []
+    sync_entered = threading.Event()
+    sync_release = threading.Event()
+
+    class _SyncTimeoutDriver(MockBackendDriver):
+        def check_time_to_live(self, *, timeout_s: float | None = None) -> None:
+            seen_timeouts.append(timeout_s)
+            if timeout_s is not None and timeout_s < 0.2:
+                sync_entered.set()
+                sync_release.wait(timeout=2.0)
+                raise PreflightError("custom deadline") from TimeoutError("custom deadline")
+
+    fleet_sync = AsyncSandboxFleet(
+        FleetConfig(backend="mock", time_to_live_s=120.0, acquire_timeout_s=180.0),
+        driver=_SyncTimeoutDriver(),
+    )
+    try:
+        s1 = asyncio.create_task(
+            fleet_sync.acquire(Task(id="s1", image=POL_IMG), timeout_s=0.05)
+        )
+        await asyncio.to_thread(sync_entered.wait, 2.0)
+        assert sync_entered.is_set()
+        s2 = asyncio.create_task(
+            fleet_sync.acquire(Task(id="s2", image=POL_IMG), timeout_s=2.0)
+        )
+        # Let s2 attach as a waiter on s1's in-flight check before releasing s1.
+        await asyncio.sleep(0)
+        sync_release.set()
+        res1, res2 = await asyncio.gather(s1, s2, return_exceptions=True)
+        assert isinstance(res1, SandboxStartError)
+        assert isinstance(res1.__cause__, (TimeoutError, asyncio.TimeoutError))
+        assert classify_fault(res1, FAULT_PHASE_BEFORE_EPISODE) == (
+            FAULT_TIER_BEFORE_EPISODE,
+            FAULT_CAT_CREATE_TIMEOUT,
+        )
+        assert not isinstance(res2, BaseException)
+        assert len(seen_timeouts) == 2
+        assert seen_timeouts[0] is not None and seen_timeouts[0] <= 0.05
+        assert seen_timeouts[1] is not None and 0 < seen_timeouts[1] <= 2.0
+        await fleet_sync.release(res2)
+    finally:
+        sync_release.set()
+        await fleet_sync.teardown()
+        await fleet_sync.close_async()
+
+    # Case D: concurrent equal-timeout_s callers on a sync-only driver returning DEADLINE_EXCEEDED
+    # share one backend check without cascading into N sequential retries.
+    sync_dl_calls = 0
+    dl_entered = threading.Event()
+    dl_release = threading.Event()
+
+    class _SyncDeadlineDriver(MockBackendDriver):
+        def check_time_to_live(self, *, timeout_s: float | None = None) -> None:
+            nonlocal sync_dl_calls
+            sync_dl_calls += 1
+            dl_entered.set()
+            dl_release.wait(timeout=2.0)
+            raise PreflightError("deadline") from RpcError(
+                "Deadline Exceeded", code=grpc.StatusCode.DEADLINE_EXCEEDED
+            )
+
+    fleet_dl = AsyncSandboxFleet(
+        FleetConfig(backend="mock", time_to_live_s=120.0),
+        driver=_SyncDeadlineDriver(),
+    )
+    try:
+        tasks = [
+            asyncio.create_task(fleet_dl.acquire(Task(id=f"d-{i}", image=POL_IMG), timeout_s=2.0))
+            for i in range(6)
+        ]
+        await asyncio.to_thread(dl_entered.wait, 2.0)
+        assert dl_entered.is_set()
+        await asyncio.sleep(0)
+        dl_release.set()
+        dl_results = await asyncio.gather(*tasks, return_exceptions=True)
+        assert sync_dl_calls == 1
+        assert all(
+            isinstance(r, SandboxStartError)
+            and isinstance(r.__cause__, RpcError)
+            and r.__cause__.code == grpc.StatusCode.DEADLINE_EXCEEDED
+            and classify_fault(r, FAULT_PHASE_BEFORE_EPISODE)
+            == (FAULT_TIER_BEFORE_EPISODE, FAULT_CAT_CREATE_TIMEOUT)
+            for r in dl_results
+        )
+    finally:
+        dl_release.set()
+        await fleet_dl.close_async()
+
+    # Case E: custom sync-only driver raising raw TimeoutError (not wrapped in PreflightError)
+    # does not get misclassified as a local wait_for timeout for a longer waiter.
+    raw_seen_timeouts: list[float | None] = []
+    raw_entered = threading.Event()
+    raw_release = threading.Event()
+
+    class _SyncRawTimeoutDriver(MockBackendDriver):
+        def check_time_to_live(self, *, timeout_s: float | None = None) -> None:
+            raw_seen_timeouts.append(timeout_s)
+            if timeout_s is not None and timeout_s < 0.2:
+                raw_entered.set()
+                raw_release.wait(timeout=2.0)
+                raise TimeoutError("raw sync deadline")
+
+    fleet_raw = AsyncSandboxFleet(
+        FleetConfig(backend="mock", time_to_live_s=120.0),
+        driver=_SyncRawTimeoutDriver(),
+    )
+    try:
+        r_short = asyncio.create_task(
+            fleet_raw.acquire(Task(id="raw-1", image=POL_IMG), timeout_s=0.05)
+        )
+        await asyncio.to_thread(raw_entered.wait, 2.0)
+        assert raw_entered.is_set()
+        r_long = asyncio.create_task(
+            fleet_raw.acquire(Task(id="raw-2", image=POL_IMG), timeout_s=2.0)
+        )
+        await asyncio.sleep(0)
+        raw_release.set()
+        res_short, res_long = await asyncio.gather(r_short, r_long, return_exceptions=True)
+        assert isinstance(res_short, SandboxStartError)
+        assert "raw sync deadline" in str(res_short)
+        assert isinstance(res_short.__cause__, TimeoutError)
+        assert classify_fault(res_short, FAULT_PHASE_BEFORE_EPISODE) == (
+            FAULT_TIER_BEFORE_EPISODE,
+            FAULT_CAT_CREATE_TIMEOUT,
+        )
+        assert not isinstance(res_long, BaseException)
+        assert len(raw_seen_timeouts) == 2
+        assert raw_seen_timeouts[0] is not None and raw_seen_timeouts[0] <= 0.05
+        assert raw_seen_timeouts[1] is not None and 0 < raw_seen_timeouts[1] <= 2.0
+        await fleet_raw.release(res_long)
+    finally:
+        raw_release.set()
+        await fleet_raw.teardown()
+        await fleet_raw.close_async()
+
+
+async def test_fl49_async_acquire_expired_remaining_budget_raises_without_backend_acquire():
+    """FL-49: remaining budget <= 0 after feature check raises SandboxStartError without backend.acquire."""
+
+    class _SlowCheckAsyncDriver(MockBackendDriver):
+        def __init__(self) -> None:
+            super().__init__()
+            self.acquire_calls = 0
+
+        async def check_time_to_live_async(self) -> None:
+            await asyncio.sleep(0.06)
+
+        async def acquire_async(self, *args, **kwargs):
+            self.acquire_calls += 1
+            return super().acquire(*args, **kwargs)
+
+    drv = _SlowCheckAsyncDriver()
+    fleet = AsyncSandboxFleet(
+        FleetConfig(backend="mock", time_to_live_s=120.0),
+        driver=drv,
+    )
+    try:
+        # Check returns right as timeout_s elapses when timeout_s is slightly longer than check
+        # or if check runs just past a tiny budget without raising TimeoutError.
+        start = time.monotonic()
+        with pytest.raises(
+            SandboxStartError, match="Timed out checking environment TTL support"
+        ) as err_check:
+            await fleet.acquire(Task(id="t-check-timeout", image=POL_IMG), timeout_s=0.02)
+        assert isinstance(err_check.value.__cause__, (TimeoutError, asyncio.TimeoutError))
+        assert classify_fault(err_check.value, FAULT_PHASE_BEFORE_EPISODE) == (
+            FAULT_TIER_BEFORE_EPISODE,
+            FAULT_CAT_CREATE_TIMEOUT,
+        )
+        assert time.monotonic() - start < 1.0
+        assert drv.acquire_calls == 0
+    finally:
+        await fleet.close_async()
+
+    class _SlowConfigureDriver(MockBackendDriver):
+        def __init__(self) -> None:
+            super().__init__()
+            self.acquire_calls = 0
+
+        def configure_time_to_live(self, time_to_live_s: float) -> None:
+            time.sleep(0.06)
+            super().configure_time_to_live(time_to_live_s)
+
+        async def acquire_async(self, *args, **kwargs):
+            self.acquire_calls += 1
+            return super().acquire(*args, **kwargs)
+
+    drv2 = _SlowConfigureDriver()
+    fleet2 = AsyncSandboxFleet(
+        FleetConfig(backend="mock", time_to_live_s=120.0),
+        driver=drv2,
+    )
+    try:
+        await fleet2.preflight()
+        with pytest.raises(SandboxStartError, match="Timed out acquiring") as err_exp:
+            await fleet2.acquire(Task(id="t-expired", image=POL_IMG), timeout_s=0.03)
+        assert isinstance(err_exp.value.__cause__, TimeoutError)
+        assert classify_fault(err_exp.value, FAULT_PHASE_BEFORE_EPISODE) == (
+            FAULT_TIER_BEFORE_EPISODE,
+            FAULT_CAT_CREATE_TIMEOUT,
+        )
+        assert drv2.acquire_calls == 0
+    finally:
+        await fleet2.close_async()
+
+
+async def test_fl49_async_owned_renewal_thread_survives_blocked_caller_loop():
+    """FL-49: owned renewal LoopRunner thread renews over gRPC while caller loop is blocked."""
+    from .test_fleet_time_to_live import (
+        _FakeClock,
+        _GrpcServerThread,
+        _ttl_thread_names,
+    )
+
+    clock = _FakeClock(1000.0)
+    with _GrpcServerThread(environment_store=True) as srv:
+        driver = clock.attach(
+            SubstrateBackendDriver(
+                api_endpoint=srv.endpoint, clock=clock.now, rng=random.Random(0)
+            )
+        )
+        fleet = AsyncSandboxFleet(
+            FleetConfig(backend="substrate", endpoint=srv.endpoint, time_to_live_s=90.0, preflight=False),
+            driver=driver,
+        )
+        try:
+            h = await fleet.acquire(Task(id="t1", image=POL_IMG))
+            assert len(_ttl_thread_names()) == 1
+            clock.advance(35.0)
+            # Synchronously block the caller event loop thread while owned thread renews.
+            deadline = time.monotonic() + 2.0
+            while (
+                not any(eid == h.sandbox_id for eid, _ in srv.service.ttl_requests)
+                and time.monotonic() < deadline
+            ):
+                time.sleep(0.01)
+            assert any(eid == h.sandbox_id for eid, _ in srv.service.ttl_requests)
+            await fleet.release(h)
+        finally:
+            await fleet.teardown()
+            await fleet.close_async()
+
+
+def test_fl49_async_injected_client_runs_on_caller_loop_and_recovers_closed_loop(caplog):
+    """FL-49: injected Client runs on caller loop (no extra thread) and recovers if loop closes."""
+    from .test_fleet_time_to_live import (
+        _FakeClock,
+        _FakeTtlClient,
+        _ttl_thread_names,
+        _wait_until,
+    )
+
+    caplog.set_level(logging.ERROR, logger="ate_env_rl.backend.substrate.ttl")
+    clock = _FakeClock(1000.0)
+    client = _FakeTtlClient(environment_store=True, clock=clock)
+    driver = clock.attach(SubstrateBackendDriver(client=client, clock=clock.now, rng=random.Random(0)))
+    fleet = AsyncSandboxFleet(
+        FleetConfig(backend="substrate", time_to_live_s=90.0, preflight=False),
+        driver=driver,
+    )
+
+    loop1 = asyncio.new_event_loop()
+    try:
+        h1 = loop1.run_until_complete(fleet.acquire(Task(id="t1", image=POL_IMG)))
+        assert _ttl_thread_names() == []
+        assert driver._ttl._loop is loop1
+        clock.advance(30.0)
+        loop1.run_until_complete(_wait_until(lambda: len(client.ttl_calls) == 1))
+    finally:
+        loop1.close()
+
+    loop2 = asyncio.new_event_loop()
+    try:
+        try:
+            h2 = loop2.run_until_complete(fleet.acquire(Task(id="t2", image=POL_IMG)))
+            assert driver._ttl._loop is loop2
+            assert any(
+                r.levelno == logging.ERROR and "event loop closed" in r.message
+                for r in caplog.records
+            )
+            client.ttl_calls.clear()
+            clock.advance(30.0)
+            loop2.run_until_complete(
+                _wait_until(lambda: {c[0] for c in client.ttl_calls} >= {h1.sandbox_id, h2.sandbox_id})
+            )
+        finally:
+            loop2.run_until_complete(fleet.teardown())
+            loop2.run_until_complete(fleet.close_async())
+    finally:
+        loop2.close()
+
+
+async def test_fl49_async_run_warns_when_planned_renewal_rate_exceeds_threshold(caplog):
+    """FL-49: AsyncSandboxFleet setup() and run() warn once when 3*N/T > 25, not when empty/low."""
+    caplog.set_level(logging.WARNING, logger="ate_env_rl.fleet")
+    fleet = AsyncSandboxFleet(
+        FleetConfig(
+            backend="mock",
+            time_to_live_s=90.0,
+            max_concurrent=1000,
+            max_warmpool_replicas=0,
+        )
+    )
+    try:
+        caplog.clear()
+        await fleet.run(lambda _t, _h: "ok")
+        assert [r for r in caplog.records if "writes/s" in r.message] == []
+
+        fleet.load_tasks([Task(id="t1", image="repo-img")])
+        caplog.clear()
+        await fleet.setup()
+        assert len([r for r in caplog.records if "writes/s" in r.message]) == 1
+
+        caplog.clear()
+        await fleet.run(lambda _t, _h: "ok", concurrency=800)
+        assert len([r for r in caplog.records if "writes/s" in r.message]) == 1
+    finally:
+        await fleet.teardown()
+        fleet.close()
+
+    f_nodouble = AsyncSandboxFleet(
+        FleetConfig(
+            backend="mock",
+            time_to_live_s=90.0,
+            max_concurrent=500,
+            max_warmpool_replicas=500,
+            warm_per_task=True,
+        )
+    )
+    try:
+        f_nodouble.load_tasks([Task(id=f"t-{i}", image="repo-img") for i in range(500)])
+        caplog.clear()
+        await f_nodouble.setup()
+        await f_nodouble.run(lambda _t, _h: "ok", concurrency=500)
+        assert [r for r in caplog.records if "writes/s" in r.message] == []
+    finally:
+        await f_nodouble.teardown()
+        f_nodouble.close()
+
+    f_warm_high = AsyncSandboxFleet(
+        FleetConfig(backend="mock", time_to_live_s=90.0, max_concurrent=10)
+    )
+    try:
+        await f_warm_high.warm_image("repo-img", replicas=800)
+        f_warm_high.load_tasks([Task(id="t1", image="repo-img")])
+        caplog.clear()
+        await f_warm_high.run(lambda _t, _h: "ok", concurrency=10)
+        assert len([r for r in caplog.records if "writes/s" in r.message]) == 1
+    finally:
+        await f_warm_high.teardown()
+        f_warm_high.close()
+
+
+async def test_fl49_async_teardown_and_close_cancel_renewal(caplog):
+    """FL-49: async teardown removes run/pooled ids silently; close_async & close shut down cleanly."""
+    from .test_fleet_time_to_live import (
+        _FakeClock,
+        _FakeTtlClient,
+        _GrpcServerThread,
+        _ttl_thread_names,
+        _wait_until,
+    )
+
+    caplog.set_level(logging.WARNING, logger="ate_env_rl.backend.substrate.ttl")
+    clock = _FakeClock(1000.0)
+    fake_client = _FakeTtlClient(environment_store=True, clock=clock)
+    shared = clock.attach(
+        SubstrateBackendDriver(
+            client=fake_client, clock=clock.now, rng=random.Random(0), time_to_live_s=90.0
+        )
+    )
+    fleet_a = AsyncSandboxFleet(
+        FleetConfig(backend="substrate", time_to_live_s=90.0, preflight=False), driver=shared
+    )
+    fleet_b = AsyncSandboxFleet(
+        FleetConfig(backend="substrate", time_to_live_s=90.0, preflight=False), driver=shared
+    )
+    try:
+        await fleet_a.acquire(Task(id="a1", image=POL_IMG))
+        await fleet_b.warm_image(POL_IMG2, replicas=1)
+        hb = await fleet_b.acquire(Task(id="b1", image=POL_IMG))
+        assert len(shared._ttl._entries) == 3
+
+        await fleet_a.teardown()
+        assert list(shared._ttl._entries) == [hb.sandbox_id]
+        assert shared._ttl._task is not None
+        assert [r for r in caplog.records if r.name == "ate_env_rl.backend.substrate.ttl"] == []
+
+        fake_client.ttl_calls.clear()
+        clock.advance(30.0)
+        await _wait_until(lambda: [c[0] for c in fake_client.ttl_calls] == [hb.sandbox_id])
+
+        await fleet_b.teardown()
+        assert shared._ttl._entries == {}
+        assert shared._ttl._task is None
+    finally:
+        await shared.close_async()
+
+    with _GrpcServerThread(environment_store=True) as srv:
+        f1 = AsyncSandboxFleet(
+            FleetConfig(backend="substrate", endpoint=srv.endpoint, time_to_live_s=90.0, preflight=False)
+        )
+        try:
+            await f1.acquire(Task(id="c1", image=POL_IMG))
+            order1: list[str] = []
+            orig_ttl_close_async = f1.backend._ttl.close_async
+            orig_clients_close1 = f1.backend._close_clients
+
+            async def _track_ttl_close_async():
+                order1.append("ttl_close")
+                await orig_ttl_close_async()
+
+            async def _track_clients_close1(clients):
+                order1.append("clients_close")
+                await orig_clients_close1(clients)
+
+            f1.backend._ttl.close_async = _track_ttl_close_async  # type: ignore[method-assign]
+            f1.backend._close_clients = _track_clients_close1  # type: ignore[method-assign]
+        finally:
+            await f1.close_async()
+        assert order1 == ["ttl_close", "clients_close"]
+        assert f1.backend._ttl._entries == {}
+        assert f1.backend._ttl._task is None
+        assert f1.backend._ttl._client is None
+        assert f1.backend._ttl._runner is None
+        assert _ttl_thread_names() == []
+
+        f2 = AsyncSandboxFleet(
+            FleetConfig(backend="substrate", endpoint=srv.endpoint, time_to_live_s=90.0, preflight=False)
+        )
+        try:
+            await f2.acquire(Task(id="c2", image=POL_IMG))
+            order2: list[str] = []
+            orig_ttl_close_sync = f2.backend._ttl.close_sync
+            orig_clients_close2 = f2.backend._close_clients
+
+            def _track_ttl_close_sync():
+                order2.append("ttl_close")
+                orig_ttl_close_sync()
+
+            async def _track_clients_close2(clients):
+                order2.append("clients_close")
+                await orig_clients_close2(clients)
+
+            f2.backend._ttl.close_sync = _track_ttl_close_sync  # type: ignore[method-assign]
+            f2.backend._close_clients = _track_clients_close2  # type: ignore[method-assign]
+        finally:
+            await asyncio.to_thread(f2.close)
+        assert order2 == ["ttl_close", "clients_close"]
+        assert f2.backend._ttl._entries == {}
+        assert f2.backend._ttl._task is None
+        assert f2.backend._ttl._client is None
+        assert f2.backend._ttl._runner is None
+        assert _ttl_thread_names() == []
+
+
+# ---------------------------------------------------------------------------
+# FL-63: AsyncSandboxFleet shared GetServerInfo across TTL and labels
+# ---------------------------------------------------------------------------
+
+
+async def test_fl63_async_shared_server_info_checks_ttl_and_labels(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """FL-63: AsyncSandboxFleet with both time_to_live_s and label_environments uses one GetServerInfo RPC."""
+    from .test_fleet_time_to_live import _FakeTtlClient
+
+    # 1. preflight() issues one GetServerInfo RPC and caches both checks for subsequent ops.
+    client = _FakeTtlClient(environment_store=True)
+    driver = SubstrateBackendDriver(client=client)
+    fleet = AsyncSandboxFleet(
+        FleetConfig(
+            backend="substrate",
+            time_to_live_s=120.0,
+            label_environments=True,
+            run_id="fl63-async-run",
+            owner="fl63-async-owner",
+            preflight=False,
+        ),
+        driver=driver,
+    )
+    try:
+        await fleet.preflight()
+        assert client.server_info_calls == 1
+        assert driver.time_to_live_s == 120.0
+        assert driver._environment_labels is not None
+        h = await fleet.acquire(Task(id="t1", image=POL_IMG))
+        await fleet.warm_image(POL_IMG2, replicas=1)
+        await fleet.set_pool_replicas(POL_IMG2, 2)
+        assert client.server_info_calls == 1
+        assert client.created[0]["time_to_live"] == 120.0
+        assert client.created[0]["labels"][FLEET_RUN_ID_LABEL] == "fl63-async-run"
+        assert client.created[0]["labels"][FLEET_OWNER_LABEL] == "fl63-async-owner"
+        await fleet.release(h)
+    finally:
+        await fleet.teardown()
+        await fleet.close_async()
+
+    # 2. setup() issues one GetServerInfo RPC.
+    client_setup = _FakeTtlClient(environment_store=True)
+    fleet_setup = AsyncSandboxFleet(
+        FleetConfig(
+            backend="substrate",
+            time_to_live_s=120.0,
+            label_environments=True,
+            preflight=False,
+            max_warmpool_replicas=1,
+        ),
+        driver=SubstrateBackendDriver(client=client_setup),
+    )
+    try:
+        await fleet_setup.setup([Task(id="t1", image=POL_IMG)])
+        assert client_setup.server_info_calls == 1
+    finally:
+        await fleet_setup.teardown()
+        await fleet_setup.close_async()
+
+    # 3. Lazy concurrent acquire_batch() issues one GetServerInfo RPC and reuses it.
+    client_lazy = _FakeTtlClient(environment_store=True)
+    orig_server_info = client_lazy.server_info
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _gated_server_info():
+        entered.set()
+        await release.wait()
+        return await orig_server_info()
+
+    monkeypatch.setattr(client_lazy, "server_info", _gated_server_info)
+    fleet_lazy = AsyncSandboxFleet(
+        FleetConfig(
+            backend="substrate",
+            time_to_live_s=120.0,
+            label_environments=True,
+            preflight=False,
+        ),
+        driver=SubstrateBackendDriver(client=client_lazy),
+    )
+    try:
+        batch_task = asyncio.create_task(
+            fleet_lazy.acquire_batch([Task(id=f"b-{i}", image=POL_IMG) for i in range(4)])
+        )
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        release.set()
+        handles = await batch_task
+        assert len(handles) == 4
+        assert client_lazy.server_info_calls == 1
+        for h in handles:
+            await fleet_lazy.release(h)
+    finally:
+        await fleet_lazy.teardown()
+        await fleet_lazy.close_async()
+
+    # 4. preflight_report() evaluates both checks from one GetServerInfo RPC across all feature combos.
+    combos = [
+        (("labels", "time_to_live"), False, "ok", "ok"),
+        (("labels",), False, "ok", "failed"),
+        (("time_to_live",), False, "failed", "ok"),
+        ((), False, "failed", "failed"),
+        ((), True, "failed", "failed"),
+    ]
+    for features, unimpl, exp_labels, exp_ttl in combos:
+        c = _FakeTtlClient(
+            environment_store=bool(features),
+            unimplemented_server_info=unimpl,
+            features_override=features,
+        )
+        drv = SubstrateBackendDriver(client=c)
+        f = AsyncSandboxFleet(
+            FleetConfig(
+                backend="substrate",
+                time_to_live_s=120.0,
+                label_environments=True,
+                preflight=False,
+            ),
+            driver=drv,
+        )
+        try:
+            rep = await f.preflight_report()
+            assert c.server_info_calls == 1
+            lbl_chk = rep.check("labels")
+            ttl_chk = rep.check("time_to_live")
+            assert lbl_chk is not None and lbl_chk.status == exp_labels
+            assert ttl_chk is not None and ttl_chk.status == exp_ttl
+            # Read-only: driver state and cached flags remain untouched.
+            assert drv.time_to_live_s is None
+            assert drv._environment_labels is None
+            assert f._fleet._ttl_ready is False
+            assert f._fleet._labels_checked is False
+            if exp_labels == "ok" and exp_ttl == "ok":
+                assert (await f.preflight_report(strict=True)).ok
+                assert c.server_info_calls == 2
+            else:
+                with pytest.raises(PreflightError) as err:
+                    await f.preflight_report(strict=True)
+                assert c.server_info_calls == 2
+                if exp_labels == "failed":
+                    assert "labels" in str(err.value)
+                if exp_ttl == "failed":
+                    assert "time_to_live" in str(err.value)
+                before = c.server_info_calls
+                with pytest.raises(PreflightError):
+                    await f.acquire(Task(id="t-fail", image=POL_IMG))
+                assert c.server_info_calls == before + 1
+                assert c.created == []
+        finally:
+            await f.close_async()
+
+    # 5. Connectivity failure skips both checks with 0 GetServerInfo calls.
+    c_conn = _FakeTtlClient(environment_store=True)
+    c_conn.preflight_fail = True
+    f_conn = AsyncSandboxFleet(
+        FleetConfig(
+            backend="substrate",
+            time_to_live_s=120.0,
+            label_environments=True,
+            preflight=False,
+        ),
+        driver=SubstrateBackendDriver(client=c_conn),
+    )
+    try:
+        rep_conn = await f_conn.preflight_report()
+        assert c_conn.server_info_calls == 0
+        assert rep_conn.check("connectivity").status == "failed"
+        assert rep_conn.check("labels").status == "skipped"
+        assert rep_conn.check("time_to_live").status == "skipped"
+    finally:
+        await f_conn.close_async()
+
+    # 6. Stalled GetServerInfo when both are enabled reports both features in timeout error.
+    c_stall = _FakeTtlClient(environment_store=True)
+
+    async def _stalled_server_info():
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(c_stall, "server_info", _stalled_server_info)
+    f_stall = AsyncSandboxFleet(
+        FleetConfig(
+            backend="substrate",
+            time_to_live_s=120.0,
+            label_environments=True,
+            preflight=False,
+        ),
+        driver=SubstrateBackendDriver(client=c_stall),
+    )
+    try:
+        with pytest.raises(
+            SandboxStartError, match="Timed out checking environment TTL and labels support"
+        ) as err_stall:
+            await f_stall.acquire(Task(id="t-stall", image=POL_IMG), timeout_s=0.05)
+        assert isinstance(err_stall.value.__cause__, (TimeoutError, asyncio.TimeoutError))
+        assert classify_fault(err_stall.value, FAULT_PHASE_BEFORE_EPISODE) == (
+            FAULT_TIER_BEFORE_EPISODE,
+            FAULT_CAT_CREATE_TIMEOUT,
+        )
+        assert len(f_stall._feature_check_inflight) == 0
+        assert c_stall.created == []
+    finally:
+        await f_stall.close_async()
+
+    # 7. run() with both time_to_live_s and label_environments uses one GetServerInfo RPC
+    # and fails before preflight_images_async when either feature is missing.
+    c_run_ok = _FakeTtlClient(environment_store=True)
+    f_run_ok = AsyncSandboxFleet(
+        FleetConfig(
+            backend="substrate",
+            time_to_live_s=120.0,
+            label_environments=True,
+            preflight=False,
+        ),
+        driver=SubstrateBackendDriver(client=c_run_ok),
+    )
+    try:
+        f_run_ok.load_tasks([Task(id="r1", image=POL_IMG)])
+        out = await f_run_ok.run(lambda _t, _h: "ok")
+        assert out == ["ok"]
+        assert c_run_ok.server_info_calls == 1
+    finally:
+        await f_run_ok.teardown()
+        await f_run_ok.close_async()
+
+    c_run_missing = _FakeTtlClient(environment_store=True, features_override=("labels",))
+    drv_missing = SubstrateBackendDriver(client=c_run_missing)
+    preflight_imgs: list[list[str]] = []
+
+    async def _spy_preflight_images(images, **kwargs):
+        preflight_imgs.append(list(images))
+        return None
+
+    monkeypatch.setattr(drv_missing, "preflight_images_async", _spy_preflight_images)
+    f_run_missing = AsyncSandboxFleet(
+        FleetConfig(
+            backend="substrate",
+            time_to_live_s=120.0,
+            label_environments=True,
+            preflight=True,
+        ),
+        driver=drv_missing,
+    )
+    try:
+        f_run_missing.load_tasks([Task(id="r2", image=POL_IMG)])
+        with pytest.raises(PreflightError, match="--environment-store=configmaps"):
+            await f_run_missing.run(lambda _t, _h: "ok")
+        assert c_run_missing.server_info_calls == 1
+        assert preflight_imgs == []
+        assert c_run_missing.created == []
+    finally:
+        await f_run_missing.close_async()

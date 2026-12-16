@@ -296,6 +296,11 @@ However, `NotFoundError` for an id still in the renewal set (either in the renew
 - The driver increments `ate_env_fleet_ttl_lost_environments_total` (labels `("backend", "state")`,
   with `state` in `{"held", "pooled"}`) on `Observer`, and increments `RunReport.ttl_lost_held` or
   `RunReport.ttl_lost_pooled`.
+- Because the renewal loop never acquires `SubstrateBackendDriver._lock` (`TL-D`, `FL-6`), it leaves
+  a lost pooled id in `_warm_paused_pool` rather than mutating pool state from the renewal thread.
+  The warm-replica gauge and `pool_size()` therefore still count that id until the next claim
+  (`acquire_async` drops it on `NotFoundError` without double-counting the loss), pool drain, or
+  teardown.
 
 #### `RunReport.to_dict()` and Prometheus series contract
 
