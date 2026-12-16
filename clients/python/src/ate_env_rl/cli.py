@@ -24,7 +24,7 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from datetime import datetime, timezone
 from typing import Any, TypeVar
 
@@ -59,141 +59,357 @@ from .types import ReapReport, TeardownReport
 __all__ = ["main"]
 
 _T = TypeVar("_T")
+_R = TypeVar("_R")
+
+
+_SIGNAL_FORCE_AFTER_S = 1.0
+_SIGNAL_CLEANUP_TIMEOUT_S = 5.0
 
 
 class _TerminatedBySignal(Exception):
     """Raised after SIGTERM cancels the CLI coroutine so main exits with 143."""
 
 
-def _run_async(coro: Coroutine[Any, Any, _T]) -> _T:
+class _ForceExitSignal(KeyboardInterrupt):
+    """Raised when a follow-up signal arrives after the signal coalesce window."""
+
+
+def _run_async(
+    coro: Coroutine[Any, Any, _T],
+    *,
+    _signal_force_after_s: float = _SIGNAL_FORCE_AFTER_S,
+    _cleanup_timeout_s: float = _SIGNAL_CLEANUP_TIMEOUT_S,
+) -> _T:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        coro.close()
+        raise RuntimeError("_run_async() cannot be called from a running event loop")
+
+    sigint_num = getattr(signal, "SIGINT", None)
+    sigterm_num = getattr(signal, "SIGTERM", None)
     sigterm_received = False
     sigint_received = False
-    cancelled_by_sigterm = False
-    cancelled_by_sigint = False
+    aborted_by_signal = False
     cancel_requested = False
+    first_signal_at: float | None = None
+    allow_force_raise = False
+    force_exit_requested = False
+    forced_abort = False
+    coro_ref: Coroutine[Any, Any, _T] | None = coro
     active_loop: asyncio.AbstractEventLoop | None = None
     active_task: asyncio.Task[_T] | None = None
+    created_task: asyncio.Task[_T] | None = None
+    abort_future: asyncio.Future[None] | None = None
+    cleanup_timer: asyncio.TimerHandle | None = None
+    abort_timer: asyncio.TimerHandle | None = None
+    teardown_abort_future: asyncio.Future[None] | None = None
+    teardown_timer: asyncio.TimerHandle | None = None
 
-    def _cancel_active() -> None:
-        nonlocal cancel_requested
+    def _remaining_cleanup_budget() -> float | None:
+        if first_signal_at is None:
+            return None
+        return max(0.0, (first_signal_at + _cleanup_timeout_s) - time.monotonic())
+
+    def _trigger_force_abort() -> None:
+        nonlocal forced_abort
+        if active_task is not None and not active_task.done():
+            forced_abort = True
+            if abort_future is not None and not abort_future.done():
+                abort_future.set_result(None)
+        if teardown_abort_future is not None and not teardown_abort_future.done():
+            teardown_abort_future.set_result(None)
+
+    def _on_cleanup_timeout() -> None:
+        nonlocal abort_timer
+        if active_task is None or active_task.done():
+            return
+        active_task.cancel()
+        loop = active_loop
+        if loop is not None and not loop.is_closed():
+            grace_s = min(0.05, max(0.01, _cleanup_timeout_s / 4.0))
+            abort_timer = loop.call_later(grace_s, _trigger_force_abort)
+        else:
+            _trigger_force_abort()
+
+    def _on_signal_on_loop() -> None:
+        nonlocal cancel_requested, cleanup_timer, teardown_timer
+        loop = active_loop
         if not cancel_requested and active_task is not None:
             cancel_requested = True
             active_task.cancel()
+            if loop is not None and not loop.is_closed():
+                delay = _remaining_cleanup_budget()
+                cleanup_timer = loop.call_later(
+                    _cleanup_timeout_s if delay is None else delay,
+                    _on_cleanup_timeout,
+                )
+        if (
+            teardown_abort_future is not None
+            and not teardown_abort_future.done()
+            and teardown_timer is None
+            and loop is not None
+            and not loop.is_closed()
+        ):
+            delay = _remaining_cleanup_budget()
+            teardown_timer = loop.call_later(
+                _cleanup_timeout_s if delay is None else delay,
+                _trigger_force_abort,
+            )
 
-    def _on_sigterm_loop() -> None:
-        nonlocal sigterm_received
-        sigterm_received = True
-        _cancel_active()
-
-    def _on_sigint_loop() -> None:
-        nonlocal sigint_received
-        sigint_received = True
-        _cancel_active()
-
-    def _on_sigterm_outer(_signum: int, _frame: Any) -> None:
-        nonlocal sigterm_received
-        sigterm_received = True
+    def _on_signal(signum: int, _frame: Any) -> None:
+        nonlocal sigterm_received, sigint_received, first_signal_at
+        nonlocal allow_force_raise, force_exit_requested
+        if signum == sigterm_num:
+            sigterm_received = True
+        elif signum == sigint_num:
+            sigint_received = True
+        now = time.monotonic()
+        if first_signal_at is None:
+            first_signal_at = now
+        elif allow_force_raise and (now - first_signal_at) >= _signal_force_after_s:
+            allow_force_raise = False
+            force_exit_requested = True
+            loop = active_loop
+            if loop is not None and not loop.is_closed():
+                try:
+                    loop.call_soon_threadsafe(_trigger_force_abort)
+                except RuntimeError:
+                    pass
+            raise _ForceExitSignal
         loop = active_loop
         if loop is not None and not loop.is_closed():
             try:
-                loop.call_soon_threadsafe(_cancel_active)
+                loop.call_soon_threadsafe(_on_signal_on_loop)
             except RuntimeError:
                 pass
 
-    def _on_sigint_outer(_signum: int, _frame: Any) -> None:
-        nonlocal sigint_received
-        sigint_received = True
-        loop = active_loop
-        if loop is not None and not loop.is_closed():
+    def _run_interruptible(fn: Callable[[], _R]) -> tuple[bool, _R | None]:
+        nonlocal allow_force_raise, forced_abort, aborted_by_signal
+        try:
             try:
-                loop.call_soon_threadsafe(_cancel_active)
-            except RuntimeError:
-                pass
+                allow_force_raise = True
+                return True, fn()
+            finally:
+                allow_force_raise = False
+        except _ForceExitSignal:
+            allow_force_raise = False
+            forced_abort = True
+            aborted_by_signal = True
+            return False, None
 
-    outer_installed: list[tuple[signal.Signals, Any, Any, Any]] = []
+    def _wait_tasks_bounded(
+        loop: asyncio.AbstractEventLoop,
+        tasks: list[asyncio.Task[Any]],
+    ) -> bool:
+        if not tasks:
+            return True
+        if force_exit_requested:
+            return False
+        budget = _remaining_cleanup_budget()
+        if budget is not None and budget <= 0.0:
+            return False
+
+        async def _waiter() -> bool:
+            nonlocal teardown_abort_future, teardown_timer
+            teardown_abort_future = loop.create_future()
+            try:
+                if first_signal_at is not None:
+                    delay = _remaining_cleanup_budget()
+                    teardown_timer = loop.call_later(
+                        0.0 if delay is None else delay,
+                        _trigger_force_abort,
+                    )
+                while True:
+                    pending = [t for t in tasks if not t.done()]
+                    if not pending:
+                        return True
+                    if teardown_abort_future.done() or force_exit_requested:
+                        return False
+                    await asyncio.wait(
+                        [*pending, teardown_abort_future],
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+            finally:
+                if teardown_timer is not None:
+                    teardown_timer.cancel()
+                    teardown_timer = None
+                teardown_abort_future = None
+
+        waiter_coro = _waiter()
+        try:
+            waiter_task = loop.create_task(waiter_coro)
+        except BaseException:
+            waiter_coro.close()
+            raise
+        return loop.run_until_complete(waiter_task)
+
+    def _await_bounded(
+        loop: asyncio.AbstractEventLoop,
+        coro_factory: Callable[[], Coroutine[Any, Any, Any]],
+    ) -> bool:
+        if force_exit_requested:
+            return False
+        budget = _remaining_cleanup_budget()
+        if budget is not None and budget <= 0.0:
+            return False
+        sub_coro = coro_factory()
+        try:
+            task = loop.create_task(sub_coro)
+        except BaseException:
+            sub_coro.close()
+            raise
+        if not _wait_tasks_bounded(loop, [task]):
+            return False
+        if not task.cancelled():
+            task.result()
+        return True
+
+    def _graceful_teardown(loop: asyncio.AbstractEventLoop) -> bool:
+        nonlocal active_loop
+        if force_exit_requested:
+            return False
+        active_loop = loop
+        try:
+            pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+            if pending:
+                for t in pending:
+                    t.cancel()
+                if not _wait_tasks_bounded(loop, pending):
+                    return False
+                for t in pending:
+                    if t.cancelled():
+                        continue
+                    exc = t.exception()
+                    if exc is not None:
+                        loop.call_exception_handler(
+                            {
+                                "message": "unhandled exception during _run_async() shutdown",
+                                "exception": exc,
+                                "task": t,
+                            }
+                        )
+            if not _await_bounded(loop, loop.shutdown_asyncgens):
+                return False
+            return _await_bounded(loop, loop.shutdown_default_executor)
+        finally:
+            active_loop = None
+
+    def _forced_teardown(loop: asyncio.AbstractEventLoop) -> None:
+        pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+        for _ in range(2):
+            if not pending:
+                break
+            for t in pending:
+                t.cancel()
+            loop.run_until_complete(asyncio.wait(pending, timeout=0.05))
+            pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+        for t in asyncio.all_tasks(loop):
+            t._log_destroy_pending = False
+        loop.set_exception_handler(lambda _loop, _ctx: None)
+
+    outer_installed: list[tuple[signal.Signals, Any]] = []
 
     async def _runner() -> _T | None:
-        nonlocal active_loop, active_task, cancelled_by_sigterm, cancelled_by_sigint
+        nonlocal active_loop, active_task, created_task, abort_future, coro_ref
+        nonlocal aborted_by_signal
         loop = asyncio.get_running_loop()
-        loop_installed: list[tuple[signal.Signals, Any]] = []
+        if sigterm_received or sigint_received:
+            aborted_by_signal = True
+            return None
+        abort_future = loop.create_future()
+        assert coro_ref is not None
+        active_task = loop.create_task(coro_ref)
+        coro_ref = None
+        created_task = active_task
+        active_loop = loop
+        if sigterm_received or sigint_received:
+            _on_signal_on_loop()
         try:
-            for signum, _prev, outer_handler, loop_handler in outer_installed:
-                try:
-                    loop.add_signal_handler(signum, loop_handler)
-                    loop_installed.append((signum, outer_handler))
-                except (NotImplementedError, RuntimeError, ValueError):
-                    continue
-            if sigterm_received:
-                cancelled_by_sigterm = True
-                return None
-            if sigint_received:
-                cancelled_by_sigint = True
-                return None
-            active_loop = loop
-            active_task = loop.create_task(coro)
-            if sigterm_received or sigint_received:
-                _cancel_active()
-            return await active_task
+            done, _ = await asyncio.wait(
+                {active_task, abort_future},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if active_task in done:
+                return active_task.result()
+            aborted_by_signal = True
+            return None
         except asyncio.CancelledError:
-            if sigterm_received:
-                cancelled_by_sigterm = True
-                return None
-            if sigint_received:
-                cancelled_by_sigint = True
+            if sigterm_received or sigint_received:
+                aborted_by_signal = True
                 return None
             raise
         finally:
+            if cleanup_timer is not None:
+                cleanup_timer.cancel()
+            if abort_timer is not None:
+                abort_timer.cancel()
             active_task = None
             active_loop = None
-            for signum, outer_handler in reversed(loop_installed):
-                loop.remove_signal_handler(signum)
-                signal.signal(signum, outer_handler)
+            abort_future = None
 
-    runner_coro: Coroutine[Any, Any, _T | None] | None = None
+    loop: asyncio.AbstractEventLoop | None = None
+    runner_task: asyncio.Task[_T | None] | None = None
+    result: _T | None = None
     try:
-        # Guard SIGINT and SIGTERM outside asyncio.run so asyncio.Runner.run never
-        # installs Runner._on_sigint and late signals during grpc.aio / Runner.close
-        # teardown neither raise tracebacks nor hit SIG_DFL before main prints guidance.
+        # Guard SIGINT and SIGTERM across loop execution and teardown so late signals
+        # during grpc.aio channel close and loop shutdown neither raise tracebacks nor
+        # hit SIG_DFL before _run_async returns.
         if threading.current_thread() is threading.main_thread():
-            for signum, outer_handler, loop_handler in (
-                (getattr(signal, "SIGINT", None), _on_sigint_outer, _on_sigint_loop),
-                (getattr(signal, "SIGTERM", None), _on_sigterm_outer, _on_sigterm_loop),
-            ):
+            for signum in (sigint_num, sigterm_num):
                 if signum is None:
                     continue
                 prev = signal.getsignal(signum)
-                if prev == signal.SIG_IGN:
+                if prev is None or prev == signal.SIG_IGN:
                     continue
                 try:
-                    signal.signal(signum, outer_handler)
-                    outer_installed.append((signum, prev, outer_handler, loop_handler))
+                    signal.signal(signum, _on_signal)
+                    outer_installed.append((signum, prev))
                 except (OSError, RuntimeError, ValueError):
                     continue
-        runner_coro = _runner()
-        result = asyncio.run(runner_coro)
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        runner_task = loop.create_task(_runner())
+        ok, result = _run_interruptible(lambda: loop.run_until_complete(runner_task))
+        if not ok:
+            result = None
     finally:
         try:
-            if runner_coro is not None:
-                runner_coro.close()
+            if loop is not None:
+                try:
+                    if not forced_abort:
+                        td_ok, td_done = _run_interruptible(
+                            lambda: _graceful_teardown(loop)
+                        )
+                        if not td_ok or not td_done:
+                            forced_abort = True
+                            if sigterm_received or sigint_received:
+                                aborted_by_signal = True
+                    if forced_abort:
+                        _forced_teardown(loop)
+                finally:
+                    for t in (created_task, runner_task):
+                        if t is not None and t.done() and not t.cancelled():
+                            t.exception()
+                    created_task = None
+                    runner_task = None
+                    asyncio.set_event_loop(None)
+                    loop.close()
         finally:
             try:
-                coro.close()
+                if coro_ref is not None:
+                    coro_ref.close()
             finally:
-                for signum, prev, _outer_handler, _loop_handler in reversed(outer_installed):
-                    if prev is None:
-                        fallback = (
-                            signal.default_int_handler
-                            if signum == signal.SIGINT
-                            else signal.SIG_DFL
-                        )
-                        signal.signal(signum, fallback)
-                    else:
-                        signal.signal(signum, prev)
+                for signum, prev in reversed(outer_installed):
+                    signal.signal(signum, prev)
 
-    if cancelled_by_sigterm or (cancelled_by_sigint and sigterm_received):
-        raise _TerminatedBySignal
-    if cancelled_by_sigint:
-        raise KeyboardInterrupt
+    if aborted_by_signal:
+        if sigterm_received:
+            raise _TerminatedBySignal
+        if sigint_received:
+            raise KeyboardInterrupt
     return result  # type: ignore[return-value]
 
 

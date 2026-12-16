@@ -1790,7 +1790,10 @@ user needs to know across them.
   in-flight RPCs, print `ate-env-fleet verify` guidance on stderr, and exit
   `130` without stalling in shutdown or printing teardown tracebacks; repeated
   `SIGTERM` signals during shutdown also keep `ate-env-fleet verify` guidance
-  and exit `143` (docs/plans/fleet-sdk/acceptance-criteria.md, FL-75, #205).
+  and exit `143`. Post-signal cleanup is bounded to `5` s and can be aborted
+  immediately by a follow-up `SIGINT` or `SIGTERM` arriving at least `1` s
+  after the first signal (docs/plans/fleet-sdk/acceptance-criteria.md, FL-75,
+  #205).
 - `ate-env-guest`: `StreamProcessOutput` reads at most 1 MiB of a spool at a
   time and sends each read as one `stdout` or `stderr` message. Before, it
   sent all output since the last read as one message, and a read of more
