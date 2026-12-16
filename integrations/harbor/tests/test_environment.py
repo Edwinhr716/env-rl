@@ -1100,6 +1100,31 @@ async def test_tool_paths_profile_can_be_disabled(fake, make_env, tmp_path):
         (grpc.StatusCode.INVALID_ARGUMENT, "bad arg", (), SandboxProtocolError, False, None),
         (grpc.StatusCode.PERMISSION_DENIED, "denied", (), SandboxProtocolError, False, None),
         (grpc.StatusCode.FAILED_PRECONDITION, "bad state", (), SandboxProtocolError, False, None),
+        (grpc.StatusCode.RESOURCE_EXHAUSTED, "quota exceeded", (), SandboxProtocolError, False, None),
+        (
+            grpc.StatusCode.RESOURCE_EXHAUSTED,
+            "maximum concurrent processes limit reached (10); wait for running processes to exit or signal them",
+            (),
+            RpcError,
+            None,
+            None,
+        ),
+        (
+            grpc.StatusCode.UNAVAILABLE,
+            "maximum concurrent processes limit reached (10); wait for running processes to exit or signal them",
+            (),
+            SandboxUnavailableError,
+            True,
+            None,
+        ),
+        (
+            grpc.StatusCode.RESOURCE_EXHAUSTED,
+            "prefix: maximum concurrent processes limit reached (10); wait for running processes to exit or signal them",
+            (),
+            SandboxProtocolError,
+            False,
+            None,
+        ),
         (
             grpc.StatusCode.NOT_FOUND,
             'executable "missing-cmd" not found',
@@ -1143,6 +1168,8 @@ async def test_hb48_exec_maps_lost_sandbox_via_guest_infra_error(
             assert err.sandbox_id == env.env_id
         else:
             assert not isinstance(err, InfrastructureError)
+            if expected_cls is RpcError:
+                assert err.code == code
         if expected_reason is not None:
             assert isinstance(err, SandboxStartError)
             assert err.reason == expected_reason
@@ -1333,6 +1360,134 @@ async def test_hb49_guest_fs_internal_stays_rpc_error_while_transport_internal_m
         await env.stop(delete=True)
 
 
+@pytest.mark.parametrize(
+    ("op", "code", "message", "expected_cls"),
+    [
+        (
+            "download_file",
+            grpc.StatusCode.PERMISSION_DENIED,
+            'access denied: path "/etc/passwd" is outside sandbox root directory "/work"',
+            PermissionDeniedError,
+        ),
+        (
+            "download_file",
+            grpc.StatusCode.PERMISSION_DENIED,
+            'permission denied reading "/root/secret"',
+            PermissionDeniedError,
+        ),
+        (
+            "upload_file",
+            grpc.StatusCode.PERMISSION_DENIED,
+            'permission denied opening "/root/secret": permission denied',
+            PermissionDeniedError,
+        ),
+        (
+            "download_file",
+            grpc.StatusCode.PERMISSION_DENIED,
+            "caller not allowed in atespace",
+            SandboxProtocolError,
+        ),
+        (
+            "upload_file",
+            grpc.StatusCode.PERMISSION_DENIED,
+            "caller not allowed in atespace",
+            SandboxProtocolError,
+        ),
+        (
+            "download_file",
+            grpc.StatusCode.INVALID_ARGUMENT,
+            "file path cannot be empty",
+            InvalidArgumentError,
+        ),
+        (
+            "upload_file",
+            grpc.StatusCode.INVALID_ARGUMENT,
+            "seek_offset cannot be negative",
+            InvalidArgumentError,
+        ),
+        (
+            "upload_file",
+            grpc.StatusCode.INVALID_ARGUMENT,
+            "no file data received",
+            InvalidArgumentError,
+        ),
+        (
+            "download_file",
+            grpc.StatusCode.INVALID_ARGUMENT,
+            "invalid environment id",
+            SandboxProtocolError,
+        ),
+        (
+            "upload_file",
+            grpc.StatusCode.INVALID_ARGUMENT,
+            "invalid environment id",
+            SandboxProtocolError,
+        ),
+        (
+            "download_file",
+            grpc.StatusCode.UNAVAILABLE,
+            'permission denied reading "/root/secret"',
+            SandboxUnavailableError,
+        ),
+        (
+            "download_file",
+            grpc.StatusCode.NOT_FOUND,
+            "file path cannot be empty",
+            CommandStartError,
+        ),
+        (
+            "upload_file",
+            grpc.StatusCode.UNAVAILABLE,
+            "file path cannot be empty",
+            SandboxUnavailableError,
+        ),
+        (
+            "download_file",
+            grpc.StatusCode.RESOURCE_EXHAUSTED,
+            "maximum concurrent processes limit reached (10); wait for running processes to exit or signal them",
+            SandboxProtocolError,
+        ),
+    ],
+)
+async def test_hb49_guest_fs_perm_and_invalid_arg_stay_raw_while_api_errors_map(
+    fake, make_env, tmp_path, op, code, message, expected_cls
+):
+    """HB-49: guest filesystem PERMISSION_DENIED and INVALID_ARGUMENT stay raw; API refusals map."""
+    env = make_env()
+    await env.start(force_build=False)
+    src_file = tmp_path / "local.txt"
+    src_file.write_text("hello")
+    remote_file = make_env.work / "remote.txt"
+    remote_file.write_text("remote")
+    try:
+        # Use root-level target for upload_file so _mkdir is skipped and write_file sees the error.
+        target_path = "/up.txt" if op == "upload_file" else str(remote_file)
+        fake.state.guest_error = (code, message, ())
+        with pytest.raises(expected_cls) as exc_info:
+            if op == "upload_file":
+                await env.upload_file(src_file, target_path)
+            else:
+                await env.download_file(target_path, tmp_path / "dl.txt")
+        err = exc_info.value
+        assert type(err) is expected_cls
+        if issubclass(expected_cls, InfrastructureError):
+            assert isinstance(err, InfrastructureError)
+            assert err.retryable is (expected_cls is SandboxUnavailableError)
+            assert err.sandbox_id == env.env_id
+        else:
+            assert not isinstance(err, InfrastructureError)
+
+        # File-op exemptions do not apply to command calls (file_op=False).
+        if code in (grpc.StatusCode.PERMISSION_DENIED, grpc.StatusCode.INVALID_ARGUMENT):
+            with pytest.raises(SandboxProtocolError) as exec_exc:
+                await env.exec("echo hi")
+            assert exec_exc.value.retryable is False
+            assert exec_exc.value.sandbox_id == env.env_id
+    finally:
+        fake.state.guest_error = None
+        await env.stop(delete=True)
+
+
 @pytest.mark.parametrize("op", ["upload_dir", "download_dir"])
 @pytest.mark.parametrize(
     ("make_exc", "expected_cls", "expected_reason"),
@@ -1509,6 +1664,19 @@ async def test_hb50_create_maps_retryable_rpc_errors_and_keeps_others(fake, make
     assert type(unauth_exc.value) is RpcError
     assert unauth_exc.value.code == grpc.StatusCode.UNAUTHENTICATED
 
+    fake.state.create_code = grpc.StatusCode.RESOURCE_EXHAUSTED
+    quota_env = make_env()
+    with pytest.raises(RpcError) as quota_exc:
+        await quota_env.start(force_build=False)
+    assert type(quota_exc.value) is RpcError
+    assert quota_exc.value.code == grpc.StatusCode.RESOURCE_EXHAUSTED
+
+    fake.state.create_code = grpc.StatusCode.NOT_FOUND
+    missing_env = make_env()
+    with pytest.raises(NotFoundError) as missing_exc:
+        await missing_env.start(force_build=False)
+    assert type(missing_exc.value) is NotFoundError
+
     fake.state.create_code = grpc.StatusCode.FAILED_PRECONDITION
     precond_env = make_env()
     with pytest.raises(FailedPreconditionError) as precond_exc:
@@ -1644,6 +1812,13 @@ async def test_hb50_probes_propagate_lost_sandbox_during_start(
         (lambda: RpcError("aborted", grpc.StatusCode.ABORTED), SandboxUnavailableError, True),
         (lambda: RpcError("RST_STREAM", grpc.StatusCode.INTERNAL), SandboxUnavailableError, True),
         (lambda: PermissionDeniedError("permission denied"), None, False),
+        (
+            lambda: PermissionDeniedError(
+                'permission denied opening "/etc/profile.d/zz-harbor-tools.sh": permission denied'
+            ),
+            None,
+            False,
+        ),
         (lambda: InvalidArgumentError("bad arg"), None, False),
         (lambda: FailedPreconditionError("bad state"), None, False),
         (lambda: NotFoundError('directory "/etc/profile.d" missing'), None, False),
@@ -2040,6 +2215,26 @@ _MISSING_FILE_PATH = st.one_of(
             st.sampled_from(["open file", "read file", "create file", "write to file"]),
         ),
         st.tuples(
+            st.just("guest_fs_perm_denied"),
+            st.sampled_from(
+                [
+                    'access denied: path "/etc/passwd" is outside sandbox root directory "/work"',
+                    'permission denied reading "/root/secret"',
+                    'permission denied opening "/root/secret": permission denied',
+                ]
+            ),
+        ),
+        st.tuples(
+            st.just("guest_fs_invalid_arg"),
+            st.sampled_from(
+                [
+                    "file path cannot be empty",
+                    "seek_offset cannot be negative",
+                    "no file data received",
+                ]
+            ),
+        ),
+        st.tuples(
             st.just("guest_proc_start_internal"),
             st.sampled_from(
                 [
@@ -2051,6 +2246,7 @@ _MISSING_FILE_PATH = st.one_of(
                 ]
             ),
         ),
+        st.tuples(st.just("guest_proc_cap"), st.integers(min_value=1, max_value=256)),
         st.tuples(st.just("process_exited"), st.just("has exited")),
         st.tuples(st.just("non_exit_failed_precond"), st.just("wrong state")),
         st.tuples(st.just("invalid_arg"), st.just("bad arg")),
@@ -2060,14 +2256,24 @@ _MISSING_FILE_PATH = st.one_of(
         st.tuples(st.just("guest_timeout"), st.just(137)),
     ),
 )
-@settings(max_examples=150, deadline=None)
+@settings(max_examples=200, deadline=None)
 def test_hb53_prop_error_classification_invariants(tmp_path_factory, op, outcome):
     """HB-53: lost-sandbox vs non-infrastructure classification invariants across command and file ops."""
     from harbor.models.trial.paths import TrialPaths
 
     kind, detail = outcome
-    assume(not (kind in ("guest_exit", "guest_timeout", "guest_proc_start_internal") and op != "exec"))
-    assume(not (kind in ("missing_file", "guest_fs_internal") and op == "exec"))
+    assume(
+        not (
+            kind in ("guest_exit", "guest_timeout", "guest_proc_start_internal", "guest_proc_cap")
+            and op != "exec"
+        )
+    )
+    assume(
+        not (
+            kind in ("missing_file", "guest_fs_internal", "guest_fs_perm_denied", "guest_fs_invalid_arg")
+            and op == "exec"
+        )
+    )
 
     tmp_dir = tmp_path_factory.mktemp("hb53")
     env_dir = tmp_dir / "environment"
@@ -2104,8 +2310,17 @@ def test_hb53_prop_error_classification_invariants(tmp_path_factory, op, outcome
             return NotFoundError(f"file {json.dumps(detail)} not found")
         if kind == "guest_fs_internal":
             return RpcError(f'failed to {detail} "/tmp/target": read-only file system', grpc.StatusCode.INTERNAL)
+        if kind == "guest_fs_perm_denied":
+            return PermissionDeniedError(detail)
+        if kind == "guest_fs_invalid_arg":
+            return InvalidArgumentError(detail)
         if kind == "guest_proc_start_internal":
             return RpcError(f"{detail}: chdir /missing: no such file or directory", grpc.StatusCode.INTERNAL)
+        if kind == "guest_proc_cap":
+            return RpcError(
+                f"maximum concurrent processes limit reached ({detail}); wait for running processes to exit or signal them",
+                grpc.StatusCode.RESOURCE_EXHAUSTED,
+            )
         if kind == "process_exited":
             return ProcessExitedError(detail)
         if kind == "non_exit_failed_precond":
@@ -2125,7 +2340,11 @@ def test_hb53_prop_error_classification_invariants(tmp_path_factory, op, outcome
         # For upload_file, fail on write_file (let _mkdir succeed); for download_dir, fail on read_file_bytes if missing_file.
         if op == "upload_file" and call_kind == "shell" and "mkdir -p" in arg:
             return ShellResult(stdout="", stderr="", exit_code=0, timed_out=False)
-        if op == "download_dir" and call_kind == "shell" and kind in ("missing_file", "guest_fs_internal"):
+        if (
+            op == "download_dir"
+            and call_kind == "shell"
+            and kind in ("missing_file", "guest_fs_internal", "guest_fs_perm_denied", "guest_fs_invalid_arg")
+        ):
             return ShellResult(stdout="", stderr="", exit_code=0, timed_out=False)
         if kind == "guest_exit":
             return ShellResult(stdout="", stderr="err", exit_code=detail, timed_out=False)
@@ -2193,6 +2412,16 @@ def test_hb53_prop_error_classification_invariants(tmp_path_factory, op, outcome
         assert type(err) is RpcError
         assert err.code == grpc.StatusCode.INTERNAL
         assert not isinstance(err, InfrastructureError)
+    elif kind == "guest_fs_perm_denied":
+        assert type(err) is PermissionDeniedError
+        assert not isinstance(err, InfrastructureError)
+    elif kind == "guest_fs_invalid_arg":
+        assert type(err) is InvalidArgumentError
+        assert not isinstance(err, InfrastructureError)
+    elif kind == "guest_proc_cap":
+        assert type(err) is RpcError
+        assert err.code == grpc.StatusCode.RESOURCE_EXHAUSTED
+        assert not isinstance(err, InfrastructureError)
     elif kind == "process_exited":
         assert type(err) is ProcessExitedError
         assert not isinstance(err, InfrastructureError)
@@ -2213,8 +2442,13 @@ def test_hb53_prop_error_classification_invariants(tmp_path_factory, op, outcome
 
 
 def test_hb49_guest_filesystem_regexes_match_service_go():
-    """HB-49: pin _GUEST_MISSING_FILE_RE and _GUEST_FS_INTERNAL_RE to guest/filesystem/service.go."""
-    from ate_env_harbor.environment import _GUEST_FS_INTERNAL_RE, _GUEST_MISSING_FILE_RE
+    """HB-49: pin guest filesystem regexes to guest/filesystem/service.go."""
+    from ate_env_harbor.environment import (
+        _GUEST_FS_INTERNAL_RE,
+        _GUEST_FS_INVALID_ARG_RE,
+        _GUEST_FS_PERMISSION_DENIED_RE,
+        _GUEST_MISSING_FILE_RE,
+    )
 
     service_go = Path(__file__).resolve().parents[3] / "guest" / "filesystem" / "service.go"
     if not service_go.exists():
@@ -2236,14 +2470,43 @@ def test_hb49_guest_filesystem_regexes_match_service_go():
         sample = fmt.replace("%q", '"/testbed/file.py"').replace("%v", "read-only file system")
         assert _GUEST_FS_INTERNAL_RE.match(sample), f"unmatched Internal format: {fmt!r}"
 
+    perm_fmts = re.findall(r'status\.Errorf?\(codes\.PermissionDenied,\s*"([^"]+)"', src)
+    assert perm_fmts, "expected codes.PermissionDenied formats in guest/filesystem/service.go"
+    for fmt in perm_fmts:
+        sample = fmt.replace("%q", '"/testbed/file.py"').replace("%v", "permission denied")
+        assert _GUEST_FS_PERMISSION_DENIED_RE.match(sample), f"unmatched PermissionDenied format: {fmt!r}"
+        escaped_sample = fmt.replace("%q", '"/a\\"b/file.py"').replace("%v", "permission denied")
+        assert _GUEST_FS_PERMISSION_DENIED_RE.match(escaped_sample), (
+            f"unmatched escaped-quote PermissionDenied format: {fmt!r}"
+        )
+        if "%v" not in fmt:
+            assert not _GUEST_FS_PERMISSION_DENIED_RE.match(sample + "\n"), (
+                f"trailing newline should not match PermissionDenied format: {fmt!r}"
+            )
+    assert not _GUEST_FS_PERMISSION_DENIED_RE.match("permission denied")
+    assert not _GUEST_FS_PERMISSION_DENIED_RE.match('permission denied opening "/testbed/file.py"')
+
+    invalid_fmts = re.findall(r'status\.Errorf?\(codes\.InvalidArgument,\s*"([^"]+)"', src)
+    assert invalid_fmts, "expected codes.InvalidArgument formats in guest/filesystem/service.go"
+    for fmt in invalid_fmts:
+        assert _GUEST_FS_INVALID_ARG_RE.match(fmt), f"unmatched InvalidArgument format: {fmt!r}"
+        assert not _GUEST_FS_INVALID_ARG_RE.match(fmt + "\n"), (
+            f"trailing newline should not match InvalidArgument format: {fmt!r}"
+        )
+    assert not _GUEST_FS_INVALID_ARG_RE.match("bad arg")
+
 
 def test_hb48_guest_process_start_regex_matches_tracker_go(make_env):
-    """HB-48: pin _GUEST_PROCESS_START_INTERNAL_RE to Tracker.Start in guest/process/tracker.go."""
-    from ate_env_harbor.environment import _GUEST_PROCESS_START_INTERNAL_RE
+    """HB-48: pin _GUEST_PROCESS_START_INTERNAL_RE and _GUEST_PROCESS_CAP_RE to guest/process."""
+    from ate_env_harbor.environment import (
+        _GUEST_PROCESS_CAP_RE,
+        _GUEST_PROCESS_START_INTERNAL_RE,
+    )
 
     tracker_go = Path(__file__).resolve().parents[3] / "guest" / "process" / "tracker.go"
-    if not tracker_go.exists():
-        pytest.skip("guest/process/tracker.go not present outside monorepo checkout")
+    service_go = Path(__file__).resolve().parents[3] / "guest" / "process" / "service.go"
+    if not tracker_go.exists() or not service_go.exists():
+        pytest.skip("guest/process Go files not present outside monorepo checkout")
     src = tracker_go.read_text()
     match = re.search(r"func \(t \*Tracker\) Start\(.*?\n\}\n", src, re.DOTALL)
     assert match, "expected Tracker.Start in guest/process/tracker.go"
@@ -2271,3 +2534,29 @@ def test_hb48_guest_process_start_regex_matches_tracker_go(make_env):
             assert type(mapped) is SandboxUnavailableError
             assert mapped.retryable is True
             assert mapped.sandbox_id == env.env_id
+
+    err_match = re.search(r'ErrTooManyProcesses\s*=\s*errors\.New\("([^"]+)"\)', src)
+    assert err_match, "expected ErrTooManyProcesses in guest/process/tracker.go"
+    assert re.search(r'fmt\.Errorf\("%w \(%d\)",\s*ErrTooManyProcesses', match.group(0))
+    svc_src = service_go.read_text()
+    cap_match = re.search(
+        r'case\s+errors\.Is\(err,\s*ErrTooManyProcesses\):\s*\n\s*return\s+status\.Errorf\(codes\.ResourceExhausted,\s*"([^"]+)",\s*err\)',
+        svc_src,
+    )
+    assert cap_match, "expected ResourceExhausted ErrTooManyProcesses mapping in guest/process/service.go"
+    cap_msg = cap_match.group(1).replace("%v", f"{err_match.group(1)} (10)")
+    assert _GUEST_PROCESS_CAP_RE.match(cap_msg)
+    assert not _GUEST_PROCESS_CAP_RE.match("quota exceeded")
+    assert not _GUEST_PROCESS_CAP_RE.match(f"prefix: {cap_msg}")
+    cap_mapped = env._map_env_error(RpcError(cap_msg, grpc.StatusCode.RESOURCE_EXHAUSTED))
+    assert type(cap_mapped) is RpcError
+    assert not isinstance(cap_mapped, InfrastructureError)
+    wrong_code = env._map_env_error(RpcError(cap_msg, grpc.StatusCode.UNAVAILABLE))
+    assert type(wrong_code) is SandboxUnavailableError
+    assert wrong_code.retryable is True
+    file_op_cap = env._map_env_error(RpcError(cap_msg, grpc.StatusCode.RESOURCE_EXHAUSTED), file_op=True)
+    assert type(file_op_cap) is SandboxProtocolError
+    assert file_op_cap.retryable is False
+    quota_mapped = env._map_env_error(RpcError("quota exceeded", grpc.StatusCode.RESOURCE_EXHAUSTED))
+    assert type(quota_mapped) is SandboxProtocolError
+    assert quota_mapped.retryable is False

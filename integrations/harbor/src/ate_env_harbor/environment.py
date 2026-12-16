@@ -147,6 +147,15 @@ _GUEST_FS_INTERNAL_RE = re.compile(
     r'create file|seek in file|write to file|close file) '
     r'"(?:[^"\\]|\\.)*": '
 )
+# Guest ReadFile and WriteFile permission and argument formats from guest/filesystem/service.go.
+_GUEST_FS_PERMISSION_DENIED_RE = re.compile(
+    r'^(?:access denied: path "(?:[^"\\]|\\.)*" is outside sandbox root directory '
+    r'"(?:[^"\\]|\\.)*"\Z|permission denied reading "(?:[^"\\]|\\.)*"\Z'
+    r'|permission denied opening "(?:[^"\\]|\\.)*": )'
+)
+_GUEST_FS_INVALID_ARG_RE = re.compile(
+    r"^(?:file path cannot be empty|seek_offset cannot be negative|no file data received)\Z"
+)
 # Guest Tracker.Start command-start INTERNAL format from guest/process/tracker.go.
 # Only cmd.Start() ("starting process: ...") is a caller command-start failure; the
 # other Tracker.Start errors (log creation, PTY allocation, stdin pipe) are guest
@@ -155,6 +164,8 @@ _GUEST_FS_INTERNAL_RE = re.compile(
 # as EAGAIN ("starting process: fork/exec ...: resource temporarily unavailable")
 # carry the same prefix and also map to CommandStartError.
 _GUEST_PROCESS_START_INTERNAL_RE = re.compile(r"^starting process: ")
+# Guest Tracker.Start concurrent-process cap format from guest/process/tracker.go and service.go.
+_GUEST_PROCESS_CAP_RE = re.compile(r"^maximum concurrent processes limit reached \(")
 # Minimum interval between best-effort env.info() polls during _wait_ready.
 _STATE_CHECK_INTERVAL = 5.0
 # Bound on one control-plane env.info() lookup during readiness wait and suspend error confirmation.
@@ -986,11 +997,13 @@ class AteEnvEnvironment(BaseEnvironment):
     def _map_env_error(self, exc: EnvError, *, file_op: bool = False) -> EnvError:
         """Classify a lower-level EnvError through ``guest_infra_error``.
 
-        ``ProcessExitedError`` stays excluded from lost-sandbox mapping, a guest
-        missing-file ``NotFoundError`` or guest ReadFile/WriteFile ``INTERNAL``
-        filesystem error stays unmapped without running the lost-sandbox
-        heuristic, and a guest ``Tracker.Start`` ``starting process: `` ``INTERNAL``
-        failure maps to non-retryable ``CommandStartError``.
+        ``ProcessExitedError`` stays excluded from lost-sandbox mapping. On file
+        operations, guest missing-file ``NotFoundError`` and guest ReadFile/WriteFile
+        ``INTERNAL``, ``PermissionDeniedError``, and ``InvalidArgumentError``
+        failures stay unmapped without running the lost-sandbox heuristic. On
+        command calls, a guest ``Tracker.Start`` ``starting process: `` ``INTERNAL``
+        failure maps to non-retryable ``CommandStartError`` and a guest
+        concurrent-process cap ``RESOURCE_EXHAUSTED`` failure stays unmapped.
         """
         if isinstance(exc, ProcessExitedError):
             return exc
@@ -1003,12 +1016,27 @@ class AteEnvEnvironment(BaseEnvironment):
                 and _GUEST_FS_INTERNAL_RE.match(str(exc))
             ):
                 return exc
-        elif (
-            isinstance(exc, RpcError)
-            and exc.code == grpc.StatusCode.INTERNAL
-            and _GUEST_PROCESS_START_INTERNAL_RE.match(str(exc))
-        ):
-            return CommandStartError(str(exc), sandbox_id=self._env_id)
+            if (
+                isinstance(exc, PermissionDeniedError)
+                and _GUEST_FS_PERMISSION_DENIED_RE.match(str(exc))
+            ):
+                return exc
+            if (
+                isinstance(exc, InvalidArgumentError)
+                and _GUEST_FS_INVALID_ARG_RE.match(str(exc))
+            ):
+                return exc
+        elif isinstance(exc, RpcError):
+            if (
+                exc.code == grpc.StatusCode.INTERNAL
+                and _GUEST_PROCESS_START_INTERNAL_RE.match(str(exc))
+            ):
+                return CommandStartError(str(exc), sandbox_id=self._env_id)
+            if (
+                exc.code == grpc.StatusCode.RESOURCE_EXHAUSTED
+                and _GUEST_PROCESS_CAP_RE.match(str(exc))
+            ):
+                return exc
         return guest_infra_error(exc, self._env_id)
 
     def _raise_mapped(self, exc: EnvError, *, file_op: bool = False) -> NoReturn:

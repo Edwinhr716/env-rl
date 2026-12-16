@@ -334,7 +334,7 @@ infrastructure error subclasses:
 | --- | --- | --- |
 | `SandboxStartError` | `true` | The environment crashed (`reason == "crashed"` from `ate-env-start-failure: crashed` or control-plane state `CRASHED`) or failed to start. `exec` sends one call with zero retries on `SandboxStartError(reason="crashed")`. |
 | `SandboxUnavailableError` | `true` | The environment or actor is missing (`NOT_FOUND` naming the environment or actor), being deleted (`DELETING`), or unreachable (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, `INTERNAL`, `ABORTED`; during `start` create, also `UNKNOWN` and `CANCELLED`). |
-| `SandboxProtocolError` | `false` | After create (during readiness wait, `exec`, and file operations), the server rejected the request (`InvalidArgumentError`, `PermissionDeniedError` including guest filesystem permission errors, non-exit `FailedPreconditionError`, or another non-retryable gRPC status such as `UNAUTHENTICATED` or `RESOURCE_EXHAUSTED`). |
+| `SandboxProtocolError` | `false` | After create (during readiness wait, `exec`, and file operations), the server rejected the request (`InvalidArgumentError` and `PermissionDeniedError` except guest filesystem rejections on file operations, non-exit `FailedPreconditionError`, or another non-retryable gRPC status such as `UNAUTHENTICATED` or non-guest `RESOURCE_EXHAUSTED`). |
 | `CommandStartError` | `false` | A command or file call returned a `NotFoundError` other than `ProcessLostError` that neither names the environment/actor nor matches the guest missing-file format, or a command call returned a guest process-start `INTERNAL` error (`starting process: ...`, such as a missing working directory or executable). |
 | `ProcessLostError` | `true` | `exec` followed a command whose process the guest no longer has (`NOT_FOUND` such as `process "<id>" not found`, after a cold boot on resume or after the retention of exited processes ran out). The exit status is unknown. |
 
@@ -347,8 +347,8 @@ Other `start` and `stop` infrastructure outcomes:
 - A readiness deadline (`create_timeout_sec`) in `start` while the actor control-plane state is
   `RUNNING` keeps raising `TimeoutError`.
 - On `client.create` inside `start`, non-retryable API refusals (`FailedPreconditionError`,
-  `PermissionDeniedError`, `InvalidArgumentError`, and non-retryable `RpcError` such as
-  `UNAUTHENTICATED` and `RESOURCE_EXHAUSTED`) stay raw rather than mapping to
+  `NotFoundError`, `PermissionDeniedError`, `InvalidArgumentError`, and non-retryable `RpcError`
+  such as `UNAUTHENTICATED` and `RESOURCE_EXHAUSTED`) stay raw rather than mapping to
   `SandboxProtocolError`.
 - Direct callers of `stop(delete=False)` ignore `FailedPreconditionError` from `suspend` only
   after confirming the environment is `CRASHED`, `DELETING`, or `NotFound`.
@@ -356,9 +356,21 @@ Other `start` and `stop` infrastructure outcomes:
 Non-infrastructure outcomes stay unchanged:
 
 - In-guest command failures and timeouts (`return_code` 137) still return `ExecResult`.
-- Missing-file errors from the guest (`file "<path>" not found`) stay `NotFoundError`, even when the path contains `actor` or `environment` (such as `/testbed/factory.py`). Harbor's built-in error policy table already includes `NotFoundError` and `PermissionDeniedError` (for model providers: no grading, invalid reward, and no retry on 0.25 and 0.26), so a raw client error with either class name inherits that built-in policy if it escapes to the trial runner.
-- Guest filesystem `INTERNAL` errors from `ReadFile` and `WriteFile` (such as a read-only filesystem or opening a directory) stay `RpcError` instead of mapping to `SandboxUnavailableError`.
+- Missing-file errors from the guest (`file "<path>" not found`) stay `NotFoundError`, even when
+  the path contains `actor` or `environment` (such as `/testbed/factory.py`).
+- Guest filesystem `INTERNAL` errors from `ReadFile` and `WriteFile` (such as a read-only
+  filesystem or opening a directory) stay `RpcError`, guest filesystem permission errors (path
+  outside the sandbox root or permission denied reading or opening a file) stay
+  `PermissionDeniedError`, and guest filesystem argument rejections (empty path, negative
+  `seek_offset`, or empty write stream) stay `InvalidArgumentError`.
+- Guest concurrent-process limit rejections (`RESOURCE_EXHAUSTED` matching
+  `maximum concurrent processes limit reached (...)`) on command calls stay `RpcError` instead of
+  mapping to `SandboxProtocolError`.
 - `ProcessExitedError` stays excluded from lost-sandbox mapping.
+- Harbor's built-in error policy table already includes `NotFoundError` and `PermissionDeniedError`
+  (for model providers: no grading and invalid reward on 0.25 and 0.26, and no retry on 0.26;
+  Harbor 0.25 retries both when `max_retries` is greater than zero). A raw client error with either
+  class name inherits that built-in policy if it escapes to the trial runner.
 
 ### Trial grading on Harbor 0.25 and 0.26
 
@@ -396,9 +408,12 @@ override_error_policy:
 ```
 
 `TimeoutError` (from `start`'s `create_timeout_sec` deadline) and raw create errors (`RpcError`,
-`FailedPreconditionError`, `InvalidArgumentError`) are also unknown names in Harbor 0.26; add
-them to `override_error_policy` as well if you want trials that fail during `start` left ungraded
-(with `should_retry: false` on non-retryable create errors).
+`FailedPreconditionError`, `InvalidArgumentError`) are also unknown names in Harbor 0.26. Add them
+to `override_error_policy` if you want trials that fail during `start` left ungraded (with
+`should_retry: false` on non-retryable create errors). Note that Harbor matches policies by class
+name, so overriding `RpcError` or `InvalidArgumentError` also covers raw guest filesystem and
+process-limit errors of those types. `NotFoundError` and `PermissionDeniedError` already have
+built-in policies as noted above.
 
 ## Limits
 
