@@ -39,7 +39,27 @@ const (
 
 	probeRetryInitialBackoff = 200 * time.Millisecond
 	probeRetryMaxBackoff     = 500 * time.Millisecond
+
+	guestBootIDHexLen = 32
 )
+
+// validGuestBootID reports whether s matches the AE-27 format (16 bytes in
+// hex, 32 ASCII hexadecimal characters). Because the guest port is
+// unauthenticated, ProbeEnvironment drops any trailer value that does not
+// satisfy this format rather than failing marshaling on invalid UTF-8 or
+// reflecting unbounded guest bytes to callers (AE-25).
+func validGuestBootID(s string) bool {
+	if len(s) != guestBootIDHexLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
 
 func probeActorInfo(actor *ateapipb.Actor) (ateenvv1alpha.EnvironmentStatus, string, string) {
 	st := actor.GetStatus()
@@ -127,7 +147,8 @@ func (s *Server) ProbeEnvironment(ctx context.Context, req *ateenvv1alpha.ProbeE
 				}
 				gerr := toGRPCError(rerr)
 				readTimedOut := (readCtxErr != nil || !time.Now().Before(deadline)) &&
-					(errors.Is(rerr, context.DeadlineExceeded) || status.Code(gerr) == codes.DeadlineExceeded || status.Code(gerr) == codes.Canceled)
+					(errors.Is(rerr, context.DeadlineExceeded) || errors.Is(rerr, context.Canceled) ||
+						status.Code(gerr) == codes.DeadlineExceeded || status.Code(gerr) == codes.Canceled)
 				if !readTimedOut && !transientControlPlaneError(gerr) {
 					return nil, gerr
 				}
@@ -144,6 +165,9 @@ func (s *Server) ProbeEnvironment(ctx context.Context, req *ateenvv1alpha.ProbeE
 						Uid:         uid,
 					}, nil
 				}
+			}
+			if cerr := callerContextErr(ctx); cerr != nil {
+				return nil, cerr
 			}
 			if !time.Now().Before(deadline) {
 				return &ateenvv1alpha.ProbeEnvironmentResponse{
@@ -184,7 +208,7 @@ func (s *Server) ProbeEnvironment(ctx context.Context, req *ateenvv1alpha.ProbeE
 			}, nil
 		default:
 			var bootID string
-			if vals := trailer.Get(guestBootIDHeader); len(vals) > 0 {
+			if vals := trailer.Get(guestBootIDHeader); len(vals) == 1 && validGuestBootID(vals[0]) {
 				bootID = vals[0]
 			}
 			return &ateenvv1alpha.ProbeEnvironmentResponse{

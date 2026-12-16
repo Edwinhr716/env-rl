@@ -97,6 +97,17 @@ def guest_infra_error(e: Exception, env_id: str) -> InfrastructureError:
     return InfrastructureError(str(e), sandbox_id=env_id)
 
 
+_TRANSIENT_PROBE_CODES = frozenset(
+    {
+        grpc.StatusCode.UNAVAILABLE,
+        grpc.StatusCode.DEADLINE_EXCEEDED,
+        grpc.StatusCode.RESOURCE_EXHAUSTED,
+        grpc.StatusCode.ABORTED,
+        grpc.StatusCode.INTERNAL,
+    }
+)
+
+
 async def lost_sandbox_error(
     env: AteEnv,
     cause: BaseException | None = None,
@@ -108,8 +119,13 @@ async def lost_sandbox_error(
     a ``SandboxLostError`` (FL-88) for ``env.id`` with the ``reason`` and
     ``crash_reason`` of FL-92 and with ``cause.status`` when ``cause`` is an
     ``InfrastructureError``. Returns ``None`` when the probe shows the sandbox
-    alive or when the probe fails. Raises the client's ``RpcError`` for
-    ``UNIMPLEMENTED``, ``asyncio.CancelledError``, and bad ``timeout`` values.
+    alive or fails with a transient error (``RpcError`` with ``UNAVAILABLE``,
+    ``DEADLINE_EXCEEDED``, ``RESOURCE_EXHAUSTED``, ``ABORTED``, or ``INTERNAL``,
+    or a local ``TimeoutError``). Any other client error (including
+    ``RpcError`` with ``UNIMPLEMENTED`` or ``UNAUTHENTICATED``,
+    ``PermissionDeniedError``, ``FailedPreconditionError``, and
+    ``InvalidArgumentError``), ``asyncio.CancelledError``, and invalid
+    ``timeout`` values (``TypeError`` or ``ValueError``) are raised unchanged.
     """
     _grpc_timeout(timeout)
     cause_status = cause.status if isinstance(cause, InfrastructureError) else None
@@ -123,19 +139,14 @@ async def lost_sandbox_error(
             reason="deleted",
             crash_reason="",
         )
-    except asyncio.CancelledError:
-        raise
+    except TimeoutError:
+        return None
     except RpcError as e:
-        if e.code == grpc.StatusCode.UNIMPLEMENTED:
-            raise
-        return None
-    except Exception:
-        return None
+        if e.code in _TRANSIENT_PROBE_CODES:
+            return None
+        raise
 
-    mismatch_fn = getattr(env, "_identity_mismatch", None)
-    uid_mismatch, boot_mismatch = (
-        mismatch_fn(result.uid, result.guest_boot_id) if callable(mismatch_fn) else (False, False)
-    )
+    uid_mismatch, boot_mismatch = env._identity_mismatch(result.uid, result.guest_boot_id)
     if uid_mismatch:
         return SandboxLostError(
             f"sandbox {env.id} was replaced",

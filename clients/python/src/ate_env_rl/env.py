@@ -210,7 +210,7 @@ class Env:
             if not self._uid and uid:
                 self._uid = uid
             uid_mismatch = bool(self._uid and uid and uid != self._uid)
-            if not self._guest_boot_id and guest_boot_id and not uid_mismatch:
+            if not self._guest_boot_id and guest_boot_id and (not self._uid or uid == self._uid):
                 self._guest_boot_id = guest_boot_id
             boot_mismatch = bool(
                 self._guest_boot_id and guest_boot_id and guest_boot_id != self._guest_boot_id
@@ -230,7 +230,8 @@ class Env:
 
         Does not wake a suspended environment; as ``Client.probe``. Keeps the
         first non-empty ``uid`` and ``guest_boot_id`` observed on this ``Env``
-        for ``is_alive``.
+        for ``is_alive``, recording a ``guest_boot_id`` only when no ``uid`` is
+        kept yet or ``uid`` matches the kept one.
         """
         result = await self._client.probe(self._id, atespace=self._atespace, timeout=timeout)
         self._record_and_compare_identity(result.uid, result.guest_boot_id)

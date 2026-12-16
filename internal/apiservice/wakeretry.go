@@ -216,6 +216,8 @@ func setStartFailure(ctx context.Context, reason string) {
 	_ = grpc.SetTrailer(ctx, metadata.Pairs(StartFailureKey, reason))
 }
 
+const wakeProbeProcessID = "ate-env-wake-probe"
+
 // ensureAwake sends a trivial request to the environment's guest over conn
 // and repeats it while the router answers Unavailable, which is what an
 // expired parking budget and a guest that is not yet listening both look
@@ -264,8 +266,6 @@ func setStartFailure(ctx context.Context, reason string) {
 // With Metrics set, a wait (a first probe that found the guest unreachable)
 // is observed in ate_env_api_wake_wait_seconds with its outcome, and the
 // guest's first answer after CreateEnvironment ends create_to_ready.
-const wakeProbeProcessID = "ate-env-wake-probe"
-
 func (s *Server) ensureAwake(ctx context.Context, conn *grpc.ClientConn, atespace, id string) error {
 	client := ateenvv1alpha.NewProcessServiceClient(conn)
 	probe := func(ctx context.Context) error {

@@ -146,7 +146,9 @@ func (e *Env) CheckEgress(ctx context.Context, hostnames []string) ([]*ateenvv1a
 
 // Probe checks the environment's status, guest reachability, and identity
 // without waking a suspended environment; see Client.Probe. The first
-// non-empty UID and guest boot ID returned are kept on e for IsAlive.
+// non-empty UID and guest boot ID returned are kept on e for IsAlive,
+// recording a guest boot ID only when no UID is kept yet or the response UID
+// matches the kept one.
 func (e *Env) Probe(ctx context.Context) (*ateenvv1alpha.ProbeEnvironmentResponse, error) {
 	resp, err := e.client.probe(ctx, e.conn, e.atespace, e.id)
 	if err != nil {
@@ -198,7 +200,7 @@ func (e *Env) recordAndCompareIdentity(uid, bootID string) (uidMismatch, bootIDM
 		uidMismatch = true
 	}
 	if e.guestBootID == "" {
-		if bootID != "" && !uidMismatch {
+		if bootID != "" && (e.uid == "" || uid == e.uid) {
 			e.guestBootID = bootID
 		}
 	} else if bootID != "" && bootID != e.guestBootID {

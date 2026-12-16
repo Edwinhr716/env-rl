@@ -415,6 +415,97 @@ func TestAE25ProbeOlderGuestHasNoBootID(t *testing.T) {
 	}
 }
 
+// TestAE25ProbeInvalidBootIDTrailerIgnored checks AE-25: ProbeEnvironment
+// accepts only a single 32-character hexadecimal x-ate-env-guest-boot-id
+// trailer value and returns an empty guest_boot_id (still GUEST_PROBE_REACHABLE,
+// never an error) for invalid UTF-8, non-hex, wrong-length, oversized, or
+// multiple trailer values.
+func TestAE25ProbeInvalidBootIDTrailerIgnored(t *testing.T) {
+	te := newFullTestEnv(t)
+	ctx := context.Background()
+
+	if _, err := te.envClient.CreateEnvironment(ctx, &ateenvv1alpha.CreateEnvironmentRequest{Id: "bad-boot"}); err != nil {
+		t.Fatalf("CreateEnvironment: %v", err)
+	}
+
+	var md metadata.MD
+	registerStubProcess(t, te, "bad-boot", func(ctx context.Context, req *ateenvv1alpha.GetProcessRequest) (*ateenvv1alpha.Process, error) {
+		if md != nil {
+			_ = grpc.SetTrailer(ctx, md)
+		}
+		return nil, status.Error(codes.NotFound, "no such process")
+	})
+
+	cases := []struct {
+		name     string
+		md       metadata.MD
+		wantBoot string
+	}{
+		{
+			name:     "invalid_utf8_short",
+			md:       metadata.Pairs("x-ate-env-guest-boot-id", string([]byte{0xff, 0xfe, 0xfd})),
+			wantBoot: "",
+		},
+		{
+			name:     "invalid_utf8_32_bytes",
+			md:       metadata.Pairs("x-ate-env-guest-boot-id", strings.Repeat(string([]byte{0xff}), 32)),
+			wantBoot: "",
+		},
+		{
+			name:     "non_hex_32_chars",
+			md:       metadata.Pairs("x-ate-env-guest-boot-id", "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"),
+			wantBoot: "",
+		},
+		{
+			name:     "too_short_hex",
+			md:       metadata.Pairs("x-ate-env-guest-boot-id", "0123456789abcdef"),
+			wantBoot: "",
+		},
+		{
+			name:     "too_long_33_hex",
+			md:       metadata.Pairs("x-ate-env-guest-boot-id", "0123456789abcdef0123456789abcdef0"),
+			wantBoot: "",
+		},
+		{
+			name:     "oversized_64kib",
+			md:       metadata.Pairs("x-ate-env-guest-boot-id", strings.Repeat("a", 64*1024)),
+			wantBoot: "",
+		},
+		{
+			name: "multiple_values",
+			md: metadata.Pairs(
+				"x-ate-env-guest-boot-id", "0123456789abcdef0123456789abcdef",
+				"x-ate-env-guest-boot-id", "fedcba9876543210fedcba9876543210",
+			),
+			wantBoot: "",
+		},
+		{
+			name:     "valid_hex_32_chars",
+			md:       metadata.Pairs("x-ate-env-guest-boot-id", "0123456789abcdefABCDEF0123456789"),
+			wantBoot: "0123456789abcdefABCDEF0123456789",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			md = tc.md
+			resp, err := te.envClient.ProbeEnvironment(ctx, &ateenvv1alpha.ProbeEnvironmentRequest{Id: "bad-boot"})
+			if err != nil {
+				t.Fatalf("ProbeEnvironment(%s): %v", tc.name, err)
+			}
+			if resp.GetStatus() != ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING {
+				t.Errorf("status = %v, want RUNNING", resp.GetStatus())
+			}
+			if resp.GetGuest() != ateenvv1alpha.GuestProbe_GUEST_PROBE_REACHABLE {
+				t.Errorf("guest = %v, want REACHABLE", resp.GetGuest())
+			}
+			if resp.GetGuestBootId() != tc.wantBoot {
+				t.Errorf("guest_boot_id = %q, want %q", resp.GetGuestBootId(), tc.wantBoot)
+			}
+		})
+	}
+}
+
 // TestAE25ProbeCanceledIsNotReachable checks AE-25: a Canceled response from
 // the router/guest is returned unchanged and is never answered as reachable or
 // unreachable.

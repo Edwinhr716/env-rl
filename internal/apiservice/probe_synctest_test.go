@@ -16,6 +16,7 @@ package apiservice
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -369,6 +370,42 @@ func TestAE26ProbeBudgetBoundsASlowRouterAndRead(t *testing.T) {
 			wantDeadline := start.Add(DefaultProbeRunningBudget)
 			if len(ctrlWrap.deadlines) < 2 || !ctrlWrap.deadlines[1].Equal(wantDeadline) {
 				t.Errorf("reread deadline = %v, want %v", ctrlWrap.deadlines, wantDeadline)
+			}
+			if resp.GetStatus() != ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING ||
+				resp.GetGuest() != ateenvv1alpha.GuestProbe_GUEST_PROBE_UNREACHABLE ||
+				resp.GetUid() != uid {
+				t.Errorf("resp = %+v, want RUNNING/UNREACHABLE uid=%q", resp, uid)
+			}
+		})
+	})
+
+	t.Run("reread_wrapped_context_canceled_at_deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctrlWrap := &probeControlWrapper{}
+			ctrlWrap.onGet = func(ctx context.Context, call int, req *ateapipb.GetActorRequest) (*ateapipb.Actor, error, bool) {
+				if call == 2 {
+					<-ctx.Done()
+					return nil, fmt.Errorf("control read aborted: %w", context.Canceled), true
+				}
+				return nil, nil, false
+			}
+			guest := &probeGuestInterceptor{
+				fn: func(ctx context.Context, call int, req *ateenvv1alpha.GetProcessRequest) (metadata.MD, error) {
+					return nil, status.Error(codes.Unavailable, "unavailable")
+				},
+			}
+			srv, ctrl := newSynctestProbeServer(t, guest, ctrlWrap)
+			uid := seedRunningActor(t, ctrl, "slow-read-cancel")
+
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			start := time.Now()
+			resp, err := srv.ProbeEnvironment(ctx, &ateenvv1alpha.ProbeEnvironmentRequest{Id: "slow-read-cancel"})
+			if err != nil {
+				t.Fatalf("ProbeEnvironment: %v", err)
+			}
+			if elapsed := time.Since(start); elapsed != DefaultProbeRunningBudget {
+				t.Errorf("elapsed = %s, want %s", elapsed, DefaultProbeRunningBudget)
 			}
 			if resp.GetStatus() != ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING ||
 				resp.GetGuest() != ateenvv1alpha.GuestProbe_GUEST_PROBE_UNREACHABLE ||
@@ -750,6 +787,73 @@ func TestAE32ProbeCallerDeadline(t *testing.T) {
 			}
 			if elapsed != 300*time.Millisecond {
 				t.Errorf("elapsed = %s, want 300ms", elapsed)
+			}
+		})
+	})
+
+	t.Run("canceled_during_successful_reread_before_deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			ctrlWrap := &probeControlWrapper{}
+			ctrlWrap.onGet = func(getCtx context.Context, call int, req *ateapipb.GetActorRequest) (*ateapipb.Actor, error, bool) {
+				if call == 2 {
+					// Cancel caller context while reread succeeds with RUNNING before budget deadline.
+					cancel()
+					return nil, nil, false
+				}
+				return nil, nil, false
+			}
+			guest := &probeGuestInterceptor{
+				fn: func(ctx context.Context, call int, req *ateenvv1alpha.GetProcessRequest) (metadata.MD, error) {
+					return nil, status.Error(codes.Unavailable, "unavailable")
+				},
+			}
+			srv, ctrl := newSynctestProbeServer(t, guest, ctrlWrap)
+			seedRunningActor(t, ctrl, "cancel-reread-before-dl")
+
+			resp, err := srv.ProbeEnvironment(ctx, &ateenvv1alpha.ProbeEnvironmentRequest{Id: "cancel-reread-before-dl"})
+			if status.Code(err) != codes.Canceled {
+				t.Fatalf("ProbeEnvironment = (%+v, %v), want Canceled", resp, err)
+			}
+			if guest.calls != 1 {
+				t.Errorf("guest.calls = %d, want 1 (no extra GetProcess after canceled reread)", guest.calls)
+			}
+		})
+	})
+
+	t.Run("canceled_during_successful_reread_at_deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			ctrlWrap := &probeControlWrapper{}
+			ctrlWrap.onGet = func(getCtx context.Context, call int, req *ateapipb.GetActorRequest) (*ateapipb.Actor, error, bool) {
+				if call == 2 {
+					// Advance to the exact budget deadline, cancel caller, and return RUNNING actor.
+					if dl, ok := getCtx.Deadline(); ok {
+						time.Sleep(time.Until(dl))
+					}
+					cancel()
+					return nil, nil, false
+				}
+				return nil, nil, false
+			}
+			guest := &probeGuestInterceptor{
+				fn: func(ctx context.Context, call int, req *ateenvv1alpha.GetProcessRequest) (metadata.MD, error) {
+					return nil, status.Error(codes.Unavailable, "unavailable")
+				},
+			}
+			srv, ctrl := newSynctestProbeServer(t, guest, ctrlWrap)
+			seedRunningActor(t, ctrl, "cancel-reread-at-dl")
+
+			resp, err := srv.ProbeEnvironment(ctx, &ateenvv1alpha.ProbeEnvironmentRequest{Id: "cancel-reread-at-dl"})
+			if status.Code(err) != codes.Canceled {
+				t.Fatalf("ProbeEnvironment = (%+v, %v), want Canceled (not GUEST_PROBE_UNREACHABLE)", resp, err)
+			}
+			if guest.calls != 1 {
+				t.Errorf("guest.calls = %d, want 1", guest.calls)
 			}
 		})
 	})

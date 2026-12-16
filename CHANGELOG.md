@@ -7,22 +7,17 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
-- `EnvironmentService.ProbeEnvironment`, guest boot ID, and client liveness
-  probes: `ate-env-api` serves `ProbeEnvironment` (authorized per atespace
-  through `authzRules`), reading actor state first and probing
-  `ProcessService.GetProcess` over `routerConn` without waking a non-`RUNNING`
-  environment. For `RUNNING` actors it retries `Unavailable` up to
-  `Server.ProbeRunningBudget` (default 3 s, no flag), re-reading actor state
-  before each retry and returning `status`, `crash_reason`, `guest`
-  (`GUEST_PROBE_NOT_PROBED`, `GUEST_PROBE_REACHABLE`, or
-  `GUEST_PROBE_UNREACHABLE`), actor `uid`, and `guest_boot_id`. `ate-env-guest`
-  picks a random 16-byte hex boot ID at startup and attaches it as the
-  `x-ate-env-guest-boot-id` trailer on every `GetProcess` response. The Go
-  client adds `Client.Probe`, `Env.Probe`, and `Env.IsAlive`. The Python client
-  adds `Client.probe`, `Env.probe`, `Env.is_alive`, `ProbeResult`,
-  `GuestProbe`, `SandboxLostError`, and `lost_sandbox_error`
-  (`docs/plans/ate-env-api/acceptance-criteria.md`, AE-23 to AE-29, AE-31 to
-  AE-33; `docs/plans/fleet-sdk/acceptance-criteria.md`, FL-88; Ref #140).
+- `ate-env-api` serves `ProbeEnvironment`, which reports whether the guest of an
+  environment answers and returns an identity (the actor `uid` and a guest boot
+  ID) without resuming a suspended environment (unless a suspend races between
+  the state read and router delivery). The Go client adds `Client.Probe`,
+  `Env.Probe`, and `Env.IsAlive`. The Python client adds `Client.probe`,
+  `Env.probe`, `Env.is_alive`, `ProbeResult`, `GuestProbe`, `SandboxLostError`,
+  and `lost_sandbox_error`. The guest boot ID needs a guest image built from
+  this release; an older guest sends none and the identity is the actor `uid`
+  alone (`docs/plans/ate-env-api/acceptance-criteria.md`, AE-23 to AE-29, AE-31,
+  AE-32, and AE-33 partial: helper and five of six tests;
+  `docs/plans/fleet-sdk/acceptance-criteria.md`, FL-88; Ref #140).
 - `FleetConfig.time_to_live_s` (`clients/python`): sets an environment time to
   live (minimum 90 s, `ate_env_rl.config.MIN_TIME_TO_LIVE_S`, up to
   `ate_env_rl.config.MAX_TIME_TO_LIVE_S`) on every cold and warm create and

@@ -29,6 +29,7 @@ import pytest
 import ate_env_rl
 from ate_env_rl import (
     EnvironmentStatus,
+    FailedPreconditionError,
     GuestProbe,
     InfrastructureError,
     InvalidArgumentError,
@@ -211,13 +212,23 @@ async def test_ae29_is_alive_identity(fake_stack):
     server.environments[key].status = env_pb2.ENVIRONMENT_STATUS_SUSPENDED
     assert await env.is_alive() is True
 
-    # Running probe records first non-empty guest_boot_id.
-    server.environments[key].status = env_pb2.ENVIRONMENT_STATUS_RUNNING
-    assert await env.is_alive() is True
-
-    # Empty uid or empty guest_boot_id on either side is not compared.
+    # Empty uid on a RUNNING probe while uid is kept must NOT latch guest_boot_id (AE-29).
     saved_uid = server.env_uids[key]
     saved_boot = server.guest_boot_ids[key]
+    server.environments[key].status = env_pb2.ENVIRONMENT_STATUS_RUNNING
+    server.env_uids[key] = ""
+    server.guest_boot_ids[key] = "cccccccccccccccccccccccccccccccc"
+    assert await env.is_alive() is True
+
+    # Running probe with matching uid now latches saved_boot (not "cccc...").
+    server.env_uids[key] = saved_uid
+    server.guest_boot_ids[key] = saved_boot
+    assert await env.is_alive() is True
+    server.guest_boot_ids[key] = "cccccccccccccccccccccccccccccccc"
+    assert await env.is_alive() is False
+    server.guest_boot_ids[key] = saved_boot
+
+    # Empty uid or empty guest_boot_id on either side is not compared.
     server.env_uids[key] = ""
     assert await env.is_alive() is True
     server.env_uids[key] = saved_uid
@@ -478,6 +489,61 @@ async def test_ae33_lost_sandbox_error_by_reason(fake_stack):
     assert err.reason == "restarted"
     assert err.crash_reason == ""
 
+    # Precedence pairs from FL-92: CRASHED over restarted, DELETING over restarted,
+    # and restarted over unreachable.
+    env_prio = await client.create("ae33-prio")
+    prio_key = ("ate-env", "ae33-prio")
+    first_prio = await env_prio.probe()
+    new_boot = "11112222333344445555666677778888"
+
+    async def _probe_with(
+        status: EnvironmentStatus,
+        guest: GuestProbe,
+        *,
+        crash_reason: str = "",
+        boot_id: str = new_boot,
+    ) -> ProbeResult:
+        return ProbeResult(
+            status=status,
+            crash_reason=crash_reason,
+            guest=guest,
+            uid=first_prio.uid,
+            guest_boot_id=boot_id,
+        )
+
+    orig_probe = env_prio.probe
+    try:
+        env_prio.probe = lambda timeout=None: _probe_with(  # type: ignore[method-assign]
+            EnvironmentStatus.CRASHED,
+            GuestProbe.NOT_PROBED,
+            crash_reason="oom killed",
+        )
+        err_crashed_over_rst = await lost_sandbox_error(env_prio)
+        assert isinstance(err_crashed_over_rst, SandboxLostError)
+        assert err_crashed_over_rst.reason == "crashed"
+        assert err_crashed_over_rst.crash_reason == "oom killed"
+
+        env_prio.probe = lambda timeout=None: _probe_with(  # type: ignore[method-assign]
+            EnvironmentStatus.DELETING,
+            GuestProbe.NOT_PROBED,
+        )
+        err_del_over_rst = await lost_sandbox_error(env_prio)
+        assert isinstance(err_del_over_rst, SandboxLostError)
+        assert err_del_over_rst.reason == "deleted"
+        assert err_del_over_rst.crash_reason == ""
+
+        env_prio.probe = lambda timeout=None: _probe_with(  # type: ignore[method-assign]
+            EnvironmentStatus.RUNNING,
+            GuestProbe.UNREACHABLE,
+        )
+        err_rst_over_unreach = await lost_sandbox_error(env_prio)
+        assert isinstance(err_rst_over_unreach, SandboxLostError)
+        assert err_rst_over_unreach.reason == "restarted"
+        assert err_rst_over_unreach.crash_reason == ""
+    finally:
+        env_prio.probe = orig_probe  # type: ignore[method-assign]
+        assert server.env_uids[prio_key] == first_prio.uid
+
     # Default timeout is 10.0 s, and explicit non-default timeout is forwarded.
     assert any(dl is not None and 5 < dl <= 10.5 for dl in server.probe_deadlines)
     server.probe_deadlines.clear()
@@ -508,17 +574,52 @@ async def test_ae33_returns_none_when_alive_or_probe_fails(fake_stack):
         server.environments[key].status = st
         assert await lost_sandbox_error(env) is None
 
-    # Non-Unimplemented probe failures return None.
+    # Transient probe failures return None (AE-33).
     server.environments[key].status = env_pb2.ENVIRONMENT_STATUS_RUNNING
     for code in (
         grpc.StatusCode.UNAVAILABLE,
         grpc.StatusCode.DEADLINE_EXCEEDED,
-        grpc.StatusCode.PERMISSION_DENIED,
+        grpc.StatusCode.RESOURCE_EXHAUSTED,
+        grpc.StatusCode.ABORTED,
         grpc.StatusCode.INTERNAL,
-        grpc.StatusCode.INVALID_ARGUMENT,
     ):
         server.probe_fail = (code, f"fail {code.name}")
         assert await lost_sandbox_error(env) is None
+    server.probe_fail = None
+
+    # Local TimeoutError also returns None (AE-33).
+    orig_probe = env.probe
+
+    async def _raise_timeout(timeout=None):
+        raise TimeoutError("local probe timeout")
+
+    env.probe = _raise_timeout  # type: ignore[method-assign]
+    try:
+        assert await lost_sandbox_error(env) is None
+    finally:
+        env.probe = orig_probe  # type: ignore[method-assign]
+
+
+async def test_ae33_permanent_probe_error_is_raised(fake_stack):
+    """AE-33: permanent client errors from the probe are raised unchanged."""
+    client, fakes = fake_stack
+    server = fakes.environments
+    env = await client.create("ae33-perm-err")
+
+    cases = [
+        (grpc.StatusCode.PERMISSION_DENIED, PermissionDeniedError),
+        (grpc.StatusCode.FAILED_PRECONDITION, FailedPreconditionError),
+        (grpc.StatusCode.INVALID_ARGUMENT, InvalidArgumentError),
+    ]
+    for code, exc_type in cases:
+        server.probe_fail = (code, f"permanent {code.name}")
+        with pytest.raises(exc_type):
+            await lost_sandbox_error(env)
+
+    server.probe_fail = (grpc.StatusCode.UNAUTHENTICATED, "bad token")
+    with pytest.raises(RpcError) as excinfo:
+        await lost_sandbox_error(env)
+    assert excinfo.value.code == grpc.StatusCode.UNAUTHENTICATED
     server.probe_fail = None
 
 

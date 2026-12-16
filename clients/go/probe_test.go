@@ -229,10 +229,16 @@ func TestAE29IsAlive(t *testing.T) {
 	if _, err := e.Probe(ctx); err != nil {
 		t.Fatalf("Probe(uid-1): %v", err)
 	}
-	// Empty uid on a later response is not compared against kept uid-1.
-	set(&ateenvv1alpha.ProbeEnvironmentResponse{Status: ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING, Guest: ateenvv1alpha.GuestProbe_GUEST_PROBE_REACHABLE, Uid: "", GuestBootId: "boot-1"}, nil)
+	// Empty uid on a later response is not compared against kept uid-1, and does
+	// NOT latch guest_boot_id while uid-1 is kept (AE-29).
+	set(&ateenvv1alpha.ProbeEnvironmentResponse{Status: ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING, Guest: ateenvv1alpha.GuestProbe_GUEST_PROBE_REACHABLE, Uid: "", GuestBootId: "boot-unknown"}, nil)
 	if alive, err := e.IsAlive(ctx); err != nil || !alive {
-		t.Fatalf("IsAlive(empty uid, first boot-1) = (%v, %v), want (true, nil)", alive, err)
+		t.Fatalf("IsAlive(empty uid, unlatched boot-unknown) = (%v, %v), want (true, nil)", alive, err)
+	}
+	// Matching uid-1 now latches boot-1 (proving boot-unknown was not latched).
+	set(&ateenvv1alpha.ProbeEnvironmentResponse{Status: ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING, Guest: ateenvv1alpha.GuestProbe_GUEST_PROBE_REACHABLE, Uid: "uid-1", GuestBootId: "boot-1"}, nil)
+	if alive, err := e.IsAlive(ctx); err != nil || !alive {
+		t.Fatalf("IsAlive(uid-1, first latched boot-1) = (%v, %v), want (true, nil)", alive, err)
 	}
 	// Empty boot ID (e.g. suspended) is not compared against kept boot-1.
 	set(&ateenvv1alpha.ProbeEnvironmentResponse{Status: ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_SUSPENDED, Guest: ateenvv1alpha.GuestProbe_GUEST_PROBE_NOT_PROBED, Uid: "uid-1", GuestBootId: ""}, nil)
@@ -244,10 +250,24 @@ func TestAE29IsAlive(t *testing.T) {
 	if alive, err := e.IsAlive(ctx); err != nil || !alive {
 		t.Fatalf("IsAlive(same identity) = (%v, %v), want (true, nil)", alive, err)
 	}
-	// Different boot ID -> false (restarted).
+	// Different boot ID (including previously seen boot-unknown) -> false (restarted).
+	set(&ateenvv1alpha.ProbeEnvironmentResponse{Status: ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING, Guest: ateenvv1alpha.GuestProbe_GUEST_PROBE_REACHABLE, Uid: "uid-1", GuestBootId: "boot-unknown"}, nil)
+	if alive, err := e.IsAlive(ctx); err != nil || alive {
+		t.Fatalf("IsAlive(unlatched boot-unknown after boot-1) = (%v, %v), want (false, nil)", alive, err)
+	}
 	set(&ateenvv1alpha.ProbeEnvironmentResponse{Status: ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING, Guest: ateenvv1alpha.GuestProbe_GUEST_PROBE_REACHABLE, Uid: "uid-1", GuestBootId: "boot-2"}, nil)
 	if alive, err := e.IsAlive(ctx); err != nil || alive {
 		t.Fatalf("IsAlive(changed boot) = (%v, %v), want (false, nil)", alive, err)
+	}
+	// When no uid is kept yet, a response with empty uid still latches guest_boot_id.
+	eBootOnly := client.Env("ate-env", "ident-boot-only")
+	set(&ateenvv1alpha.ProbeEnvironmentResponse{Status: ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING, Guest: ateenvv1alpha.GuestProbe_GUEST_PROBE_REACHABLE, Uid: "", GuestBootId: "boot-a"}, nil)
+	if alive, err := eBootOnly.IsAlive(ctx); err != nil || !alive {
+		t.Fatalf("IsAlive(no uid, boot-a) = (%v, %v), want (true, nil)", alive, err)
+	}
+	set(&ateenvv1alpha.ProbeEnvironmentResponse{Status: ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING, Guest: ateenvv1alpha.GuestProbe_GUEST_PROBE_REACHABLE, Uid: "", GuestBootId: "boot-b"}, nil)
+	if alive, err := eBootOnly.IsAlive(ctx); err != nil || alive {
+		t.Fatalf("IsAlive(no uid, boot-b after boot-a) = (%v, %v), want (false, nil)", alive, err)
 	}
 	// Different uid -> false (replaced), and kept identity stays uid-1/boot-1.
 	set(&ateenvv1alpha.ProbeEnvironmentResponse{Status: ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_RUNNING, Guest: ateenvv1alpha.GuestProbe_GUEST_PROBE_REACHABLE, Uid: "uid-2", GuestBootId: "boot-1"}, nil)
