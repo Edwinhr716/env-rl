@@ -603,6 +603,12 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- `integrations/harbor`: guest filesystem `PermissionDeniedError` and
+  `InvalidArgumentError` rejections on file operations and guest
+  concurrent-process limit `RESOURCE_EXHAUSTED` rejections on command calls now
+  stay raw non-infrastructure exceptions instead of mapping to
+  `SandboxProtocolError` (`docs/plans/harbor/acceptance-criteria.md`, `HB-48`,
+  `HB-49`, `HB-53`, `HB-54`, #139, #228).
 - OpenHands (`integrations/openhands`, breaking for callers catching
   `RuntimeError` from health waits or expecting failed results on a dead
   sandbox): `AteEnvWorkspace` now classifies lost sandboxes on its shared HTTP

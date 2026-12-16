@@ -369,8 +369,8 @@ Non-infrastructure outcomes stay unchanged:
 - `ProcessExitedError` stays excluded from lost-sandbox mapping.
 - Harbor's built-in error policy table already includes `NotFoundError` and `PermissionDeniedError`
   (for model providers: no grading and invalid reward on 0.25 and 0.26, and no retry on 0.26;
-  Harbor 0.25 still retries both by default). A raw client error with either class name inherits
-  that built-in policy if it escapes to the trial runner.
+  Harbor 0.25 retries both when `max_retries` is greater than zero). A raw client error with either
+  class name inherits that built-in policy if it escapes to the trial runner.
 
 ### Trial grading on Harbor 0.25 and 0.26
 
