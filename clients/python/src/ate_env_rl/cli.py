@@ -306,8 +306,6 @@ def _run_async(
                 t.cancel()
             loop.run_until_complete(asyncio.wait(pending, timeout=0.05))
             pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
-        for t in asyncio.all_tasks(loop):
-            t._log_destroy_pending = False
         loop.set_exception_handler(lambda _loop, _ctx: None)
 
     outer_installed: list[tuple[signal.Signals, Any]] = []

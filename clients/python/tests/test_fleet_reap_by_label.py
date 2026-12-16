@@ -1803,6 +1803,51 @@ async def test_fl75_cli_simultaneous_sigint_and_signal_handling(fake_stack):
     assert "Exception ignored" not in td1_proc.stderr
     assert "Task was destroyed" not in td1_proc.stderr
 
+    # Signal in the main task followed by a hung shutdown_asyncgens() with no second
+    # signal: the remaining cleanup budget timer aborts teardown promptly.
+    teardown_after_main_sig_code = (
+        "import asyncio, gc, os, signal, sys, time, warnings\n"
+        "from ate_env_rl.cli import _run_async\n"
+        "warnings.simplefilter('error', RuntimeWarning)\n"
+        "sentinel_int = lambda s, f: None\n"
+        "signal.signal(signal.SIGINT, sentinel_int)\n"
+        "live_gens = []\n"
+        "t_start = time.monotonic()\n"
+        "async def _coro():\n"
+        "    loop = asyncio.get_running_loop()\n"
+        "    async def _gen():\n"
+        "        try:\n"
+        "            yield 1\n"
+        "        finally:\n"
+        "            await asyncio.sleep(30)\n"
+        "    ag = _gen()\n"
+        "    live_gens.append(ag)\n"
+        "    await anext(ag)\n"
+        "    loop.call_soon(os.kill, os.getpid(), signal.SIGINT)\n"
+        "    await asyncio.sleep(30)\n"
+        "try:\n"
+        "    _run_async(_coro(), _signal_force_after_s=10.0, _cleanup_timeout_s=0.2)\n"
+        "except KeyboardInterrupt:\n"
+        "    live_gens.clear()\n"
+        "    gc.collect()\n"
+        "    assert time.monotonic() - t_start < 2.0\n"
+        "    assert signal.getsignal(signal.SIGINT) is sentinel_int\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n"
+    )
+    td2_proc = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", teardown_after_main_sig_code],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10.0,
+    )
+    assert td2_proc.returncode == 0, (td2_proc.stdout, td2_proc.stderr)
+    assert "Traceback" not in td2_proc.stderr
+    assert "Exception ignored" not in td2_proc.stderr
+    assert "Task was destroyed" not in td2_proc.stderr
+
     for mode, sig_name, exc_name in (
         ("hung_finally", "SIGINT", "KeyboardInterrupt"),
         ("swallow_cancel", "SIGTERM", "_TerminatedBySignal"),
