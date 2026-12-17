@@ -40,6 +40,7 @@ from ..errors import (
     InvalidArgumentError,
     NotFoundError,
     PermissionDeniedError,
+    ProcessLostError,
     RpcError,
     SandboxLostError,
     SandboxProtocolError,
@@ -77,6 +78,13 @@ _PROBE_DEADLINE_S = 10.0
 class _FillProbeState:
     task: asyncio.Task[None]
     waiters: int = 0
+
+
+def _should_probe_lost(err: InfrastructureError) -> bool:
+    """Whether a failed guest-call error triggers a lost-sandbox probe (FL-92)."""
+    return isinstance(err, (SandboxUnavailableError, ProcessLostError)) and not isinstance(
+        err, SandboxLostError
+    )
 
 
 def guest_infra_error(e: Exception, env_id: str) -> InfrastructureError:
@@ -385,6 +393,8 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
             if e.code == grpc.StatusCode.UNIMPLEMENTED:
                 self._probe_unimplemented = True
             return None
+        except Exception:
+            return None
 
     async def _crashed_lost_error_async(self, err: SandboxStartError) -> SandboxLostError:
         """Convert a crashed SandboxStartError into SandboxLostError(reason='crashed') (FL-93, AE-33)."""
@@ -523,7 +533,7 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
                 raise await self._crashed_lost_error_async(err) from err
             raise err
         except InfrastructureError as e:
-            if isinstance(e, SandboxUnavailableError) and not isinstance(e, SandboxLostError):
+            if _should_probe_lost(e):
                 lost = await self._probe_lost_async(e)
                 if lost is not None:
                     raise lost from e
@@ -621,6 +631,12 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
             raise err
         except InvalidArgumentError as e:
             raise SandboxProtocolError(str(e), sandbox_id=self.env_id) from e
+        except InfrastructureError as e:
+            if _should_probe_lost(e):
+                lost = await self._probe_lost_async(e)
+                if lost is not None:
+                    raise lost from e
+            raise
         except NotFoundError as e:
             infra = SandboxUnavailableError(str(e), sandbox_id=self.env_id)
             infra.__cause__ = e
@@ -636,12 +652,6 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
                 if lost is not None:
                     raise lost from infra
             raise infra from e
-        except InfrastructureError as e:
-            if isinstance(e, SandboxUnavailableError) and not isinstance(e, SandboxLostError):
-                lost = await self._probe_lost_async(e)
-                if lost is not None:
-                    raise lost from e
-            raise
         except Exception as e:
             raise InfrastructureError(str(e), sandbox_id=self.env_id) from e
         await self._maybe_fill_boot_id_async()
@@ -659,6 +669,12 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
             if err.reason == START_FAILURE_CRASHED:
                 raise await self._crashed_lost_error_async(err) from err
             raise err
+        except InfrastructureError as e:
+            if _should_probe_lost(e):
+                lost = await self._probe_lost_async(e)
+                if lost is not None:
+                    raise lost from e
+            raise
         except NotFoundError as e:
             if _is_environment_not_found(e):
                 infra = SandboxUnavailableError(str(e), sandbox_id=self.env_id)
@@ -678,12 +694,6 @@ class SubstrateEnvClientRuntime(RuntimeGuestHook):
                 if lost is not None:
                     raise lost from infra
             raise infra from e
-        except InfrastructureError as e:
-            if isinstance(e, SandboxUnavailableError) and not isinstance(e, SandboxLostError):
-                lost = await self._probe_lost_async(e)
-                if lost is not None:
-                    raise lost from e
-            raise
         except Exception as e:
             raise InfrastructureError(str(e), sandbox_id=self.env_id) from e
         await self._maybe_fill_boot_id_async()

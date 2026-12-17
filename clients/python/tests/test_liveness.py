@@ -15,7 +15,7 @@
 """Tests for ProbeEnvironment, Env.is_alive, SandboxLostError, lost_sandbox_error,
 and fleet SDK liveness checks.
 
-Covers AE-28, AE-29, AE-33, and FL-88 to FL-99 (excluding the ProcessLostError clause of FL-92).
+Covers AE-28, AE-29, AE-33, and FL-88 to FL-99.
 """
 
 from __future__ import annotations
@@ -46,6 +46,7 @@ from ate_env_rl import (
     NotFoundError,
     PermissionDeniedError,
     ProbeResult,
+    ProcessLostError,
     RpcError,
     SandboxFleet,
     SandboxHandle,
@@ -928,6 +929,43 @@ async def test_fl89_is_alive_false_after_release_makes_no_call():
         proceed.set()
         t.join(timeout=5.0)
 
+    # 4. After a failed release or recycle (_end_release(ok=False)), is_alive calls the runtime again.
+    class _FailOnceBackend(MockBackendDriver):
+        def __init__(self) -> None:
+            super().__init__()
+            self.calls = 0
+
+        def release(self, instance_id: str, recycle: bool = False) -> None:
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("backend release failed")
+            super().release(instance_id, recycle=recycle)
+
+    for use_recycle in (False, True):
+        backend = _FailOnceBackend()
+        rt_fail = _SpyRuntime(answer=True)
+        h_fail = SandboxHandle(
+            sandbox_id="sb-fail-rel",
+            endpoint="mock://sb-fail-rel",
+            task=Task(id="t-fail", image=_IMG),
+            run_id="r1",
+            backend=backend,
+            runtime=rt_fail,
+        )
+        with pytest.raises(RuntimeError, match="backend release failed"):
+            h_fail.recycle() if use_recycle else h_fail.release()
+        assert h_fail.is_alive(timeout=2.0) is True
+        assert await h_fail.is_alive_async(timeout=3.0) is True
+        assert rt_fail.sync_timeouts == [2.0]
+        assert rt_fail.async_timeouts == [3.0]
+        # Retrying release/recycle succeeds and then suppresses further probes.
+        h_fail.recycle() if use_recycle else h_fail.release()
+        assert backend.calls == 2
+        assert h_fail.is_alive() is False
+        assert await h_fail.is_alive_async() is False
+        assert rt_fail.sync_timeouts == [2.0]
+        assert rt_fail.async_timeouts == [3.0]
+
 
 async def test_fl89_runtime_default_is_alive():
     """FL-89: RuntimeGuestHook.is_alive defaults to True and is_alive_async runs is_alive in a worker thread."""
@@ -1265,7 +1303,7 @@ async def test_fl97_first_guest_call_fills_boot_id(fake_stack, monkeypatch):
             FleetConfig(backend="substrate", endpoint=client.endpoint, template="default-template")
         )
         try:
-            fleet.warm_image(_IMG, replicas=3, wait=True)
+            fleet.warm_image(_IMG, replicas=4, wait=True)
 
             # 1. exec wakes sandbox -> 1 fill probe with 10 s deadline -> no further fill probes.
             h1 = fleet.acquire(Task(id="fl97-exec", image=_IMG))
@@ -1301,7 +1339,22 @@ async def test_fl97_first_guest_call_fills_boot_id(fake_stack, monkeypatch):
             assert h2.read_file_bytes("/b.txt") == b"data"
             assert fakes.environments.probe_calls == 1
 
-            # 3. is_alive() answering GUEST_PROBE_REACHABLE stops later fill probes.
+            # 3. read_file_bytes as first guest call also fills boot ID.
+            h_read = fleet.acquire(Task(id="fl97-read", image=_IMG))
+            key_read = ("ate-env", h_read.sandbox_id)
+            assert h_read.runtime.env._guest_boot_id == ""
+            fakes.filesystem.files["/preseeded.txt"] = b"seed"
+            fakes.environments.probe_calls = 0
+            fakes.environments.probe_deadlines.clear()
+            assert h_read.read_file_bytes("/preseeded.txt") == b"seed"
+            assert fakes.environments.probe_calls == 1
+            dl_read = fakes.environments.probe_deadlines[0]
+            assert dl_read is not None and 5.0 < dl_read <= 10.5
+            assert h_read.runtime.env._guest_boot_id == fakes.environments.guest_boot_ids[key_read]
+            assert h_read.read_file_bytes("/preseeded.txt") == b"seed"
+            assert fakes.environments.probe_calls == 1
+
+            # 4. is_alive() answering GUEST_PROBE_REACHABLE stops later fill probes.
             h3 = fleet.acquire(Task(id="fl97-is-alive", image=_IMG))
             key3 = ("ate-env", h3.sandbox_id)
             fakes.environments.environments[key3].status = env_pb2.ENVIRONMENT_STATUS_RUNNING
@@ -1407,7 +1460,7 @@ async def test_fl97_async_first_guest_call_fills_boot_id(fake_stack, monkeypatch
         FleetConfig(backend="substrate", endpoint=client.endpoint, template="default-template")
     )
     try:
-        await fleet.warm_image(_IMG, replicas=2, wait=True)
+        await fleet.warm_image(_IMG, replicas=3, wait=True)
         h = await fleet.acquire(Task(id="fl97-async-1", image=_IMG))
         key = ("ate-env", h.sandbox_id)
         assert h.runtime.env._guest_boot_id == ""
@@ -1422,6 +1475,21 @@ async def test_fl97_async_first_guest_call_fills_boot_id(fake_stack, monkeypatch
 
         await h.write_file_async("/x", b"hi")
         assert await h.read_file_bytes_async("/x") == b"hi"
+        assert fakes.environments.probe_calls == 1
+
+        # read_file_bytes_async as first guest call also fills boot ID.
+        h_read = await fleet.acquire(Task(id="fl97-async-read", image=_IMG))
+        key_read = ("ate-env", h_read.sandbox_id)
+        assert h_read.runtime.env._guest_boot_id == ""
+        fakes.filesystem.files["/preseeded-async.txt"] = b"async-seed"
+        fakes.environments.probe_calls = 0
+        fakes.environments.probe_deadlines.clear()
+        assert await h_read.read_file_bytes_async("/preseeded-async.txt") == b"async-seed"
+        assert fakes.environments.probe_calls == 1
+        dl_read = fakes.environments.probe_deadlines[0]
+        assert dl_read is not None and 5.0 < dl_read <= 10.5
+        assert h_read.runtime.env._guest_boot_id == fakes.environments.guest_boot_ids[key_read]
+        assert await h_read.read_file_bytes_async("/preseeded-async.txt") == b"async-seed"
         assert fakes.environments.probe_calls == 1
 
         # is_alive_async answering GUEST_PROBE_REACHABLE also prevents later fill probes.
@@ -1809,6 +1877,15 @@ async def test_fl92_probe_failure_keeps_first_error(fake_stack):
             assert "original failure" in str(exc_info.value)
             assert exc_info.value.status == "grpc UNAVAILABLE"
             assert fakes.environments.probe_calls == 1
+
+            # Permanent client errors re-raised by lost_sandbox_error (AE-33) also keep the first error.
+            fakes.environments.probe_fail = (grpc.StatusCode.PERMISSION_DENIED, "probe denied")
+            fakes.environments.probe_calls = 0
+            with pytest.raises(SandboxUnavailableError) as exc_perm:
+                h.exec("echo hi")
+            assert type(exc_perm.value) is SandboxUnavailableError
+            assert "original failure" in str(exc_perm.value)
+            assert fakes.environments.probe_calls == 1
         finally:
             fakes.environments.probe_fail = None
             fakes.processes.start_failure = None
@@ -1919,6 +1996,279 @@ async def test_fl92_other_errors_send_no_probe(fake_stack):
     res_to = await rt.exec_async("sleep 10", timeout_s=10)
     assert res_to.timed_out is True
     assert fakes.environments.probe_calls == 0
+
+
+async def test_fl92_process_lost_probes_for_lost_sandbox(fake_stack):
+    """FL-92: sync guest calls hitting ProcessLostError probe once and raise SandboxLostError only when lost."""
+    client, fakes = fake_stack
+    not_found_proc = {"end": {"code": grpc.StatusCode.NOT_FOUND.value[0], "message": "process proc-1 not found"}}
+
+    def _run() -> None:
+        fleet = SandboxFleet(
+            FleetConfig(backend="substrate", endpoint=client.endpoint, template="default-template")
+        )
+        try:
+            # 1. exec (shell) -> guest restarted -> SandboxLostError('restarted') from ProcessLostError.
+            h1 = fleet.acquire(Task(id="fl92-pl-rst", image=_IMG))
+            fakes.environments.guest_boot_ids[("ate-env", h1.sandbox_id)] = (
+                "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+            )
+            fakes.processes.output_script = [dict(not_found_proc)]
+            fakes.environments.probe_calls = 0
+            fakes.environments.probe_deadlines.clear()
+            with pytest.raises(SandboxLostError) as exc1:
+                h1.exec("echo hi")
+            assert exc1.value.reason == "restarted"
+            assert exc1.value.sandbox_id == h1.sandbox_id
+            assert exc1.value.status == "grpc NOT_FOUND"
+            assert isinstance(exc1.value.__cause__, ProcessLostError)
+            assert fakes.environments.probe_calls == 1
+            dl = fakes.environments.probe_deadlines[0]
+            assert dl is not None and 5.0 < dl <= 10.5
+
+            # 2. exec (argv list) -> sandbox crashed -> SandboxLostError('crashed').
+            h2 = fleet.acquire(Task(id="fl92-pl-argv", image=_IMG))
+            fakes.environments.crash(h2.sandbox_id, "oom-killed")
+            fakes.processes.output_script = [dict(not_found_proc)]
+            fakes.environments.probe_calls = 0
+            with pytest.raises(SandboxLostError) as exc2:
+                h2.exec(["echo", "hi"])
+            assert exc2.value.reason == "crashed"
+            assert exc2.value.crash_reason == "oom-killed"
+            assert isinstance(exc2.value.__cause__, ProcessLostError)
+            assert fakes.environments.probe_calls == 1
+
+            # 3. initialize with a script -> guest restarted -> SandboxLostError('restarted').
+            h3 = fleet.acquire(Task(id="fl92-pl-init", image=_IMG))
+            fakes.environments.guest_boot_ids[("ate-env", h3.sandbox_id)] = (
+                "ffffffffffffffffffffffffffffffff"
+            )
+            fakes.processes.output_script = [dict(not_found_proc)]
+            fakes.environments.probe_calls = 0
+            with pytest.raises(SandboxLostError) as exc3:
+                h3.initialize("echo setup")
+            assert exc3.value.reason == "restarted"
+            assert isinstance(exc3.value.__cause__, ProcessLostError)
+            assert fakes.environments.probe_calls == 1
+
+            # 4. Alive probe (same identity) keeps ProcessLostError unchanged.
+            h4 = fleet.acquire(Task(id="fl92-pl-alive", image=_IMG))
+            fakes.processes.output_script = [dict(not_found_proc)]
+            fakes.environments.probe_calls = 0
+            with pytest.raises(ProcessLostError) as exc4:
+                h4.exec("echo hi")
+            assert exc4.value.retryable is True
+            assert exc4.value.sandbox_id == h4.sandbox_id
+            assert fakes.environments.probe_calls == 1
+
+            # 5. Failed probe keeps ProcessLostError unchanged.
+            fakes.environments.probe_fail = (grpc.StatusCode.UNAVAILABLE, "probe down")
+            fakes.processes.output_script = [dict(not_found_proc)]
+            fakes.environments.probe_calls = 0
+            with pytest.raises(ProcessLostError):
+                h4.exec("echo hi")
+            assert fakes.environments.probe_calls == 1
+            fakes.environments.probe_fail = None
+
+            # 6. write_file and read_file_bytes handle ProcessLostError before NotFoundError.
+            err_wf = ProcessLostError("lost", sandbox_id=h4.sandbox_id, status="grpc NOT_FOUND")
+            with patch.object(h4.runtime.env, "write_file", side_effect=err_wf):
+                fakes.environments.probe_calls = 0
+                with pytest.raises(ProcessLostError) as exc_wf:
+                    h4.write_file("/a", b"1")
+                assert exc_wf.value is err_wf
+                assert fakes.environments.probe_calls == 1
+            err_rf = ProcessLostError("lost", sandbox_id=h4.sandbox_id, status="grpc NOT_FOUND")
+            with patch.object(h4.runtime.env, "read_file_bytes", side_effect=err_rf):
+                fakes.environments.probe_calls = 0
+                with pytest.raises(ProcessLostError) as exc_rf:
+                    h4.read_file_bytes("/a")
+                assert exc_rf.value is err_rf
+                assert fakes.environments.probe_calls == 1
+            fakes.environments.guest_boot_ids[("ate-env", h4.sandbox_id)] = (
+                "12341234123412341234123412341234"
+            )
+            with patch.object(h4.runtime.env, "write_file", side_effect=err_wf):
+                with pytest.raises(SandboxLostError) as exc_wf_lost:
+                    h4.write_file("/a", b"1")
+                assert exc_wf_lost.value.reason == "restarted"
+            with patch.object(h4.runtime.env, "read_file_bytes", side_effect=err_rf):
+                with pytest.raises(SandboxLostError) as exc_rf_lost:
+                    h4.read_file_bytes("/a")
+                assert exc_rf_lost.value.reason == "restarted"
+        finally:
+            fakes.processes.output_script = []
+            fakes.environments.probe_fail = None
+            fleet.close()
+
+    await asyncio.to_thread(_run)
+
+
+async def test_fl92_check_egress_excluded(fake_stack):
+    """FL-92/FL-93/FL-97: check_egress and check_egress_async keep raw client errors and send no probes."""
+    client, fakes = fake_stack
+
+    def _run_sync() -> None:
+        fleet = SandboxFleet(
+            FleetConfig(backend="substrate", endpoint=client.endpoint, template="default-template")
+        )
+        try:
+            fleet.warm_image(_IMG, replicas=1, wait=True)
+            h = fleet.acquire(Task(id="fl92-eg-sync", image=_IMG))
+            assert h.runtime.env._guest_boot_id == ""
+            fakes.environments.probe_calls = 0
+
+            # Successful check_egress sends no fill probe (FL-97).
+            assert len(h.check_egress(["example.com"])) == 1
+            assert fakes.environments.probe_calls == 0
+
+            # UNAVAILABLE stays raw RpcError (not SandboxLostError) with no probe.
+            fakes.environments.egress_start_failure = (grpc.StatusCode.UNAVAILABLE, "egress down", "")
+            with pytest.raises(RpcError) as exc_unavail:
+                h.check_egress(["example.com"])
+            assert exc_unavail.value.code == grpc.StatusCode.UNAVAILABLE
+            assert fakes.environments.probe_calls == 0
+
+            # Crashed SandboxStartError stays SandboxStartError (not SandboxLostError) with no probe.
+            fakes.environments.egress_start_failure = (
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "crashed",
+                START_FAILURE_CRASHED,
+            )
+            with pytest.raises(SandboxStartError) as exc_crash:
+                h.check_egress(["example.com"])
+            assert type(exc_crash.value) is SandboxStartError
+            assert exc_crash.value.reason == START_FAILURE_CRASHED
+            assert exc_crash.value.sandbox_id == h.sandbox_id
+            assert fakes.environments.probe_calls == 0
+            fakes.environments.egress_start_failure = None
+
+            # Deleted environment raises raw NotFoundError with no probe.
+            fakes.environments.environments.pop(("ate-env", h.sandbox_id), None)
+            with pytest.raises(NotFoundError):
+                h.check_egress(["example.com"])
+            assert fakes.environments.probe_calls == 0
+        finally:
+            fakes.environments.egress_start_failure = None
+            fleet.close()
+
+    await asyncio.to_thread(_run_sync)
+
+    fleet_async = AsyncSandboxFleet(
+        FleetConfig(backend="substrate", endpoint=client.endpoint, template="default-template")
+    )
+    try:
+        await fleet_async.warm_image(_IMG, replicas=1, wait=True)
+        ha = await fleet_async.acquire(Task(id="fl92-eg-async", image=_IMG))
+        assert ha.runtime.env._guest_boot_id == ""
+        fakes.environments.probe_calls = 0
+
+        assert len(await ha.check_egress_async(["example.com"])) == 1
+        assert fakes.environments.probe_calls == 0
+
+        fakes.environments.egress_start_failure = (grpc.StatusCode.UNAVAILABLE, "egress down", "")
+        with pytest.raises(RpcError):
+            await ha.check_egress_async(["example.com"])
+        assert fakes.environments.probe_calls == 0
+
+        fakes.environments.egress_start_failure = (
+            grpc.StatusCode.FAILED_PRECONDITION,
+            "crashed",
+            START_FAILURE_CRASHED,
+        )
+        with pytest.raises(SandboxStartError) as exc_ac:
+            await ha.check_egress_async(["example.com"])
+        assert type(exc_ac.value) is SandboxStartError
+        assert exc_ac.value.reason == START_FAILURE_CRASHED
+        assert fakes.environments.probe_calls == 0
+        fakes.environments.egress_start_failure = None
+
+        fakes.environments.environments.pop(("ate-env", ha.sandbox_id), None)
+        with pytest.raises(NotFoundError):
+            await ha.check_egress_async(["example.com"])
+        assert fakes.environments.probe_calls == 0
+    finally:
+        fakes.environments.egress_start_failure = None
+        await fleet_async.teardown()
+        await fleet_async.close_async()
+
+
+async def test_fl92_async_process_lost_probes_for_lost_sandbox(fake_stack):
+    """FL-92: async guest calls hitting ProcessLostError probe once and raise SandboxLostError only when lost."""
+    client, fakes = fake_stack
+    not_found_proc = {"end": {"code": grpc.StatusCode.NOT_FOUND.value[0], "message": "process proc-1 not found"}}
+    fleet = AsyncSandboxFleet(
+        FleetConfig(backend="substrate", endpoint=client.endpoint, template="default-template")
+    )
+    try:
+        # 1. exec_async (shell) -> restarted -> SandboxLostError('restarted') from ProcessLostError.
+        h1 = await fleet.acquire(Task(id="fl92-apl-rst", image=_IMG))
+        fakes.environments.guest_boot_ids[("ate-env", h1.sandbox_id)] = (
+            "56785678567856785678567856785678"
+        )
+        fakes.processes.output_script = [dict(not_found_proc)]
+        fakes.environments.probe_calls = 0
+        fakes.environments.probe_deadlines.clear()
+        with pytest.raises(SandboxLostError) as exc1:
+            await h1.exec_async("echo hi")
+        assert exc1.value.reason == "restarted"
+        assert exc1.value.status == "grpc NOT_FOUND"
+        assert isinstance(exc1.value.__cause__, ProcessLostError)
+        assert fakes.environments.probe_calls == 1
+        dl = fakes.environments.probe_deadlines[0]
+        assert dl is not None and 5.0 < dl <= 10.5
+
+        # 2. exec_async (argv list) -> crashed -> SandboxLostError('crashed').
+        h2 = await fleet.acquire(Task(id="fl92-apl-argv", image=_IMG))
+        fakes.environments.crash(h2.sandbox_id, "oom-killed")
+        fakes.processes.output_script = [dict(not_found_proc)]
+        with pytest.raises(SandboxLostError) as exc2:
+            await h2.exec_async(["echo", "hi"])
+        assert exc2.value.reason == "crashed"
+        assert isinstance(exc2.value.__cause__, ProcessLostError)
+
+        # 3. Alive probe and failed probe keep ProcessLostError unchanged.
+        h3 = await fleet.acquire(Task(id="fl92-apl-alive", image=_IMG))
+        fakes.processes.output_script = [dict(not_found_proc)]
+        fakes.environments.probe_calls = 0
+        with pytest.raises(ProcessLostError) as exc3:
+            await h3.exec_async("echo hi")
+        assert exc3.value.retryable is True
+        assert fakes.environments.probe_calls == 1
+
+        fakes.environments.probe_fail = (grpc.StatusCode.UNAVAILABLE, "probe down")
+        fakes.processes.output_script = [dict(not_found_proc)]
+        with pytest.raises(ProcessLostError):
+            await h3.exec_async("echo hi")
+        fakes.environments.probe_fail = None
+
+        # 4. write_file_async and read_file_bytes_async handle ProcessLostError before NotFoundError.
+        err_wf = ProcessLostError("lost", sandbox_id=h3.sandbox_id, status="grpc NOT_FOUND")
+        with patch.object(h3.runtime.env, "write_file", side_effect=err_wf):
+            with pytest.raises(ProcessLostError) as exc_wf:
+                await h3.write_file_async("/a", b"1")
+            assert exc_wf.value is err_wf
+        err_rf = ProcessLostError("lost", sandbox_id=h3.sandbox_id, status="grpc NOT_FOUND")
+        with patch.object(h3.runtime.env, "read_file_bytes", side_effect=err_rf):
+            with pytest.raises(ProcessLostError) as exc_rf:
+                await h3.read_file_bytes_async("/a")
+            assert exc_rf.value is err_rf
+        fakes.environments.guest_boot_ids[("ate-env", h3.sandbox_id)] = (
+            "9abc9abc9abc9abc9abc9abc9abc9abc"
+        )
+        with patch.object(h3.runtime.env, "write_file", side_effect=err_wf):
+            with pytest.raises(SandboxLostError) as exc_wf_lost:
+                await h3.write_file_async("/a", b"1")
+            assert exc_wf_lost.value.reason == "restarted"
+        with patch.object(h3.runtime.env, "read_file_bytes", side_effect=err_rf):
+            with pytest.raises(SandboxLostError) as exc_rf_lost:
+                await h3.read_file_bytes_async("/a")
+            assert exc_rf_lost.value.reason == "restarted"
+    finally:
+        fakes.processes.output_script = []
+        fakes.environments.probe_fail = None
+        await fleet.teardown()
+        await fleet.close_async()
 
 
 async def test_fl92_async_unavailable_becomes_lost(fake_stack):
@@ -2418,6 +2768,18 @@ def test_fl96_mock_unknown_or_released_sandbox():
             driver.lose(sid2)
         with pytest.raises(KeyError):
             driver.replace(sid2)
+
+        # A sandbox released with recycle=True stays held by the driver.
+        h3 = fleet.acquire(Task(id="m-recycle", image=_IMG))
+        sid3 = h3.sandbox_id
+        fleet.recycle(h3)
+        driver.lose(sid3)
+        driver.replace(sid3)
+        driver.release(sid3, recycle=False)
+        with pytest.raises(KeyError):
+            driver.lose(sid3)
+        with pytest.raises(KeyError):
+            driver.replace(sid3)
     finally:
         fleet.close()
 

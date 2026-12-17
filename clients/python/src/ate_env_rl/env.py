@@ -219,7 +219,7 @@ class Env:
             uid_mismatch = bool(self._uid and uid and uid != self._uid)
             if not self._guest_boot_id and guest_boot_id and (not self._uid or uid == self._uid):
                 self._guest_boot_id = guest_boot_id
-            if guest == GuestProbe.REACHABLE and not uid_mismatch:
+            if guest == GuestProbe.REACHABLE and (not self._uid or uid == self._uid):
                 self._guest_reached = True
             boot_mismatch = bool(
                 self._guest_boot_id and guest_boot_id and guest_boot_id != self._guest_boot_id

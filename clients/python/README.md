@@ -445,17 +445,21 @@ probe the sandbox once (10 s deadline) before returning the handle to record its
 initial `uid` (and `guest_boot_id` when `RUNNING`) without waking suspended
 sandboxes; a probe failure does not fail `acquire`. Until any probe on the
 runtime (including `is_alive`) answers `GUEST_PROBE_REACHABLE`, successful guest
-calls follow up with one coalesced fill probe (10 s deadline) to record
-`guest_boot_id`, ignoring fill probe failures. After any automatic probe gets
-`UNIMPLEMENTED`, the runtime stops sending automatic probes while explicit
-`is_alive` and `is_alive_async` calls still probe.
+calls (`exec` with exit code `0` and without timing out, `write_file`,
+`read_file_bytes`, their `_async` forms, and `initialize` with a script) follow
+up with one coalesced fill probe (10 s deadline) to record `guest_boot_id`,
+ignoring fill probe failures. After any automatic probe gets `UNIMPLEMENTED`,
+the runtime stops sending automatic probes while explicit `is_alive` and
+`is_alive_async` calls still probe. Other fill-probe failures (such as
+`PERMISSION_DENIED`) do not disable fill probes, so later successful guest calls
+retry and each waits up to 10 s for its probe.
 
 When a Substrate handle guest call (`exec`, `write_file`, `read_file_bytes`,
 their `_async` forms, or `initialize` with a script) hits
-`SandboxUnavailableError`, the runtime probes once (10 s deadline) via
-`lost_sandbox_error` and raises `SandboxLostError` from the original error when
-the probe confirms the sandbox is lost (`reason` in `"crashed"`, `"deleted"`,
-`"unreachable"`, `"replaced"`, `"restarted"`). When those calls hit a crashed
+`SandboxUnavailableError` or `ProcessLostError`, the runtime probes once (10 s
+deadline) via `lost_sandbox_error` and raises `SandboxLostError` from the
+original error when the probe confirms the sandbox is lost (`reason` in
+`"crashed"`, `"deleted"`, `"unreachable"`, `"replaced"`, `"restarted"`). When those calls hit a crashed
 `SandboxStartError`, the runtime raises `SandboxLostError` (`reason="crashed"`)
 from it and probes once to populate `crash_reason`. Direct `Env` and `Client`
 calls and `acquire` still raise `SandboxStartError`.

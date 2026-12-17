@@ -16,9 +16,9 @@ user needs to know across them.
   record the sandbox's initial identity without waking suspended sandboxes, and
   successful guest calls run one coalesced fill probe until a probe answers
   `GUEST_PROBE_REACHABLE`. Failed guest calls hitting `SandboxUnavailableError`
-  probe once via `lost_sandbox_error` and raise `SandboxLostError` from the
-  first error when the sandbox is confirmed lost; after any automatic probe gets
-  `UNIMPLEMENTED`, the runtime stops automatic probes while explicit `is_alive`
+  or `ProcessLostError` probe once via `lost_sandbox_error` and raise
+  `SandboxLostError` from the first error when the sandbox is confirmed lost;
+  after any automatic probe gets `UNIMPLEMENTED`, the runtime stops automatic probes while explicit `is_alive`
   calls still probe. Recycling a handle after `is_alive` / `is_alive_async`
   returns `False` deletes the sandbox instead of pooling it (sticky for the
   handle's lifetime). `classify_fault` maps `SandboxLostError(reason="crashed")`
