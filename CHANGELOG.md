@@ -19,7 +19,7 @@ user needs to know across them.
   multi-repository lists in `MODE=mirror`, deduplicates inputs in `proxy` and
   `mirror` modes while preserving order, writes `OUT_JSON` atomically in all
   modes, and checkpoints `OUT_JSON` every `CHECKPOINT_INTERVAL` resolved images
-  and on `INT`/`TERM` in `mirror` and `proxy` modes (Ref #227).
+  and on `INT`/`TERM` in `mirror` and `proxy` modes (#260, issue #227).
 - Harbor provider (`integrations/harbor`): `start` runs a best-effort 10 s
   liveness probe after readiness (outside `create_timeout_sec`) so `Env` records
   the sandbox's `uid` and guest boot ID. If that probe fails, the first later
