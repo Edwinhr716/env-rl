@@ -170,7 +170,11 @@ hit a different replica with a stale entry and return `Unavailable` on the
 first `SignalProcess` or on a `StartProcess` to an older guest (see the root
 `README.md`).
 
-`Client(..., auth_token=...)` sends a static bearer token on every call.
+`Client(..., auth_token=...)` sends a static bearer token on every call. It
+accepts a `str` or `ate_env_rl.config.SecretStr` (such as
+`FleetConfig.auth_token`), unwrapping `SecretStr` with `get_secret_value()`, and
+raises `TypeError` for other non-`None` types. `SubstrateBackendDriver` and the
+reap, orphan-reap, and verify helpers accept the same forms.
 `Client(..., auth_token_file=...)` reads the trimmed bearer token from a file at
 construction and reloads it when the file's stat changes, so rotated tokens such
 as kubelet-projected ServiceAccount tokens take effect without recreating the
@@ -183,8 +187,8 @@ raises `ValueError`. Without either argument, the client
 reads `SUBSTRATE_ENV_AUTH_TOKEN` or `SUBSTRATE_ENV_AUTH_TOKEN_FILE`, as the
 `ate-env` CLI does, and strips surrounding whitespace. Setting both variables
 with neither argument raises `ValueError`. An explicit argument wins over both
-variables. Pass `auth_token=""` to send no token even when either variable is
-set.
+variables. Pass `auth_token=""` (or `SecretStr("")`) to send no token even when
+either variable is set.
 
 An `https://` URL uses TLS with the system roots, and `host:port` or an
 `http://` URL is plaintext, as in the Go client and the CLI. For an
