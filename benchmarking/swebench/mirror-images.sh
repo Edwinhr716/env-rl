@@ -114,7 +114,7 @@ copy_one() {
     echo "FAILED ${tag}: tag contains whitespace" >&2
     return 1
   fi
-  src_digest="$(crane_run_capture digest "${SRC}:${tag}")" || {
+  src_digest="$(crane_run_capture digest -- "${SRC}:${tag}")" || {
     echo "FAILED ${tag}: failed to resolve in ${SRC}" >&2
     return 1
   }
@@ -130,7 +130,7 @@ copy_one() {
     printf 'skip %s (same digest)\n' "${tag}"
     return 0
   fi
-  if crane_run copy "${SRC}@${src_digest}" "${DST}:${tag}"; then
+  if crane_run copy -- "${SRC}@${src_digest}" "${DST}:${tag}"; then
     printf 'copied %s %s\n' "${tag}" "${src_digest}"
   else
     echo "FAILED ${tag}" >&2

@@ -43,7 +43,8 @@
 # Optional environment variables:
 #   MIRROR_NAME_SEP       replaces "/" in the destination repository path under REGISTRY_REPO
 #                         (default "/"): e.g. MIRROR_NAME_SEP=- flattens a/b to a-b (proxy, mirror,
-#                         hubapi, and arapi modes alike).
+#                         hubapi, and arapi modes alike). In proxy and mirror modes, ":" in a
+#                         source host:port prefix is replaced with "-" in the destination path.
 #   MIRROR_SOURCE_PREFIX  upstream registry prefix for MODE=mirror only (e.g. mirror.gcr.io or an
 #                         Artifact Registry remote repository). Rewrites bare and docker.io/-prefixed
 #                         Docker Hub references while keeping the original trimmed reference as the
@@ -360,6 +361,10 @@ resolve_one() {
     echo "invalid image reference (contains whitespace): ${ref}" >&2
     return 1
   fi
+  if [[ "${ref}" == -* ]]; then
+    echo "invalid image reference (starts with '-'): ${ref}" >&2
+    return 1
+  fi
   if [[ "${ref}" == *@* ]]; then
     echo "digest-pinned reference is not supported (expected tag reference): ${ref}" >&2
     return 1
@@ -377,6 +382,8 @@ resolve_one() {
     return 1
   fi
   dst_path="${name#docker.io/}"
+  # OCI repository subpaths disallow ":", so replace host:port colons with "-".
+  dst_path="${dst_path//:/-}"
   # Disable Bash 5.2+ patsub_replacement instead of quoting ${SEP}, which stays
   # compatible with Bash 3.2-4.2.
   shopt -u patsub_replacement 2>/dev/null || true
@@ -384,7 +391,7 @@ resolve_one() {
 
   if [[ "${MODE}" == "mirror" ]]; then
     resolve_mirror_source "${name}" "${tag}"
-    digest="$(crane_run_capture digest "${RESOLVED_SRC}")" || return 1
+    digest="$(crane_run_capture digest -- "${RESOLVED_SRC}")" || return 1
     if ! crane_is_valid_digest "${digest}"; then
       echo "invalid digest returned for ${RESOLVED_SRC}" >&2
       return 1
@@ -395,11 +402,11 @@ resolve_one() {
       record_result "skipped" "${ref}" "${dst}@${digest}" || return 3
       return 0
     fi
-    crane_run copy "${RESOLVED_SRC_REPO}@${digest}" "${dst}:${tag}" || return 1
+    crane_run copy -- "${RESOLVED_SRC_REPO}@${digest}" "${dst}:${tag}" || return 1
     echo "copied ${ref} ${digest}" >&2
     record_result "copied" "${ref}" "${dst}@${digest}" || return 3
   else
-    digest="$(crane_run_capture digest "${dst}:${tag}")" || return 1
+    digest="$(crane_run_capture digest -- "${dst}:${tag}")" || return 1
     if ! crane_is_valid_digest "${digest}"; then
       echo "invalid digest returned for ${dst}:${tag}" >&2
       return 1

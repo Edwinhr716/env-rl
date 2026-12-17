@@ -477,10 +477,12 @@ crane_auth_ensure_fresh() {
   CRANE_AUTH_GEN="${gen}"
 }
 
-# crane_is_valid_digest checks that $1 is a single non-empty algo:hex-like digest
-# with no embedded whitespace.
+# crane_is_valid_digest checks that $1 matches the OCI digest grammar
+# (algorithm:encoded) with no whitespace.
 crane_is_valid_digest() {
-  [[ -n "${1:-}" && ! "$1" =~ [[:space:]] && "$1" == *:* ]]
+  local LC_ALL=C
+  local re='^[a-z0-9]+([+._-][a-z0-9]+)*:[A-Za-z0-9_=-]+$'
+  [[ -n "${1:-}" && ! "$1" =~ [[:space:]] && "$1" =~ ${re} ]]
 }
 
 # crane_strip_request_urls strips leading "METHOD https://...: " prefixes from
@@ -498,7 +500,20 @@ crane_is_not_found() {
 }
 
 crane_is_transient_error() {
-  crane_strip_request_urls "$1" | grep -Ei '(status code:?[[:space:]]*(429|500|502|503|504)([^0-9]|$)|HTTP/[0-9.]+[[:space:]]+(429|500|502|503|504)([^0-9]|$)|(^|[^0-9])(429|500|502|503|504)[[:space:]]+(too many requests|internal server error|bad gateway|service unavailable|gateway timeout)|TOOMANYREQUESTS|too many requests|rate limit|INTERNAL_ERROR|UNAVAILABLE:|service unavailable|bad gateway|gateway timeout|temporarily unavailable|try again later|timeout|timed out|deadline exceeded|connection reset|connection refused|broken pipe|unexpected eof|(^|[^[:alnum:]_])eof($|[^[:alnum:]_])|tls handshake|client connection lost|stream error|goaway|temporary failure in name resolution|server misbehaving|i/o error)' >/dev/null
+  local stripped
+  if crane_is_not_found "$1"; then
+    return 1
+  fi
+  stripped="$(crane_strip_request_urls "$1")"
+  # Short-circuit explicit 403/DENIED before keyword matching so echoed words
+  # like "timeout" or "eof" inside a permanent error body do not trigger retries.
+  if printf '%s\n' "${stripped}" | grep -Ei '(status code:?[[:space:]]*403([^0-9]|$)|HTTP/[0-9.]+[[:space:]]+403([^0-9]|$)|(^|[^0-9])403[[:space:]]+forbidden|(^|[^[:alnum:]_])(DENIED|PERMISSION_DENIED):)' >/dev/null; then
+    return 1
+  fi
+  if printf '%s\n' "${stripped}" | grep -E '(^|[^[:alnum:]_])(DENIED|PERMISSION_DENIED)([^[:alnum:]_]|$)' >/dev/null; then
+    return 1
+  fi
+  printf '%s\n' "${stripped}" | grep -Ei '(status code:?[[:space:]]*(429|500|502|503|504)([^0-9]|$)|HTTP/[0-9.]+[[:space:]]+(429|500|502|503|504)([^0-9]|$)|(^|[^0-9])(429|500|502|503|504)[[:space:]]+(too many requests|internal server error|bad gateway|service unavailable|gateway timeout)|TOOMANYREQUESTS|too many requests|rate limit|INTERNAL_ERROR|UNAVAILABLE:|service unavailable|bad gateway|gateway timeout|temporarily unavailable|try again later|timeout|timed out|deadline exceeded|connection reset|connection refused|broken pipe|unexpected eof|(^|[^[:alnum:]_])eof($|[^[:alnum:]_])|tls handshake|client connection lost|stream error|goaway|temporary failure in name resolution|server misbehaving|i/o error)' >/dev/null
 }
 
 crane_run_inner() {
@@ -589,7 +604,7 @@ crane_run_capture() {
 # and returns 0 on 404/MANIFEST_UNKNOWN/NAME_UNKNOWN, and returns non-zero on
 # all other errors.
 crane_digest_if_present() {
-  crane_run_inner "digest_optional" digest "$1"
+  crane_run_inner "digest_optional" digest -- "$1"
 }
 
 # crane_run_xargs_supervised INPUT_NUL PARALLEL WORKER_CMD

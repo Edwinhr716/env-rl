@@ -168,7 +168,8 @@ mv "$STATE_DIR/file_mode.$$" "$STATE_DIR/file_mode"
 cp "${{DOCKER_CONFIG}}/config.json" "$STATE_DIR/seen_config.$$.json"
 mv "$STATE_DIR/seen_config.$$.json" "$STATE_DIR/seen_config.json"
 cmd="$1"
-ref="$2"
+[[ "$2" == "--" ]] || {{ echo "missing --: $*" >&2; exit 2; }}
+ref="$3"
 if [[ "$cmd" == "digest" ]]; then
   case "$ref" in
     europe-west1-docker.pkg.dev/p/s:same) echo "sha256:111" ;;
@@ -208,7 +209,7 @@ fi
     assert "skip same (same digest)" in res.stdout.splitlines()
     assert "copied new sha256:222" in res.stdout.splitlines()
     assert (state_dir / "copies.log").read_text(encoding="utf-8").splitlines() == [
-        "copy europe-west1-docker.pkg.dev/p/s@sha256:222 us-central1-docker.pkg.dev/p/d:new"
+        "copy -- europe-west1-docker.pkg.dev/p/s@sha256:222 us-central1-docker.pkg.dev/p/d:new"
     ]
     assert _gcloud_calls(state_dir) == 1
     assert (state_dir / "dir_mode").read_text(encoding="utf-8").strip() == "700"
@@ -228,13 +229,16 @@ def test_sl35_retries_transient_401_and_dst_403_no_copy(tmp_path: pathlib.Path) 
     """SL-35: refreshes on 401, retries 503/reset, fails DST 403 without copying, exits 1."""
     crane_body = r"""
 cmd="$1"
-ref="$2"
+[[ "$2" == "--" ]] || { echo "missing --: $*" >&2; exit 2; }
+ref="$3"
 printf '%s\n' "${DOCKER_CONFIG:-}" > "$STATE_DIR/seen_docker_config"
 if [[ "$cmd" == "digest" ]]; then
   case "$ref" in
     gcr.io/p/s:good) echo "sha256:aaa" ;;
     gcr.io/p/d:good) echo "status code 404 Not Found" >&2; exit 1 ;;
     gcr.io/p/s:bad) echo "DENIED: forbidden" >&2; exit 1 ;;
+    gcr.io/p/s:badkw) echo "DENIED: unexpected EOF" >&2; exit 1 ;;
+    gcr.io/p/s:baddig) echo "foo:" ;;
     gcr.io/p/s:dst403) echo "sha256:bbb" ;;
     gcr.io/p/d:dst403) echo "DENIED: forbidden" >&2; exit 1 ;;
     *) exit 1 ;;
@@ -252,7 +256,7 @@ fi
 """
     script, state_dir, env = _setup_env(tmp_path, crane_body=crane_body)
     tags = tmp_path / "tags.txt"
-    tags.write_text("bad\ndst403\ngood\n", encoding="utf-8")
+    tags.write_text("bad\nbadkw\nbaddig\ndst403\ngood\n", encoding="utf-8")
     env.update({"CRANE_MAX_ATTEMPTS": "4", "CRANE_RETRY_BASE_SEC": "1"})
     res = subprocess.run(
         [str(script), "gcr.io/p/s", "gcr.io/p/d", str(tags), "1"],
@@ -264,9 +268,11 @@ fi
     assert res.returncode == 1
     assert "copied good sha256:aaa" in res.stdout.splitlines()
     assert "FAILED bad" in res.stderr
+    assert "FAILED badkw" in res.stderr
+    assert "FAILED baddig: invalid digest returned" in res.stderr
     assert "FAILED dst403" in res.stderr
     copies = (state_dir / "copies.log").read_text(encoding="utf-8").splitlines()
-    assert all("dst403" not in line for line in copies)
+    assert all("dst403" not in line and "baddig" not in line for line in copies)
     assert _gcloud_calls(state_dir) == 2
     assert (state_dir / "sleep.log").read_text(encoding="utf-8").splitlines() == ["1", "2"]
     seen_dir = (state_dir / "seen_docker_config").read_text(encoding="utf-8").strip()
