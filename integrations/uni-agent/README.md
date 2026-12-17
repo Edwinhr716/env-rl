@@ -111,9 +111,11 @@ environment, a replaced or restarted sandbox, before `start()`, after `stop()`, 
 fails. It returns `True` for a suspended or paused sandbox without waking it. Against a server that
 answers `Unimplemented`, it falls back to reading environment status with the same 10 s deadline.
 
-`start()` probes once with a 10 s deadline after its readiness probe succeeds so the `Env` records
-the sandbox `uid` and guest boot ID. If that probe fails, `start()` still succeeds and the first
-later probe of the `Env` records the identity.
+`start()` probes once with a 10 s deadline after its readiness probe succeeds and it exits
+`self._startup_slot()`, so the `Env` records the sandbox `uid` and guest boot ID without holding a
+startup slot. Because the identity probe runs outside `start_wait_s`, `start()` can take up to
+`start_wait_s` plus 10 s, so `SANDBOX_STARTUP_TIMEOUT` must cover both. If that probe fails,
+`start()` still succeeds and the first later probe of the `Env` records the identity.
 
 A replaced or restarted sandbox whose data-plane calls succeed raises no error on those calls. Only
 `is_alive()` detects it.

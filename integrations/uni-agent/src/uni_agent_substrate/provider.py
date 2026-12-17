@@ -54,7 +54,6 @@ import weakref
 from pathlib import Path
 from typing import Any, NoReturn
 
-import grpc
 from ate_env_rl import Client, Env
 from ate_env_rl.errors import (
     START_FAILURE_CRASHED,
@@ -473,14 +472,18 @@ class AteEnvSandbox(Sandbox):
     async def start(self) -> None:
         """Create an environment and wake it, waiting for the pool instead of failing.
 
-        Two wait conditions, both bounded by ``start_wait_s`` (uni-agent's ``SANDBOX_STARTUP_TIMEOUT`` must
-        cover it): the pool is full ("no worker has room": the environment is unplaced, delete it and queue
-        a new one with backoff) or the wake missed the server's budget under a startup wave ("did not answer
-        within the wake budget" while RESUMING: keep the same environment and probe again; deleting it
-        mid-resume is rejected and would leave an orphan holding the booking). Start-ups are also gated
-        job-wide by ``startup_concurrency`` (``SANDBOX_STARTUP_CONCURRENCY``), so a step of thousands of
-        sessions does not hit the control plane with every create and wake at once. Treating any of this as
-        fatal would make ``max_concurrent_sessions`` a hard cap on the sandbox pool.
+        Two wait conditions, both bounded by ``start_wait_s``: the pool is full ("no worker has
+        room": the environment is unplaced, delete it and queue a new one with backoff) or the wake
+        missed the server's budget under a startup wave ("did not answer within the wake budget"
+        while RESUMING: keep the same environment and probe again; deleting it mid-resume is rejected
+        and would leave an orphan holding the booking). Start-ups are also gated job-wide by
+        ``startup_concurrency`` (``SANDBOX_STARTUP_CONCURRENCY``), so a step of thousands of
+        sessions does not hit the control plane with every create and wake at once. Treating any of
+        this as fatal would make ``max_concurrent_sessions`` a hard cap on the sandbox pool.
+
+        After the readiness probe succeeds and the startup slot is released, ``start`` probes once
+        with a 10 s deadline outside ``start_wait_s`` to record the sandbox ``uid`` and guest boot
+        ID (UA-8). Set uni-agent's ``SANDBOX_STARTUP_TIMEOUT`` to cover ``start_wait_s`` plus 10 s.
         """
         client = _client_for(self.endpoint, self._token)
         rootfs = resolve_image(self.image, self._digests)
@@ -542,18 +545,21 @@ class AteEnvSandbox(Sandbox):
                         last_log = time.monotonic()
                     await asyncio.sleep(min(30.0, 5.0 * attempt) * (0.75 + 0.5 * random.random()))
                     continue
-                try:
-                    # Record uid and guest boot ID once the environment is running (UA-8).
-                    await self._env.probe(timeout=_PROBE_TIMEOUT_S)
-                except Exception as exc:
-                    logger.debug("ate_env sandbox %s identity probe failed: %s", self.env_id, exc)
-                except BaseException:
-                    await self.stop()
-                    raise
-                logger.info("ate_env sandbox %s ready in %.1fs after %d attempt(s) (image %s)",
-                            self.env_id, time.monotonic() - t0, attempt, rootfs)
-                await self._registry("heartbeat", self.env_id, self._lease_s(), wait=False)
-                return
+                break
+        env = self._env
+        if env is None:
+            return
+        try:
+            # Record uid and guest boot ID once the environment is running (UA-8).
+            await env.probe(timeout=_PROBE_TIMEOUT_S)
+        except Exception as exc:
+            logger.debug("ate_env sandbox %s identity probe failed: %s", self.env_id, exc)
+        except BaseException:
+            await self.stop()
+            raise
+        logger.info("ate_env sandbox %s ready in %.1fs after %d attempt(s) (image %s)",
+                    self.env_id, time.monotonic() - t0, attempt, rootfs)
+        await self._registry("heartbeat", self.env_id, self._lease_s(), wait=False)
 
     def _lease_s(self) -> float:
         """Registry lease for a running environment: the whole session budget plus margin, renewed on every
@@ -596,7 +602,7 @@ class AteEnvSandbox(Sandbox):
         try:
             return await env.is_alive(timeout=_PROBE_TIMEOUT_S)
         except RpcError as exc:
-            if exc.code == grpc.StatusCode.UNIMPLEMENTED:
+            if getattr(exc.code, "name", "") == "UNIMPLEMENTED":
                 try:
                     info = await asyncio.wait_for(env.info(), timeout=_PROBE_TIMEOUT_S)
                 except Exception:
@@ -661,9 +667,10 @@ class AteEnvSandbox(Sandbox):
                 lost = await _probe_lost_sandbox(probe_env, mapped)
                 if lost is not None and lost.reason == START_FAILURE_CRASHED:
                     raise lost from mapped
+                sandbox_id = mapped.sandbox_id or self.env_id
                 raise SandboxLostError(
-                    str(mapped),
-                    sandbox_id=mapped.sandbox_id or self.env_id,
+                    f"sandbox {sandbox_id} crashed" if sandbox_id else "sandbox crashed",
+                    sandbox_id=sandbox_id,
                     status=mapped.status,
                     reason=START_FAILURE_CRASHED,
                     crash_reason="",
@@ -871,13 +878,11 @@ class AteEnvShell:
 
 
 async def _probe_lost_sandbox(env: Env, cause: BaseException) -> SandboxLostError | None:
-    """Call ``lost_sandbox_error`` once with the liveness deadline, treating Unimplemented as None."""
+    """Call ``lost_sandbox_error`` once with the liveness deadline, treating client errors as None."""
     try:
         return await lost_sandbox_error(env, cause=cause, timeout=_PROBE_TIMEOUT_S)
-    except RpcError as exc:
-        if exc.code == grpc.StatusCode.UNIMPLEMENTED:
-            return None
-        raise
+    except EnvError:
+        return None
 
 
 def _text(data: bytearray) -> str:
