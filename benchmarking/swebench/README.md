@@ -346,6 +346,13 @@ configured by `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_INSECURE`.
      benchmarking/swebench/mirror-images.sh "${SRC}" "${DST}" /tmp/tags.txt 8
      ```
 
+     Both `mirror-images.sh` and `resolve_images.sh` (`mirror` and `proxy`
+     modes) share one `gcloud` OAuth token in a private temporary
+     `DOCKER_CONFIG` (refreshed every `CRANE_TOKEN_TTL` seconds and on HTTP 401)
+     so parallel `crane` workers do not race on `docker-credential-gcloud`, and
+     retry transient `crane` errors with exponential backoff
+     (`CRANE_MAX_ATTEMPTS`, `CRANE_RETRY_BASE_SEC`).
+
    - **Public Docker Hub source**: upstream SWE-bench Verified publishes 500
      separate repositories
      (`docker.io/swebench/sweb.eval.x86_64.<instance_id_1776>:latest`, one
@@ -421,7 +428,9 @@ configured by `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_INSECURE`.
        `*-docker.pkg.dev` data-plane traffic. Requires `gcloud` with repository
        read access, without `crane`.
      - `MODE=mirror`: copies images by digest into a standard Artifact Registry
-       repository with `crane`.
+       repository with `crane`, accepts `MIRROR_SOURCE_PREFIX` such as
+       `mirror.gcr.io`, skips tags whose digest already matches, and
+       checkpoints `images.json` atomically every `CHECKPOINT_INTERVAL` images.
      - `MIRROR_NAME_SEP`: replaces `/` between the Docker Hub namespace and
        repository in the target path across all four modes (for example,
        `MIRROR_NAME_SEP=-` for mirrors that flatten `org/repo` into
