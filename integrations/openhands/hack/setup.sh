@@ -323,8 +323,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Guard pass-through flags before reading secrets or running builds:
-# - Reject --help/-h so Cobra does not exit 0 on preflight and push an image or
-#   pipe usage text to kubectl-ate.
+# - Reject --help and -h (including pflag short forms such as -h=true and -hh)
+#   so Cobra does not exit 0 on preflight and push an image or pipe usage text
+#   to kubectl-ate.
 # - Reject an explicit empty or trailing bare --rootfs-image because the
 #   OpenHands layer needs glibc in the base template's golden actor.
 prev_arg=""
@@ -341,7 +342,7 @@ for arg in ${extra_args[@]+"${extra_args[@]}"}; do
     --)
       break
       ;;
-    -h | --help | --help=*)
+    -h* | --help | --help=*)
       die_usage "run '${ATE_ENV} manifest template --help' for pass-through flags"
       ;;
     --rootfs-image)
