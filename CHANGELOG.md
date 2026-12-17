@@ -7,6 +7,19 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `integrations/uni-agent/scripts/resolve_images.sh` and
+  `benchmarking/swebench/mirror-images.sh` now share
+  `hack/util/crane-mirror.sh` to mint one `gcloud` OAuth token into a private
+  temporary `DOCKER_CONFIG` for target Google registries (refreshed every
+  `CRANE_TOKEN_TTL` seconds and on HTTP 401, stripping `gcloud` helpers to avoid
+  concurrent `docker-credential-gcloud` races) and retry transient `crane`
+  errors with exponential backoff (`CRANE_MAX_ATTEMPTS`, `CRANE_RETRY_BASE_SEC`).
+  `resolve_images.sh` adds `MIRROR_SOURCE_PREFIX` (preserving original trimmed
+  references as keys in `OUT_JSON`) and skip-if-present digest checks across
+  multi-repository lists in `MODE=mirror`, deduplicates inputs in `proxy` and
+  `mirror` modes while preserving order, writes `OUT_JSON` atomically in all
+  modes, and checkpoints `OUT_JSON` every `CHECKPOINT_INTERVAL` resolved images
+  and on `INT`/`TERM` in `mirror` and `proxy` modes (Ref #227).
 - Harbor provider (`integrations/harbor`): `start` runs a best-effort 10 s
   liveness probe after readiness (outside `create_timeout_sec`) so `Env` records
   the sandbox's `uid` and guest boot ID. If that probe fails, the first later

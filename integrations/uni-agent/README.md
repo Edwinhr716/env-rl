@@ -146,6 +146,13 @@ mirror (`MODE=mirror`), and `--image-digests` rewrites the rows to those referen
 `MODE=hubapi` resolves through Docker Hub's tags API (no pulls, so thousands of tags
 stay under the rate limit), `MODE=arapi` through an Artifact Registry listing, and
 `MIRROR_NAME_SEP` addresses mirrors that flatten namespace and repository into one name.
+In `MODE=mirror`, set `MIRROR_SOURCE_PREFIX` (for example `mirror.gcr.io`) to pull Docker Hub
+images from an upstream mirror while keeping the original reference as the key in `images.json`.
+Mirror mode skips tags whose digest already matches in `REGISTRY_REPO`, and both `mirror` and
+`proxy` modes mint one `gcloud` OAuth token into a private temporary `DOCKER_CONFIG` (refreshed
+every `CRANE_TOKEN_TTL` seconds and on HTTP 401), retry transient `crane` errors with exponential
+backoff (`CRANE_MAX_ATTEMPTS`, `CRANE_RETRY_BASE_SEC`), and checkpoint `images.json` atomically
+every `CHECKPOINT_INTERVAL` resolved images (default 10).
 
 ## Tests
 
