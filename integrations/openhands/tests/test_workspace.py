@@ -3095,8 +3095,30 @@ def test_oh28_alive_false_on_identity_change(stack, tmp_path):
             state.envs[ws.env_id]["uid"] = orig_env["uid"]
             state.envs[ws.env_id]["guest_boot_id"] = ""
             assert ws.alive is True
+
+            # With uid kept and no guest_boot_id yet, record guest_boot_id only when
+            # uid matches the kept one: neither a mismatched uid nor an empty uid may
+            # populate it (OH-29, AE-29).
+            ws._guest_boot_id = ""
+            state.envs[ws.env_id] = dict(orig_env)
+            state.envs[ws.env_id]["uid"] = "uid-replaced"
+            state.envs[ws.env_id]["guest_boot_id"] = "12345678" * 4
+            assert ws.alive is False
+            assert ws._guest_boot_id == ""
+
+            state.envs[ws.env_id]["uid"] = ""
+            state.envs[ws.env_id]["guest_boot_id"] = "87654321" * 4
+            assert ws.alive is True
+            assert ws._guest_boot_id == ""
+
+            state.envs[ws.env_id]["uid"] = orig_env["uid"]
+            state.envs[ws.env_id]["guest_boot_id"] = orig_env["guest_boot_id"]
+            assert ws.alive is True
+            assert ws._guest_boot_id == orig_env["guest_boot_id"]
         finally:
             state.envs[ws.env_id] = orig_env
+            ws._uid = orig_env["uid"]
+            ws._guest_boot_id = orig_env["guest_boot_id"]
 
 
 def test_oh28_alive_false_on_probe_error(stack, tmp_path, monkeypatch):
@@ -3130,6 +3152,27 @@ def test_oh28_alive_false_on_probe_error(stack, tmp_path, monkeypatch):
             assert ws.alive is False
             assert time.monotonic() - t0 < 1.5
             assert len(state.received) == received_before
+
+            # Direct local TimeoutError (distinct from gRPC DEADLINE_EXCEEDED) -> False without /health.
+            state.probe_delay = 0.0
+            received_before = len(state.received)
+
+            def _raise_timeout(coro, timeout=wsmod.CALL_TIMEOUT):
+                coro.close()
+                raise TimeoutError("timed out")
+
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(ws, "_call", _raise_timeout)
+                assert ws.alive is False
+            assert len(state.received) == received_before
+
+            # Calling alive on the shared loop thread raises RuntimeError (OH-28).
+
+            async def _read_alive() -> bool:
+                return ws.alive
+
+            with pytest.raises(RuntimeError):
+                wsmod._runtime.submit(_read_alive()).result(timeout=5.0)
         finally:
             state.probe_code = None
             state.probe_delay = 0.0
@@ -3363,6 +3406,7 @@ def test_oh30_dead_guest_behind_running_raises_lost(stack, tmp_path):
                 assert caught.value.sandbox_id == ws.env_id
                 assert caught.value.crash_reason == ""
                 assert caught.value.status == f"HTTP {refuse[0]}"
+                assert ws.client._transport._final_state == "unreachable"
                 dl = state.probe_deadlines[-1]
                 assert dl is not None and 3.0 < dl <= wsmod.STATE_READ_TIMEOUT + 0.5
 
@@ -3372,6 +3416,18 @@ def test_oh30_dead_guest_behind_running_raises_lost(stack, tmp_path):
                 ws._get_secret_value("GH_TOKEN")
             assert sec_err.value.reason == "unreachable"
             scoped.release_runtime()  # must not raise
+
+            # Cached "unreachable" stays sticky on the transport even if the guest
+            # recovers, while alive can return True again.
+            state.envs[ws.env_id]["guest_probe"] = env_pb2.GUEST_PROBE_REACHABLE
+            state.refuse = None
+            assert ws.alive is True
+            probes_before = state.probes
+            state.refuse = ROUTER_503
+            with pytest.raises(SandboxLostError) as cached:
+                ws.client.get("/health")
+            assert cached.value.reason == "unreachable"
+            assert state.probes == probes_before
         finally:
             state.refuse = None
             state.envs[ws.env_id] = orig_env
@@ -3390,12 +3446,13 @@ def test_oh30_replaced_or_restarted_raises_lost(stack, tmp_path):
         try:
             state.refuse = ROUTER_503
 
-            # 1) Changed uid (even with changed boot_id and unreachable guest) -> "replaced".
+            # 1) Changed uid and changed guest_boot_id with a reachable guest ->
+            #    "replaced" (both values are returned by the probe; uid beats boot ID).
             ws.client._transport._final_state = None
             ws.client._transport._last_non_final_check = None
             state.envs[ws.env_id]["uid"] = "uid-new"
             state.envs[ws.env_id]["guest_boot_id"] = "abcd1234" * 4
-            state.envs[ws.env_id]["guest_probe"] = env_pb2.GUEST_PROBE_UNREACHABLE
+            state.envs[ws.env_id]["guest_probe"] = env_pb2.GUEST_PROBE_REACHABLE
             with pytest.raises(SandboxLostError) as rep:
                 ws.execute_command("echo hi")
             assert rep.value.reason == "replaced"
@@ -3403,6 +3460,18 @@ def test_oh30_replaced_or_restarted_raises_lost(stack, tmp_path):
             assert rep.value.sandbox_id == ws.env_id
             assert rep.value.crash_reason == ""
             assert rep.value.status == "HTTP 503"
+            assert ws.client._transport._final_state == "replaced"
+
+            # 1b) Changed uid with an unreachable guest -> "replaced".
+            ws.client._transport._final_state = None
+            ws.client._transport._last_non_final_check = None
+            state.envs[ws.env_id]["uid"] = "uid-new-2"
+            state.envs[ws.env_id]["guest_boot_id"] = "abcd5678" * 4
+            state.envs[ws.env_id]["guest_probe"] = env_pb2.GUEST_PROBE_UNREACHABLE
+            with pytest.raises(SandboxLostError) as rep_unreach:
+                ws.execute_command("echo hi")
+            assert rep_unreach.value.reason == "replaced"
+            assert ws.client._transport._final_state == "replaced"
 
             # 2) Same uid, changed guest_boot_id -> "restarted".
             ws.client._transport._final_state = None
@@ -3416,6 +3485,7 @@ def test_oh30_replaced_or_restarted_raises_lost(stack, tmp_path):
             assert rst.value.sandbox_id == ws.env_id
             assert rst.value.crash_reason == ""
             assert rst.value.status == "HTTP 503"
+            assert ws.client._transport._final_state == "restarted"
         finally:
             state.refuse = None
             state.envs[ws.env_id] = orig_env
@@ -3562,7 +3632,7 @@ def test_oh30_other_states_as_oh17(stack, tmp_path, monkeypatch):
 
 def test_oh30_unimplemented_reads_state(stack, tmp_path, monkeypatch):
     """OH-30: when ProbeEnvironment returns Unimplemented, the check falls back to
-    GetEnvironment with its own STATE_READ_TIMEOUT."""
+    GetEnvironment within the remaining OH-17 budget."""
     import ate_env_openhands.workspace as wsmod
 
     api_url, state = stack
@@ -3579,7 +3649,7 @@ def test_oh30_unimplemented_reads_state(stack, tmp_path, monkeypatch):
         state.probe_unimplemented = True
         state.refuse = ROUTER_503
         try:
-            # 1) CRASHED, DELETING, NotFound fall back to GetEnvironment with its own STATE_READ_TIMEOUT.
+            # 1) CRASHED, DELETING, NotFound fall back to GetEnvironment within STATE_READ_TIMEOUT.
             for outcome, expected_cls in (
                 ("crashed", SandboxStartError),
                 ("deleting", SandboxUnavailableError),
@@ -3604,7 +3674,9 @@ def test_oh30_unimplemented_reads_state(stack, tmp_path, monkeypatch):
                     assert caught.value.reason == START_FAILURE_CRASHED
                 assert state.probes == probes_before + 1
                 assert state.gets == gets_before + 1
-                assert captured_timeouts == [wsmod.STATE_READ_TIMEOUT, wsmod.STATE_READ_TIMEOUT]
+                assert len(captured_timeouts) == 2
+                assert captured_timeouts[0] == wsmod.STATE_READ_TIMEOUT
+                assert 0.0 < captured_timeouts[1] <= wsmod.STATE_READ_TIMEOUT
 
             # 2) RUNNING passes through and arms throttle (neither probe nor get runs again).
             ws.client._transport._final_state = None
@@ -3619,19 +3691,92 @@ def test_oh30_unimplemented_reads_state(stack, tmp_path, monkeypatch):
             assert state.probes == probes_before + 1
             assert state.gets == gets_before + 1
 
-            # 3) Fallback GetEnvironment gets its own STATE_READ_TIMEOUT rather than
-            #    sharing the clock elapsed during ProbeEnvironment.
+            # 3) Fallback GetEnvironment shares the single OH-17 budget (remaining time
+            #    after ProbeEnvironment). Exceeding the full STATE_READ_TIMEOUT passes the
+            #    503 through and arms the throttle; fitting inside it classifies CRASHED.
             ws.client._transport._final_state = None
             ws.client._transport._last_non_final_check = None
             state.envs[ws.env_id]["status"] = int(EnvironmentStatus.CRASHED)
-            monkeypatch.setattr(wsmod, "STATE_READ_TIMEOUT", 0.25)
-            state.probe_delay = 0.15
-            state.get_delay = 0.15
+            monkeypatch.setattr(wsmod, "STATE_READ_TIMEOUT", 1.0)
+            state.probe_delay = 0.6
+            state.get_delay = 0.6
             captured_timeouts.clear()
-            with pytest.raises(SandboxStartError) as own_budget:
+            t0 = time.monotonic()
+            assert ws.client.get("/health").status_code == 503
+            assert time.monotonic() - t0 < 2.5
+            assert len(captured_timeouts) == 2
+            assert captured_timeouts[0] == 1.0
+            assert 0.0 < captured_timeouts[1] < 0.6
+            assert ws.client._transport._last_non_final_check is not None
+
+            ws.client._transport._final_state = None
+            ws.client._transport._last_non_final_check = None
+            monkeypatch.setattr(wsmod, "STATE_READ_TIMEOUT", 0.8)
+            state.probe_delay = 0.1
+            state.get_delay = 0.1
+            captured_timeouts.clear()
+            with pytest.raises(SandboxStartError) as shared_ok:
                 ws.client.get("/health")
-            assert own_budget.value.reason == START_FAILURE_CRASHED
-            assert captured_timeouts == [0.25, 0.25]
+            assert shared_ok.value.reason == START_FAILURE_CRASHED
+            assert len(captured_timeouts) == 2
+            assert captured_timeouts[0] == 0.8
+            assert 0.0 < captured_timeouts[1] < 0.75
+
+            # 4) Request read timeout below STATE_READ_TIMEOUT bounds probe + fallback
+            #    together and keeps the OH-17 short-timeout rule (no throttle on timeout).
+            monkeypatch.setattr(wsmod, "STATE_READ_TIMEOUT", 5.0)
+            ws.client._transport._final_state = None
+            ws.client._transport._last_non_final_check = None
+            state.probe_delay = 0.0
+            state.get_delay = 0.0
+            captured_timeouts.clear()
+            with pytest.raises(SandboxStartError) as short_ok:
+                ws.client.get("/health", timeout=0.5)
+            assert short_ok.value.reason == START_FAILURE_CRASHED
+            assert len(captured_timeouts) == 2
+            assert captured_timeouts[0] == 0.5
+            assert 0.0 < captured_timeouts[1] <= 0.5
+
+            ws.client._transport._final_state = None
+            ws.client._transport._last_non_final_check = None
+            state.probe_delay = 0.6
+            state.get_delay = 0.6
+            captured_timeouts.clear()
+            t0 = time.monotonic()
+            assert ws.client.get("/health", timeout=1.0).status_code == 503
+            assert time.monotonic() - t0 < 2.5
+            assert len(captured_timeouts) == 2
+            assert captured_timeouts[0] == 1.0
+            assert 0.0 < captured_timeouts[1] < 0.6
+            assert ws.client._transport._last_non_final_check is None
+
+            # Subsequent full-budget call runs immediately and classifies CRASHED.
+            with pytest.raises(SandboxStartError) as full_ok:
+                ws.client.get("/health", timeout=5.0)
+            assert full_ok.value.reason == START_FAILURE_CRASHED
+
+            # 5) If Unimplemented arrives after the budget is already exhausted, skip
+            #    GetEnvironment and leave the throttle off for a short request timeout.
+            ws.client._transport._final_state = None
+            ws.client._transport._last_non_final_check = None
+            state.probe_delay = 0.0
+            state.get_delay = 0.0
+            gets_before = state.gets
+            exhausted_calls = 0
+
+            def _slow_unimplemented(coro, timeout=wsmod.CALL_TIMEOUT):
+                nonlocal exhausted_calls
+                exhausted_calls += 1
+                coro.close()
+                time.sleep(0.15)
+                raise RpcError("not implemented", code=grpc.StatusCode.UNIMPLEMENTED)
+
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(ws, "_call", _slow_unimplemented)
+                assert ws.client.get("/health", timeout=0.05).status_code == 503
+            assert exhausted_calls == 1
+            assert state.gets == gets_before
+            assert ws.client._transport._last_non_final_check is None
         finally:
             monkeypatch.undo()
             state.probe_unimplemented = False

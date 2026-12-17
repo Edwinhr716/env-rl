@@ -668,23 +668,27 @@ user needs to know across them.
 ### Changed
 - OpenHands (`integrations/openhands`): `AteEnvWorkspace` now probes sandbox
   liveness and identity via `Client.probe` alongside `/health`. After its first
-  health wait succeeds, the workspace probes once (10 s deadline; failures do
-  not fail start and the first later probe records identity) to keep the first
-  `uid` and first non-empty `guest_boot_id` across copies (`model_copy`) and
-  across `resume()`. `AteEnvWorkspace.alive` checks TLS settings first (raising
-  `ValueError` on invalid `proxy_url` or `api_url` TLS settings), probes with a
-  5 s deadline (answering `False` without calling `/health` on `CRASHED`,
-  `DELETING`, `NotFound`, `GUEST_PROBE_UNREACHABLE`, identity mismatch, or
-  probe client errors; falling back to `/health` alone on `Unimplemented`), and
-  otherwise returns `/health` (waking a suspended workspace; up to 10 s total).
-  Ambiguous HTTP error checks on `workspace.client` now probe with
-  `Client.probe` within `STATE_READ_TIMEOUT`, keeping `SandboxStartError` /
-  `SandboxUnavailableError` precedence for `CRASHED`, `DELETING`, and
-  `NotFound`, raising `SandboxLostError` with `reason` `"replaced"`,
-  `"restarted"`, or `"unreachable"` on identity mismatch or a dead guest behind
-  a `RUNNING` actor, and falling back to `GetEnvironment` with its own
-  `STATE_READ_TIMEOUT` on `Unimplemented` (`docs/plans/openhands`, `OH-28` to
-  `OH-31`, Ref #140).
+  health wait succeeds, the workspace probes once with a 10 s deadline to keep
+  the first `uid` and first non-empty `guest_boot_id` (recorded only when no
+  `uid` is kept yet or `uid` matches the kept one). Probe failures do not fail
+  start, and the first later probe records identity. Both `model_copy()` and
+  `model_copy(deep=True)` keep those values, and `resume()` keeps them without
+  probing again. `AteEnvWorkspace.alive` checks TLS settings first and raises
+  `ValueError` on invalid `proxy_url` or `api_url` TLS settings. Calling it on
+  the shared loop thread raises `RuntimeError`. It probes with a 5 s deadline
+  and answers `False` without calling `/health` on `CRASHED`, `DELETING`,
+  `NotFound`, `GUEST_PROBE_UNREACHABLE`, identity mismatch, client errors, or
+  `TimeoutError`. On `Unimplemented`, it falls back to `/health` alone.
+  Otherwise it returns `/health`, waking a suspended workspace, for up to 10 s
+  total. Ambiguous HTTP error checks on `workspace.client` probe with
+  `Client.probe` within `min(STATE_READ_TIMEOUT, req_read)` (or
+  `STATE_READ_TIMEOUT` when no read timeout is set). `CRASHED`, `DELETING`, and
+  `NotFound` keep `SandboxStartError` and `SandboxUnavailableError` precedence.
+  Identity mismatch or a dead guest behind a `RUNNING` actor raises
+  `SandboxLostError` (`reason` `"replaced"`, `"restarted"`, or `"unreachable"`)
+  and caches that lost state on the transport. On `Unimplemented`, the check
+  falls back to `GetEnvironment` within the remaining `OH-17` budget
+  (`docs/plans/openhands/acceptance-criteria.md`, `OH-28` to `OH-31`, Ref #140).
 - `clients/python`: guest calls on a Substrate `SandboxHandle` /
   `SubstrateEnvClientRuntime` (`exec`, `exec_async`, `write_file`,
   `write_file_async`, `read_file_bytes`, `read_file_bytes_async`, and

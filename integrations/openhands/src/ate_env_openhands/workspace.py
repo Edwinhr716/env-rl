@@ -547,6 +547,7 @@ class _LostSandboxTransport(httpx.BaseTransport):
             short_timeout = False
             try:
                 client = ws._ate()
+                attempt_deadline = min(deadline, time.monotonic() + call_timeout)
                 try:
                     probe = ws._call(
                         client.probe(env_id, atespace=atespace, timeout=call_timeout),
@@ -555,12 +556,17 @@ class _LostSandboxTransport(httpx.BaseTransport):
                 except RpcError as exc:
                     if exc.code != grpc.StatusCode.UNIMPLEMENTED:
                         raise
+                    fallback_timeout = attempt_deadline - time.monotonic()
+                    if fallback_timeout <= 0:
+                        raise TimeoutError(
+                            f"state check budget ({state_timeout}s) exhausted before GetEnvironment"
+                        ) from None
                     # OH-30: older server without ProbeEnvironment falls back to
-                    # GetEnvironment with its own STATE_READ_TIMEOUT (or caller's
-                    # shortened budget).
+                    # GetEnvironment within the remaining OH-17 budget. Each state
+                    # check sends two RPCs (probe then get) against that server.
                     info = ws._call(
                         client.get(env_id, atespace=atespace),
-                        timeout=call_timeout,
+                        timeout=fallback_timeout,
                     )
                     completed = True
                     if info.status in (EnvironmentStatus.CRASHED, EnvironmentStatus.DELETING):
@@ -1145,7 +1151,7 @@ class AteEnvWorkspace(RemoteWorkspace):
                 kept_uid = uid
             uid_mismatch = bool(kept_uid and uid and uid != kept_uid)
             kept_boot = getattr(self, "_guest_boot_id", "")
-            if not kept_boot and guest_boot_id and not uid_mismatch:
+            if not kept_boot and guest_boot_id and (not kept_uid or uid == kept_uid):
                 self._guest_boot_id = guest_boot_id
                 kept_boot = guest_boot_id
             boot_mismatch = bool(kept_boot and guest_boot_id and guest_boot_id != kept_boot)
@@ -1186,7 +1192,8 @@ class AteEnvWorkspace(RemoteWorkspace):
         ``guest_boot_id``), and finally queries ``/health`` through the port
         proxy (5 s timeout, waking a suspended workspace). Raises ``ValueError``
         when ``SUBSTRATE_ENV_TLS_*`` settings are invalid for ``proxy_url`` or
-        ``api_url``. Falls back to ``/health`` alone on ``Unimplemented``.
+        ``api_url``, and raises ``RuntimeError`` when called on the shared loop
+        thread. Falls back to ``/health`` alone on ``Unimplemented``.
         """
         verify = self._verify()
         if self.env_id is None:
@@ -1297,6 +1304,10 @@ class AteEnvWorkspace(RemoteWorkspace):
         return _runtime.client(self.api_url, self.api_token)
 
     def _call[T](self, coro: Coroutine[Any, Any, T], timeout: float = CALL_TIMEOUT) -> T:
+        if _runtime.on_loop_thread():
+            # Pass coro directly so _runtime.run closes it before raising RuntimeError,
+            # instead of closing an unstarted asyncio.wait_for wrapper and leaking coro.
+            return _runtime.run(coro, timeout=timeout)
         return _runtime.run(asyncio.wait_for(coro, timeout))
 
     def _owns(self) -> bool:
