@@ -662,8 +662,15 @@ left 0: 2 probes per node, 3 rounds, a 10 minute probe timeout. Wait for the
 golden with `image_status()` first when the run relies on it. The call lasts
 for the rounds, minutes for a cold image, so give it a timeout above
 `probe_timeout x max_rounds`; `coverage.waited` is the time its rounds spent
-waiting for probe slots the server caps per node across calls. Sweep
-`coverage.undeleted_probes`, the probe environments the server could not
+waiting for probe slots under `ate-env-api`'s `-warm-max-probes-per-node` cap
+(default `2`, also the server's ceiling on `probes_per_node` alongside the
+per-call limits of `8` probes per node and `256` probes per round). Keep the
+default on small or busy pools; on larger pools, raise
+`-warm-max-probes-per-node` on the `ate-env-api` Deployment so the cap times the
+replica count fits within the real sandbox slots per node while leaving room for
+concurrent golden bakes (see
+[docs/deployment.md](../../docs/deployment.md#1-deploy-the-kubernetes-resources)).
+Sweep `coverage.undeleted_probes`, the probe environments the server could not
 delete (a probe whose resume failed ends `CRASHED`, which Substrate cannot
 delete today), with `delete()` once the control plane takes the delete.
 

@@ -18,9 +18,15 @@
 # from, with crane. Each tag is resolved to its digest in SRC_REPO and copied
 # by that digest to the same tag in DST_REPO, so a tag that moves upstream
 # cannot change what was copied; a tag whose digest already matches in
-# DST_REPO is skipped. Nodes pull with their own identity, and shared mirrors
-# may deny it, so every image the benchmark uses must live in a registry the
-# nodes can read.
+# DST_REPO is skipped. Shared mirrors may deny the cluster's pull identities,
+# so every image the benchmark uses must live in a registry those identities can
+# read. With Artifact Registry on GKE, plain pulls on Workload Identity clusters
+# use the atelet identity
+# (principal://iam.googleapis.com/projects/PROJECT_NUMBER/locations/global/workloadIdentityPools/PROJECT_ID.svc.id.goog/subject/ns/ate-system/sa/atelet),
+# while host-network streaming plugins (such as the GKE Image Streaming plugin)
+# and non-Workload-Identity nodes use the node service account. Grant
+# roles/artifactregistry.reader to both (or to the atelet principal on Workload
+# Identity clusters without host-network streaming).
 #
 #   mirror-images.sh SRC_REPO DST_REPO TAGS_FILE [PARALLEL]
 #
