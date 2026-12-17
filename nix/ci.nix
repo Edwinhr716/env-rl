@@ -276,6 +276,7 @@ let
       make verify-boilerplate
       make verify-go-client-deps
       make verify-layers
+      make verify-dafny-drift
       make PRETTIER=prettier verify-docs
       echo "--> Protobuf stub verification..."
       make verify-protos

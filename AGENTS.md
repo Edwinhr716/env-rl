@@ -115,7 +115,7 @@ dirs by `hack/verify/layers.py`, per [docs/dev/code-layout.md](./docs/dev/code-l
 Run before opening a pull request:
 
 ```bash
-make verify-boilerplate verify-gofmt verify-go-client-deps verify-docs verify-protos verify-layers vet test
+make verify-boilerplate verify-gofmt verify-go-client-deps verify-docs verify-protos verify-layers verify-dafny-drift vet test
 make python-test nemo-gym-test harbor-test e2b-test
 make ci-dafny   # when touching docs/plans/telemetry/verify or modelled code
 python -m pytest integrations/openhands/tests benchmarking/swebench benchmarking/telemetry_report internal/benchmarking/swebench/trajectories examples/Qwen3-1.7B-verl/tests hack/release/test_create_release.py hack/ci/test_e2e_policy.py
