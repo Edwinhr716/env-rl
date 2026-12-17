@@ -67,6 +67,15 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 crane digest --platform linux/amd64 <registry>/oh-agent-server-layer:1.55.0
 ```
 
+On an `amd64` workstation without an `arm64` builder (or when all worker nodes are `linux/amd64`),
+build only `linux/amd64`:
+
+```bash
+docker buildx build --platform linux/amd64 \
+  -t <registry>/oh-agent-server-layer:1.55.0 --push integrations/openhands/layer
+crane digest --platform linux/amd64 <registry>/oh-agent-server-layer:1.55.0
+```
+
 The layer does not reuse the binary in the published
 `ghcr.io/openhands/agent-server` images: that is a PyInstaller build made on Debian bookworm, it needs
 glibc 2.36, and on older distributions it fails at start, for example on Ubuntu 22.04 (glibc 2.35):

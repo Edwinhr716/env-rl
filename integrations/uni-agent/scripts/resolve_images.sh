@@ -36,10 +36,11 @@
 #
 # MIRROR_NAME_SEP replaces the "/" between Docker Hub namespace and repository when building the
 # registry path (default "/"): a mirror that flattens names, e.g. r2e-gym/namanjain12-aiohttp_final,
-# is addressed with MIRROR_NAME_SEP=- (proxy, mirror and hubapi modes alike).
+# is addressed with MIRROR_NAME_SEP=- (proxy, mirror, hubapi and arapi modes alike).
 #
 # Needs crane (go install github.com/google/go-containerregistry/cmd/crane@latest) and
-# registry credentials (gcloud auth configure-docker REGION-docker.pkg.dev); hubapi mode needs neither.
+# registry credentials (gcloud auth configure-docker REGION-docker.pkg.dev); hubapi mode needs
+# neither, and arapi mode needs gcloud instead of crane.
 set -euo pipefail
 IMAGES="${1:?images.txt}"; REPO="${2:?registry repo}"; OUT="${3:-images.json}"; PAR="${4:-8}"
 MODE="${MODE:-proxy}"
