@@ -7,6 +7,15 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `integrations/openhands/hack/setup.sh`: single-command OpenHands setup helper
+  that builds and pushes `integrations/openhands/layer` (with `--layer-repo`,
+  defaulting to `linux/amd64,linux/arm64` and supporting single-arch
+  `--platform linux/amd64` or `linux/arm64`) or reuses an existing digest-pinned
+  image (`--layer-image`), reads the session key from `OH_SESSION_KEY` or
+  `--session-key-file`, and registers (or prints with `--print-manifest`) the
+  `oh-agent-server` base `ActorTemplate` via `ate-env manifest template` and
+  `kubectl-ate`. Decision D-5 (no published layer image) is unchanged
+  (`docs/plans/openhands/acceptance-criteria.md`, OH-32 to OH-36; Ref #230).
 - Harbor provider (`integrations/harbor`): `start` runs a best-effort 10 s
   liveness probe after readiness (outside `create_timeout_sec`) so `Env` records
   the sandbox's `uid` and guest boot ID. If that probe fails, the first later
