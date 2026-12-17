@@ -416,21 +416,62 @@ handle, and a recycle pools that sandbox in the pool of its first policy:
 
 Recycling a handle (`SandboxFleet.recycle`, `AsyncSandboxFleet.recycle`,
 `SandboxHandle.recycle`, or `SandboxHandle.recycle_async`) also deletes the
-sandbox and records a `release` phase instead of pooling it after any guest
-call on the handle (`exec`, `write_file`, `read_file_bytes`, `initialize`,
-`check_egress`, and their `_async` forms) raises a sandbox-loss error:
-`SandboxUnavailableError` (including guest filesystem `INTERNAL` errors such
-as reading a directory or a failed open), `SandboxStartError` (including
+sandbox and records a `release` phase instead of pooling it after `is_alive` or
+`is_alive_async` returns `False` (`FL-95`) or after any guest call on the handle
+(`exec`, `write_file`, `read_file_bytes`, `initialize`, `check_egress`, and
+their `_async` forms) raises a sandbox-loss error: `SandboxUnavailableError`
+(including `SandboxLostError`, and guest filesystem `INTERNAL` errors such as
+reading a directory or a failed open), `SandboxStartError` (including
 `no-capacity`), or on `check_egress` a `NotFoundError` or loss transport
 `RpcError` (`NOT_FOUND`, `UNAVAILABLE`, `INTERNAL`, `ABORTED`, `UNKNOWN`, or
 no status code; `DEADLINE_EXCEEDED` is excluded). The lost state is sticky for
-the lifetime of the handle: a later successful call does not clear it.
-`CommandStartError`, `SandboxProtocolError`, missing guest files
-(`FileNotFoundError`), command timeouts, and cancellations still allow pooling;
-call `release()` to discard a sandbox after those outcomes. Deleting a sandbox
-on recycle does not automatically refill the warm pool (call
-`set_pool_replicas` to restore target replicas), and a failed delete keeps the
-actor owned for teardown reap.
+the lifetime of the handle: a later successful call or a later `is_alive`
+returning `True` does not clear it. `CommandStartError`,
+`SandboxProtocolError`, missing guest files (`FileNotFoundError`), command
+timeouts, and cancellations still allow pooling; call `release()` to discard a
+sandbox after those outcomes. Deleting a sandbox on recycle does not
+automatically refill the warm pool (call `set_pool_replicas` to restore target
+replicas), and a failed delete keeps the actor owned for teardown reap.
+
+#### Check sandbox liveness
+
+`SandboxHandle.is_alive(timeout=None)` and `is_alive_async(timeout=None)` check
+whether a sandbox is still usable and still the same instance without running a
+command or waking a suspended sandbox. `timeout` (seconds or a `timedelta`) sets
+the gRPC deadline of the probe. Both return `False` without making a call once
+release or recycle has begun or succeeded, or on a closed runtime. On Substrate,
+probe errors other than `NotFound` raise the mapped `InfrastructureError` so an
+unavailable API server does not look like a dead sandbox. `RuntimeGuestHook`
+defaults `is_alive` to `True` and runs it in a thread for `is_alive_async`.
+
+On the Substrate backend, `SandboxFleet.acquire` and `AsyncSandboxFleet.acquire`
+probe the sandbox once (10 s deadline) before returning the handle to record its
+initial `uid` (and `guest_boot_id` when `RUNNING`) without waking suspended
+sandboxes; a probe failure does not fail `acquire`. Until any probe on the
+runtime (including `is_alive`) answers `GUEST_PROBE_REACHABLE`, successful guest
+calls (`exec` with exit code `0` and without timing out, `write_file`,
+`read_file_bytes`, their `_async` forms, and `initialize` with a script) follow
+up with one coalesced fill probe (10 s deadline) to record `guest_boot_id`,
+ignoring fill probe failures. After any automatic probe gets `UNIMPLEMENTED`,
+the runtime stops sending automatic probes while explicit `is_alive` and
+`is_alive_async` calls still probe. Other fill-probe failures (such as
+`PERMISSION_DENIED`) do not disable fill probes, so later successful guest calls
+retry and each waits up to 10 s for its probe.
+
+When a Substrate handle guest call (`exec`, `write_file`, `read_file_bytes`,
+their `_async` forms, or `initialize` with a script) hits
+`SandboxUnavailableError` or `ProcessLostError`, the runtime probes once (10 s
+deadline) via `lost_sandbox_error` and raises `SandboxLostError` from the
+original error when the probe confirms the sandbox is lost (`reason` in
+`"crashed"`, `"deleted"`, `"unreachable"`, `"replaced"`, `"restarted"`). When those calls hit a crashed
+`SandboxStartError`, the runtime raises `SandboxLostError` (`reason="crashed"`)
+from it and probes once to populate `crash_reason`. Direct `Env` and `Client`
+calls and `acquire` still raise `SandboxStartError`.
+
+In tests, `MockBackendDriver.lose(sandbox_id)` makes `is_alive` return `False`
+and guest calls raise `SandboxLostError(reason="unreachable")`;
+`MockBackendDriver.replace(sandbox_id)` keeps guest calls succeeding while
+`is_alive` returns `False`. Both raise `KeyError` for unknown or released IDs.
 
 `check_egress` resolves hostnames from inside the environment and returns one
 `EgressHostCheck` per hostname. `result == "nxdomain"` means that the policy
@@ -691,7 +732,8 @@ All failures raise subclasses of `ate_env_rl.EnvError`:
 | `FailedPreconditionError` | `FAILED_PRECONDITION` | stdin not opened or already closed |
 | `ProcessExitedError` | `FAILED_PRECONDITION` | signal or stdin write to a process that has exited (subclass of `FailedPreconditionError`) |
 | `ProcessLostError` | `NOT_FOUND` | `shell()`, `wait()` or `SandboxHandle.exec` followed a process the guest no longer has (`.process_id`, `.received` output bytes); subclass of `NotFoundError` and `InfrastructureError`, retryable on a fresh environment |
-| `SandboxStartError` | any, with the `ate-env-start-failure` trailer | the environment cannot start: it crashed while waking (`.reason == "crashed"`, `FAILED_PRECONDITION`) or no worker had room for it (`"no-capacity"`, `RESOURCE_EXHAUSTED`); retryable, on a fresh environment |
+| `SandboxStartError` | any, with the `ate-env-start-failure` trailer | the environment cannot start: it crashed while waking (`.reason == "crashed"`, `FAILED_PRECONDITION`) or no worker had room for it (`"no-capacity"`, `RESOURCE_EXHAUSTED`); retryable, on a fresh environment. On a Substrate `SandboxHandle`, crashed guest calls raise `SandboxLostError` instead |
+| `SandboxLostError` | subclass of `SandboxUnavailableError` | a handle's sandbox is confirmed crashed, deleted, unreachable, replaced, or restarted (`.reason`, `.crash_reason`, `.status`); retryable on a fresh sandbox |
 | `RpcError` | anything else | transport failures, `ALREADY_EXISTS`, actor still waking, … (`.code` holds the status) |
 
 ```python
@@ -1298,13 +1340,15 @@ The R2E-Gym adapter (`ate_env_rl.adapters.r2egym`) propagates SDK infrastructure
 of turning them into agent observations:
 
 - **Propagated faults:** `InfrastructureError` (`SandboxStartError`, `SandboxUnavailableError`,
-  `SandboxProtocolError`, `CommandStartError`) propagates from `env.step()`, commands, file copies,
-  setup, and `compute_reward()`, keeping its `retryable` flag (`compute_reward()` returns no
-  reward). Non-`InfrastructureError` handle exceptions also propagate without latching.
-- **Per-episode latch (`TX-13`):** `SandboxStartError` with `reason == "crashed"` or any
-  `retryable == False` `InfrastructureError` blocks further calls on that environment. Trainers
-  retry retryable lost-sandbox faults on a fresh sandbox and classify per-call `CommandStartError`
-  and `SandboxProtocolError` separately rather than masking them as sandbox loss.
+  `SandboxLostError`, `SandboxProtocolError`, `CommandStartError`) propagates from `env.step()`,
+  commands, file copies, setup, and `compute_reward()`, keeping its `retryable` flag
+  (`compute_reward()` returns no reward). Non-`InfrastructureError` handle exceptions also propagate
+  without latching.
+- **Per-episode latch (`TX-13`, `FL-94`):** `SandboxLostError` (of any reason), `SandboxStartError`
+  with `reason == "crashed"`, or any `retryable == False` `InfrastructureError` blocks further calls
+  on that environment. Trainers retry retryable lost-sandbox faults on a fresh sandbox and classify
+  per-call `CommandStartError` and `SandboxProtocolError` separately rather than masking them as
+  sandbox loss.
 - **Clearing the latch:** Acquire a new handle, or rebind a new `sandbox_id` through `reset()`.
 - **Live sandbox outcomes (`TX-3`):** In-guest non-zero exits and command timeouts stay R2E-Gym
   `(output, exit code)` results.
