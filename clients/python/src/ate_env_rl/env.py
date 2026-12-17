@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections.abc import AsyncIterable, AsyncIterator, Iterable, Mapping, Sequence
 from contextlib import nullcontext
@@ -26,7 +27,7 @@ from typing import TYPE_CHECKING, Any
 import grpc
 
 from ._gen.ateenv.v1alpha import guest_pb2
-from .errors import ProcessExitedError, map_rpc_error
+from .errors import NotFoundError, ProcessExitedError, map_rpc_error
 from .faults import FAULT_PHASE_DURING_EPISODE
 from .follow import follow_output
 from .telemetry import metrics
@@ -49,6 +50,9 @@ from .types import (
     EgressPolicy,
     EgressPolicyUpdate,
     EnvironmentInfo,
+    EnvironmentStatus,
+    GuestProbe,
+    ProbeResult,
     ProcessInfo,
     ProcessOutput,
     ShellResult,
@@ -110,6 +114,9 @@ class Env:
         self._atespace = atespace
         self._acquired_at = time.monotonic()
         self._first_command_sent = False
+        self._identity_lock = threading.Lock()
+        self._uid: str = ""
+        self._guest_boot_id: str = ""
 
     def _record_first_command_if_needed(self) -> bool:
         first = not self._first_command_sent
@@ -197,6 +204,64 @@ class Env:
         return await self._client.check_egress(
             self._id, hostnames, atespace=self._atespace, timeout=timeout
         )
+
+    def _record_and_compare_identity(self, uid: str, guest_boot_id: str) -> tuple[bool, bool]:
+        with self._identity_lock:
+            if not self._uid and uid:
+                self._uid = uid
+            uid_mismatch = bool(self._uid and uid and uid != self._uid)
+            if not self._guest_boot_id and guest_boot_id and (not self._uid or uid == self._uid):
+                self._guest_boot_id = guest_boot_id
+            boot_mismatch = bool(
+                self._guest_boot_id and guest_boot_id and guest_boot_id != self._guest_boot_id
+            )
+            return uid_mismatch, boot_mismatch
+
+    def _identity_mismatch(self, uid: str, guest_boot_id: str) -> tuple[bool, bool]:
+        with self._identity_lock:
+            uid_mismatch = bool(self._uid and uid and uid != self._uid)
+            boot_mismatch = bool(
+                self._guest_boot_id and guest_boot_id and guest_boot_id != self._guest_boot_id
+            )
+            return uid_mismatch, boot_mismatch
+
+    async def probe(self, timeout: float | timedelta | None = None) -> ProbeResult:
+        """Probe the environment's status, guest reachability, and identity.
+
+        Does not wake a suspended environment; as ``Client.probe``. Keeps the
+        first non-empty ``uid`` and ``guest_boot_id`` observed on this ``Env``
+        for ``is_alive``, recording a ``guest_boot_id`` only when no ``uid`` is
+        kept yet or ``uid`` matches the kept one.
+        """
+        result = await self._client.probe(self._id, atespace=self._atespace, timeout=timeout)
+        self._record_and_compare_identity(result.uid, result.guest_boot_id)
+        return result
+
+    async def is_alive(self, timeout: float | timedelta | None = None) -> bool:
+        """Probe once without waking and report whether this sandbox is usable.
+
+        Returns False when status is ``CRASHED`` or ``DELETING``, the
+        environment is ``NotFound``, the guest is ``GUEST_PROBE_UNREACHABLE``,
+        or the ``uid`` or ``guest_boot_id`` differs from the first non-empty
+        one this ``Env`` observed. Returns True otherwise (including
+        ``RESUMING``, ``SUSPENDING``, ``SUSPENDED``, ``PAUSED``,
+        ``UNSPECIFIED``, and ``GUEST_PROBE_UNSPECIFIED``). Any other probe
+        error is raised and never answered as False.
+        """
+        try:
+            result = await self._client.probe(self._id, atespace=self._atespace, timeout=timeout)
+        except NotFoundError:
+            return False
+        uid_mismatch, boot_mismatch = self._record_and_compare_identity(
+            result.uid, result.guest_boot_id
+        )
+        if uid_mismatch or boot_mismatch:
+            return False
+        if result.status in (EnvironmentStatus.CRASHED, EnvironmentStatus.DELETING):
+            return False
+        if result.guest == GuestProbe.UNREACHABLE:
+            return False
+        return True
 
     # --- processes ---
 

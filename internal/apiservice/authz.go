@@ -539,6 +539,7 @@ var authzRules = map[string]authzRule{
 	ateenvv1alpha.EnvironmentService_SetEnvironmentEgressPolicy_FullMethodName: requestAtespace[*ateenvv1alpha.SetEnvironmentEgressPolicyRequest](),
 	ateenvv1alpha.EnvironmentService_GetEnvironmentEgressPolicy_FullMethodName: requestAtespace[*ateenvv1alpha.GetEnvironmentEgressPolicyRequest](),
 	ateenvv1alpha.EnvironmentService_CheckEnvironmentEgress_FullMethodName:     requestAtespace[*ateenvv1alpha.CheckEnvironmentEgressRequest](),
+	ateenvv1alpha.EnvironmentService_ProbeEnvironment_FullMethodName:           requestAtespace[*ateenvv1alpha.ProbeEnvironmentRequest](),
 	ateenvv1alpha.EnvironmentService_GetServerInfo_FullMethodName:              serverWideRule,
 	ateenvv1alpha.EnvironmentService_GetImageStatus_FullMethodName:             templateAtespace[*ateenvv1alpha.GetImageStatusRequest](),
 	ateenvv1alpha.EnvironmentService_EnsureImageTemplate_FullMethodName:        templateAtespace[*ateenvv1alpha.EnsureImageTemplateRequest](),

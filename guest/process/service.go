@@ -16,6 +16,8 @@ package process
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"io"
 	"math"
@@ -28,11 +30,22 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+const guestBootIDHeader = "x-ate-env-guest-boot-id"
+
 // Service implements ateenvv1alpha.ProcessServiceServer on top of a Tracker.
 type Service struct {
 	ateenvv1alpha.UnimplementedProcessServiceServer
 	tracker     *Tracker
 	idempotency *idempotencyTable
+	bootID      string
+}
+
+func newGuestBootID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		panic("guest/process: reading random boot id: " + err.Error())
+	}
+	return hex.EncodeToString(b[:])
 }
 
 // NewService creates a new ProcessServiceServer instance.
@@ -40,11 +53,18 @@ func NewService(tracker *Tracker) *Service {
 	return &Service{
 		tracker:     tracker,
 		idempotency: newIdempotencyTable(defaultIdempotencyCapacity, defaultIdempotencyTTL),
+		bootID:      newGuestBootID(),
 	}
 }
 
 func (s *Service) setGuestCapsTrailer(ctx context.Context) {
 	_ = grpc.SetTrailer(ctx, metadata.Pairs("x-ate-env-guest-caps", "start-request-id"))
+}
+
+func (s *Service) setGuestBootIDTrailer(ctx context.Context) {
+	if s.bootID != "" {
+		_ = grpc.SetTrailer(ctx, metadata.Pairs(guestBootIDHeader, s.bootID))
+	}
 }
 
 // StartProcess launches a process in the background and returns its resource.
@@ -120,6 +140,7 @@ func (s *Service) StartProcess(ctx context.Context, req *ateenvv1alpha.StartProc
 // GetProcess returns the current state of a process.
 func (s *Service) GetProcess(ctx context.Context, req *ateenvv1alpha.GetProcessRequest) (*ateenvv1alpha.Process, error) {
 	s.setGuestCapsTrailer(ctx)
+	s.setGuestBootIDTrailer(ctx)
 	state, err := s.lookup(req.GetProcessId())
 	if err != nil {
 		return nil, err

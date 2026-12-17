@@ -216,6 +216,8 @@ func setStartFailure(ctx context.Context, reason string) {
 	_ = grpc.SetTrailer(ctx, metadata.Pairs(StartFailureKey, reason))
 }
 
+const wakeProbeProcessID = "ate-env-wake-probe"
+
 // ensureAwake sends a trivial request to the environment's guest over conn
 // and repeats it while the router answers Unavailable, which is what an
 // expired parking budget and a guest that is not yet listening both look
@@ -267,7 +269,7 @@ func setStartFailure(ctx context.Context, reason string) {
 func (s *Server) ensureAwake(ctx context.Context, conn *grpc.ClientConn, atespace, id string) error {
 	client := ateenvv1alpha.NewProcessServiceClient(conn)
 	probe := func(ctx context.Context) error {
-		_, err := client.GetProcess(ctx, &ateenvv1alpha.GetProcessRequest{ProcessId: "ate-env-wake-probe"})
+		_, err := client.GetProcess(ctx, &ateenvv1alpha.GetProcessRequest{ProcessId: wakeProbeProcessID})
 		return err
 	}
 	readStatus := func(ctx context.Context) (*ateapipb.ActorStatus, error) {

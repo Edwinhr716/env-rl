@@ -7,6 +7,17 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `ate-env-api` serves `ProbeEnvironment`, which reports whether the guest of an
+  environment answers and returns an identity (the actor `uid` and a guest boot
+  ID) without resuming a suspended environment (unless a suspend races between
+  the state read and router delivery). The Go client adds `Client.Probe`,
+  `Env.Probe`, and `Env.IsAlive`. The Python client adds `Client.probe`,
+  `Env.probe`, `Env.is_alive`, `ProbeResult`, `GuestProbe`, `SandboxLostError`,
+  and `lost_sandbox_error`. The guest boot ID needs a guest image built from
+  this release; an older guest sends none and the identity is the actor `uid`
+  alone (`docs/plans/ate-env-api/acceptance-criteria.md`, AE-23 to AE-29, AE-31,
+  AE-32, and AE-33 partial: helper and five of six tests;
+  `docs/plans/fleet-sdk/acceptance-criteria.md`, FL-88; Ref #140).
 - `ate-env-api -auth-tokens-file`: one bearer token per caller in
   `<name>: <token>` lines, each authenticating as `token:<name>`, alone or next
   to `-auth-token-file` (whose token stays `token:static`). The file reloads on

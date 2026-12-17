@@ -72,6 +72,7 @@ const (
 	opSetEnvironmentEgressPolicy = "set_environment_egress_policy"
 	opGetEnvironmentEgressPolicy = "get_environment_egress_policy"
 	opCheckEnvironmentEgress     = "check_environment_egress"
+	opProbeEnvironment           = "probe_environment"
 	opStartProcess               = "start_process"
 	opExec                       = "exec"
 	opReadFile                   = "read_file"

@@ -42,9 +42,12 @@ type Env struct {
 	createdAt time.Time
 	// askedAt is when Create or Fork was called for the environment; zero
 	// for a handle from Client.Env, which records no ttfi.
-	askedAt   time.Time
-	firstMu   sync.Mutex
-	firstSent bool
+	askedAt     time.Time
+	firstMu     sync.Mutex
+	firstSent   bool
+	identityMu  sync.Mutex
+	uid         string
+	guestBootID string
 }
 
 // startCommandSpan opens the span for op (exec or start_process) and marks
@@ -139,6 +142,71 @@ func (e *Env) EgressPolicy(ctx context.Context) (*ateenvv1alpha.EgressPolicy, er
 // Client.CheckEgress.
 func (e *Env) CheckEgress(ctx context.Context, hostnames []string) ([]*ateenvv1alpha.EgressHostCheck, error) {
 	return e.client.checkEgress(ctx, e.conn, e.atespace, e.id, hostnames)
+}
+
+// Probe checks the environment's status, guest reachability, and identity
+// without waking a suspended environment; see Client.Probe. The first
+// non-empty UID and guest boot ID returned are kept on e for IsAlive,
+// recording a guest boot ID only when no UID is kept yet or the response UID
+// matches the kept one.
+func (e *Env) Probe(ctx context.Context) (*ateenvv1alpha.ProbeEnvironmentResponse, error) {
+	resp, err := e.client.probe(ctx, e.conn, e.atespace, e.id)
+	if err != nil {
+		return nil, err
+	}
+	e.recordAndCompareIdentity(resp.GetUid(), resp.GetGuestBootId())
+	return resp, nil
+}
+
+// IsAlive probes the environment once without waking it and reports whether
+// this sandbox is still usable and still the same instance. It returns false
+// when the status is CRASHED or DELETING, the environment is ErrNotFound, the
+// guest is GUEST_PROBE_UNREACHABLE, or the UID or guest boot ID differs from
+// the first non-empty one e observed. It returns true otherwise, including
+// RESUMING, SUSPENDING, SUSPENDED, PAUSED, UNSPECIFIED, and
+// GUEST_PROBE_UNSPECIFIED. Any other probe error is returned and never
+// answered as false.
+func (e *Env) IsAlive(ctx context.Context) (bool, error) {
+	resp, err := e.client.probe(ctx, e.conn, e.atespace, e.id)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	uidMismatch, bootIDMismatch := e.recordAndCompareIdentity(resp.GetUid(), resp.GetGuestBootId())
+	if uidMismatch || bootIDMismatch {
+		return false, nil
+	}
+	switch resp.GetStatus() {
+	case ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_CRASHED,
+		ateenvv1alpha.EnvironmentStatus_ENVIRONMENT_STATUS_DELETING:
+		return false, nil
+	}
+	if resp.GetGuest() == ateenvv1alpha.GuestProbe_GUEST_PROBE_UNREACHABLE {
+		return false, nil
+	}
+	return true, nil
+}
+
+func (e *Env) recordAndCompareIdentity(uid, bootID string) (uidMismatch, bootIDMismatch bool) {
+	e.identityMu.Lock()
+	defer e.identityMu.Unlock()
+	if e.uid == "" {
+		if uid != "" {
+			e.uid = uid
+		}
+	} else if uid != "" && uid != e.uid {
+		uidMismatch = true
+	}
+	if e.guestBootID == "" {
+		if bootID != "" && (e.uid == "" || uid == e.uid) {
+			e.guestBootID = bootID
+		}
+	} else if bootID != "" && bootID != e.guestBootID {
+		bootIDMismatch = true
+	}
+	return uidMismatch, bootIDMismatch
 }
 
 // Shell runs a shell command line inside the environment and captures its
