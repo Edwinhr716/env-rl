@@ -1825,6 +1825,16 @@ user needs to know across them.
   stays as a re-export of the new module, with the same names.
 
 ### Fixed
+- `clients/python`: `Client`, `SubstrateBackendDriver`, and the `reap_by_label`,
+  `reap_orphans`, and `verify_by_label` helpers (sync and async) now unwrap
+  `ate_env_rl.config.SecretStr` bearer tokens (such as `FleetConfig.auth_token`)
+  instead of sending `Bearer **********`, and `SubstrateBackendDriver` stores
+  the unwrapped `str` on `auth_token`. `SecretStr("")` opts out of
+  `SUBSTRATE_ENV_AUTH_TOKEN` and `SUBSTRATE_ENV_AUTH_TOKEN_FILE` like `""`, and
+  other non-`None`, non-`str` `auth_token` values (including foreign `SecretStr`
+  types or a `SecretStr` whose `get_secret_value()` does not return a `str`) now
+  raise `TypeError` without including the value in the error message
+  (docs/plans/caller-auth/acceptance-criteria.md, CA-51, Ref #226).
 - `clients/python`: simultaneous `SIGINT` signals to `ate-env-fleet` now cancel
   in-flight RPCs, print `ate-env-fleet verify` guidance on stderr, and exit
   `130` without stalling in shutdown or printing teardown tracebacks; repeated
