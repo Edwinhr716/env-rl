@@ -38,7 +38,7 @@ Conventions:
 | AC-17 | The Go and Python clients emit the same span names and keys for shared operations                     | 7                                  | pass: 17.1 to 17.4 on shared vectors (#329, #362) with documented differences                                                                                                                                        |
 | AC-18 | No command line, secret or file content in any span attribute value                                   | follow-up                          | pass: example tests and property tests in both clients (#368)                                                                                                                                                        |
 | AC-19 | Several fleets in one process share the warm-replica gauge                                            | 2                                  | pass: `test_warm_gauge_adds_up_across_observers_and_resets_only_own_share`                                                                                                                                           |
-| AC-20 | CI verifies the Dafny models with the documented counts                                               | follow-up                          | pass: `Dafny models` job, `hack/verify/dafny.py`                                                                                                                                                                     |
+| AC-20 | CI verifies the Dafny models with the documented counts, and fails when modelled code changes         | follow-up                          | pass: `Dafny models` job, `hack/verify/dafny.py`; 20.2 drift check, `hack/verify/dafny_drift.py`, `hack/verify/test_dafny_drift.py`                                                                                  |
 | AC-21 | `ate_env_client_grade_seconds` records only `exec(..., phase="grade")`                                | #90                                | met by #90: 21.1 to 21.4, `*grade*` tests in four files (see below)                                                                                                                                                  |
 | AC-22 | One post-run `bench measure` reads the histograms over the run window                                 | #108                               | met by #108: `TestMeasureWindow*`, `TestPrometheusScraperRange*`, `TestDefaultPromQueriesRange*`, `TestWithWindow*`                                                                                                  |
 | AC-23 | `RunReport` counts failed tasks by fault tier additively, with Go tier and category names             | #180                               | met by #180: 23.1 to 23.6 (`test_observability.py`, `test_release_errors.py`)                                                                                                                                        |
@@ -496,11 +496,27 @@ Conventions:
 - Command: `make ci-dafny` (the `.#dafny` devShell runs `hack/verify/dafny.py`).
 - Expected: `telemetry.dfy` 14 verified, 0 errors; `warm_pool.dfy` 16 verified, 3 errors;
   `warm_pool_generations.dfy` 32 verified, 3 errors; `warm_pool_drain.dfy` 65 verified, 10 errors;
-  the failing lemmas are the ones the README's table lists; the script prints
-  `All 4 Dafny models match docs/plans/telemetry/verify/README.md.`
+  `output_resume.dfy` 76 verified, 0 errors; `warm_pool_ttl.dfy` 104 verified, 0 errors; the failing
+  lemmas are the ones the README's table lists; the script prints
+  `All 6 Dafny models match docs/plans/telemetry/verify/README.md.`
 - Status: pass. CI's `Dafny models` job runs the check with the pinned nixpkgs' Dafny 4.11.0.
   Changing a README count, making a listed lemma verify, or adding an unlisted `.dfy` file each
   fails it (checked locally on copies of the directory).
+- 20.2: a CI step fails when a function, method or constant that
+  [verify/modelled-code.json](./verify/modelled-code.json) lists for a model has a source
+  fingerprint other than the recorded one, when a listed file or symbol no longer exists, when a
+  `.dfy` file is named by no entry, or when the manifest has a key twice or an entry that names no
+  `.dfy` file of the directory. A change of only comments, docstrings or blank lines passes. Go
+  declarations are read with `go/parser` (`hack/verify/godecls`).
+- Command: `make verify-dafny-drift` (`hack/verify/test_dafny_drift.py`, then
+  `hack/verify/dafny_drift.py`).
+- Expected: `Checked 78 modelled symbols in modelled-code.json.`
+- Status: pass. The Go CI job runs it. Tests: `test_changed_symbol_fails_and_names_its_models`,
+  `test_removed_symbol_fails_also_with_update`, `test_missing_file_fails`,
+  `test_model_with_no_entry_fails`, `test_comments_docstring_and_blank_lines_keep_it`,
+  `test_update_writes_nothing_when_a_problem_remains`,
+  `test_models_must_be_a_list_of_bare_dfy_names`, `test_a_key_that_is_there_twice_fails`,
+  `test_a_code_change_changes_only_its_declaration` (Go).
 
 ## AC-21: Grade latency comes only from an explicit phase
 

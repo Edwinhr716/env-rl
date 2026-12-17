@@ -23,7 +23,7 @@ Follow these numbered steps to upgrade `go.ate.dev/substrate`:
    # Or test against a local substrate repository checkout
    make check-substrate-head ARGS=../substrate
    ```
-   [`hack/ci/check-substrate-head.sh`](../../hack/ci/check-substrate-head.sh) backs up [`go.mod`](../../go.mod), [`go.sum`](../../go.sum), and any active workspace files to a temporary directory, registers an `EXIT` trap guaranteeing they are restored even on failure or abort, initializes a temporary `go.work` for local checkout paths or updates `go.mod` via `go get` for remote refs (defaulting to `release-1.0`), and runs `go build ./...`, `go vet ./...`, and `go test -race ./...`. For day-to-day multi-repo development against a local Substrate checkout, use `go work init . ../substrate` (see [Developing against a local Substrate checkout](../../README.md#developing-against-a-local-substrate-checkout); `go.work` and `go.work.sum` are gitignored).
+   [`hack/ci/check-substrate-head.sh`](../../hack/ci/check-substrate-head.sh) backs up [`go.mod`](../../go.mod), [`go.sum`](../../go.sum), and any active workspace files to a temporary directory, registers an `EXIT` trap guaranteeing they are restored even on failure or abort, initializes a temporary `go.work` for local checkout paths or updates `go.mod` via `go get` for remote refs (defaulting to `release-1.0`), and runs `go build ./...`, `go vet ./...`, and `go test -race ./...`. For day-to-day multi-repo development against a local Substrate checkout, use `go work init . ../substrate` (see [Developing against a local Substrate checkout](../dev/local-ci.md#developing-against-a-local-substrate-checkout); `go.work` and `go.work.sum` are gitignored).
 
 2. Inspect Substrate release notes and git log for breaking changes:
    Review changes between the current pin and target version. Watch for:
@@ -42,7 +42,7 @@ Follow these numbered steps to upgrade `go.ate.dev/substrate`:
    As shown in upstream pull request `#110`, a Substrate upgrade typically requires updating:
    - Manifest generation: [`cmd/ate-env/manifest.go`](../../cmd/ate-env/manifest.go) and tests in [`cmd/ate-env/manifest_test.go`](../../cmd/ate-env/manifest_test.go) (CLI flags, resource limit bounds, ActorTemplate construction).
    - Unit tests: [`internal/apiservice/imagetemplate_test.go`](../../internal/apiservice/imagetemplate_test.go) and any tests constructing Substrate protobuf objects or structs.
-   - Documentation: [`README.md`](../../README.md) Platform table row ("Built against Substrate vX.Y.Z"), control plane version requirements in "Get started" and "Prerequisites", and [`docs/release.md`](../release.md).
+   - Documentation: the Substrate version and the control plane version requirements in "Prerequisites" of [`docs/deployment.md`](../deployment.md#prerequisites), and [`docs/release.md`](../release.md).
 
 5. Regenerate stubs if protobuf files changed:
    ```bash

@@ -10,6 +10,8 @@ writes one event per operation with the time it took. It never talks to
 Kubernetes and it does not use Ray. The real-RL benchmark, which `bench`
 measures around a verl trainer that runs on Ray, is a different page:
 [`cmd/benchmarking/bench/README.md`](../../cmd/benchmarking/bench/README.md).
+For the full 1M-scale multi-turn RL reproduction recipe on GKE, see
+[`REPRODUCING_1M.md`](./REPRODUCING_1M.md).
 
 ## What this benchmark tests
 
@@ -309,7 +311,7 @@ configured by `OTEL_EXPORTER_OTLP_ENDPOINT` and `OTEL_EXPORTER_OTLP_INSECURE`.
    [`./make-dataset.py`](./make-dataset.py) and
    [`./make-r2e-dataset.py`](./make-r2e-dataset.py).
 
-   On the cluster (see [`../../README.md#deployment-guide`](../../README.md#deployment-guide)),
+   On the cluster (see [`docs/deployment.md`](../../docs/deployment.md)),
    ensure Agent Substrate includes `spiffe://cluster.local/ns/ate-env/sa/ate-env-api`
    in `--ingress-allowed-spiffe-ids` and runs worker images from
    `go run ./cmd/ate-setup publish worker-images` in the Substrate checkout.

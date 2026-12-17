@@ -18,6 +18,13 @@ user needs to know across them.
   alone (`docs/plans/ate-env-api/acceptance-criteria.md`, AE-23 to AE-29, AE-31,
   AE-32, and AE-33 partial: helper and five of six tests;
   `docs/plans/fleet-sdk/acceptance-criteria.md`, FL-88; Ref #140).
+- `ate-env-api -auth-tokens-file`: one bearer token per caller in
+  `<name>: <token>` lines, each authenticating as `token:<name>`, alone or next
+  to `-auth-token-file` (whose token stays `token:static`). The file reloads on
+  change and keeps the last good tokens on an error. `-authz-policy-file`
+  accepts `token:<name>` members, the port proxy refuses to forward a named
+  token, and port capabilities stay keyed with the static token
+  (docs/plans/caller-auth/authentication.md, CA-44 to CA-49).
 - `FleetConfig.time_to_live_s` (`clients/python`): sets an environment time to
   live (minimum 90 s, `ate_env_rl.config.MIN_TIME_TO_LIVE_S`, up to
   `ate_env_rl.config.MAX_TIME_TO_LIVE_S`) on every cold and warm create and
@@ -1803,6 +1810,14 @@ user needs to know across them.
   stays as a re-export of the new module, with the same names.
 
 ### Fixed
+- `clients/python`: simultaneous `SIGINT` signals to `ate-env-fleet` now cancel
+  in-flight RPCs, print `ate-env-fleet verify` guidance on stderr, and exit
+  `130` without stalling in shutdown or printing teardown tracebacks; repeated
+  `SIGTERM` signals during shutdown also keep `ate-env-fleet verify` guidance
+  and exit `143`. Post-signal async cleanup is bounded to `5` s and can be
+  aborted immediately by a follow-up `SIGINT` or `SIGTERM` arriving at least `1`
+  s after the first signal (docs/plans/fleet-sdk/acceptance-criteria.md, FL-75,
+  #205).
 - `ate-env-guest`: `StreamProcessOutput` reads at most 1 MiB of a spool at a
   time and sends each read as one `stdout` or `stderr` message. Before, it
   sent all output since the last read as one message, and a read of more

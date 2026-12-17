@@ -108,8 +108,8 @@ arguments go to `uv pip compile`: `./lock.sh --upgrade-package <name>` moves one
 
 ## 3. Register the base template
 
-This needs ate-env installed as in the [root README](../../README.md#get-started): Substrate at or
-after the version that README names, and ate-env-api's SPIFFE ID (`spiffe://cluster.local/ns/<namespace>/sa/ate-env-api`, namespace
+This needs ate-env installed as in the [root README](../../README.md#get-started): a Substrate version that the
+[deployment guide](../../docs/deployment.md#prerequisites) names, and ate-env-api's SPIFFE ID (`spiffe://cluster.local/ns/<namespace>/sa/ate-env-api`, namespace
 `ate-env` by default) in the router's ingress allow-list. The template below sets `--cpu 2` and
 `--memory 4Gi` for the agent-server sidecar (`ate-env manifest template` defaults to 1 CPU and
 2 GiB).

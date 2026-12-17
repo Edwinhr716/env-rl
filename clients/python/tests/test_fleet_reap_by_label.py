@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import importlib.metadata
 import inspect
 import json
@@ -25,6 +26,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import sysconfig
@@ -1133,7 +1135,7 @@ async def test_fl75_cli_reap_and_dry_run_exit_codes(fake_stack, tmp_path, monkey
     sub_env.pop("SUBSTRATE_ENV_AUTH_TOKEN", None)
     sub_env.pop("SUBSTRATE_ENV_AUTH_TOKEN_FILE", None)
     sig_proc = subprocess.Popen(
-        [sys.executable, "-m", "ate_env_rl.cli", "reap", "--run-id", "sig-run"],
+        _cli_cmd_with_default_signals("reap", "--run-id", "sig-run"),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
@@ -1145,7 +1147,9 @@ async def test_fl75_cli_reap_and_dry_run_exit_codes(fake_stack, tmp_path, monkey
             await asyncio.sleep(0.02)
         assert len(fakes.environments.deleted_call_ids) >= before_sig_del + 16
         sig_proc.terminate()
-        sig_out, sig_err = await asyncio.to_thread(sig_proc.communicate, 5.0)
+        sig_out, sig_err = await asyncio.to_thread(
+            functools.partial(sig_proc.communicate, timeout=5.0)
+        )
         assert sig_proc.returncode == 143
         assert sig_out == ""
         assert "verify" in sig_err
@@ -1155,7 +1159,7 @@ async def test_fl75_cli_reap_and_dry_run_exit_codes(fake_stack, tmp_path, monkey
     finally:
         if sig_proc.poll() is None:
             sig_proc.kill()
-            sig_proc.wait()
+            sig_proc.communicate()
         fakes.environments.delete_delay_s = 0.0
         for i in range(64):
             fakes.environments.environments.pop(("ate-env", f"sig-{i:03d}"), None)
@@ -1177,6 +1181,7 @@ async def test_fl75_cli_reap_and_dry_run_exit_codes(fake_stack, tmp_path, monkey
         text=True,
         env=sub_env,
         check=False,
+        timeout=10.0,
     )
     assert restore_proc.returncode == 0, restore_proc.stderr
 
@@ -1185,6 +1190,7 @@ async def test_fl75_cli_reap_and_dry_run_exit_codes(fake_stack, tmp_path, monkey
     callback_sigterm_code = (
         "import asyncio, os, signal, sys\n"
         "from ate_env_rl.cli import _TerminatedBySignal, _run_async\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_DFL)\n"
         "async def _coro():\n"
         "    loop = asyncio.get_running_loop()\n"
         "    loop.call_soon(os.kill, os.getpid(), signal.SIGTERM)\n"
@@ -1220,6 +1226,732 @@ async def test_fl75_cli_reap_and_dry_run_exit_codes(fake_stack, tmp_path, monkey
     fakes.environments.environment_store = False
     assert await asyncio.to_thread(cli_main, ["reap", "--run-id", "cli-r1"]) == 2
     assert "--environment-store=configmaps" in capsys.readouterr().err
+
+
+def _cli_cmd_with_default_signals(*cli_args: str) -> list[str]:
+    """Launch ate_env_rl.cli in a child process after resetting SIGINT/SIGTERM to defaults.
+
+    Resets happen inside the child (never via preexec_fn, which is unsafe in a parent
+    running multithreaded grpc.aio) so tests stay deterministic when pytest runs in a
+    non-interactive background job (SIGINT=SIG_IGN) or under trap "" TERM.
+    """
+    launcher = (
+        "import runpy, signal\n"
+        "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_DFL)\n"
+        "runpy.run_module('ate_env_rl.cli', run_name='__main__', alter_sys=True)\n"
+    )
+    return [sys.executable, "-c", launcher, *cli_args]
+
+
+async def test_fl75_cli_simultaneous_sigint_and_signal_handling(fake_stack):
+    """FL-75: simultaneous SIGINT exits 130 without stalling or shutdown tracebacks, bounds hung cleanup, restores handlers, honors SIG_IGN/None, and keeps SIGTERM precedence (#205)."""
+    client, fakes = fake_stack
+    fakes.environments.environment_store = True
+
+    sub_env = dict(os.environ)
+    sub_env["ATE_ENV_API_TARGET"] = client.endpoint
+    sub_env.pop("SUBSTRATE_ENV_AUTH_TOKEN", None)
+    sub_env.pop("SUBSTRATE_ENV_AUTH_TOKEN_FILE", None)
+
+    # 1. Two simultaneous SIGINTs during slow deletes cancel in-flight RPCs, print verify
+    # guidance to stderr, and exit 130 without stalling or printing shutdown tracebacks.
+    # The 0.5 ms interval exercises live-gRPC cancellation end-to-end without forcing a
+    # specific interleaving; sub-cases 2 and 3 are the deterministic interleaving checks.
+    def _send_double_sigint(pid: int) -> None:
+        os.kill(pid, signal.SIGINT)
+        time.sleep(0.0005)
+        os.kill(pid, signal.SIGINT)
+
+    for i in range(64):
+        fakes.environments.seed_env(
+            f"sigint-{i:03d}",
+            labels={FLEET_RUN_ID_LABEL: "sigint-run", FLEET_OWNER_LABEL: "o1"},
+        )
+    fakes.environments.delete_delay_s = 0.25
+    before_sig_del = len(fakes.environments.deleted_call_ids)
+    sig_proc = subprocess.Popen(
+        _cli_cmd_with_default_signals("reap", "--run-id", "sigint-run"),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=sub_env,
+    )
+    try:
+        deadline_wait = time.monotonic() + 5.0
+        while (
+            len(fakes.environments.deleted_call_ids) < before_sig_del + 16
+            and time.monotonic() < deadline_wait
+        ):
+            await asyncio.sleep(0.02)
+        assert len(fakes.environments.deleted_call_ids) >= before_sig_del + 16
+        await asyncio.to_thread(_send_double_sigint, sig_proc.pid)
+        sig_out, sig_err = await asyncio.to_thread(
+            functools.partial(sig_proc.communicate, timeout=5.0)
+        )
+        assert sig_proc.returncode == 130, (sig_proc.returncode, sig_err)
+        assert sig_out == ""
+        assert "interrupted:" in sig_err
+        assert "ate-env-fleet verify" in sig_err
+        assert "Traceback" not in sig_err
+        assert "Exception ignored" not in sig_err
+        remaining = [
+            eid
+            for (sp, eid) in fakes.environments.environments
+            if sp == "ate-env" and eid.startswith("sigint-")
+        ]
+        assert len(remaining) > 0
+    finally:
+        if sig_proc.poll() is None:
+            sig_proc.kill()
+            sig_proc.communicate()
+        fakes.environments.delete_delay_s = 0.0
+        for i in range(64):
+            fakes.environments.environments.pop(("ate-env", f"sigint-{i:03d}"), None)
+
+    # 2. Deterministic double-SIGINT test: a second SIGINT arriving during async finally
+    # cleanup must neither raise KeyboardInterrupt synchronously via asyncio.Runner._on_sigint
+    # nor cancel the cleanup coroutine a second time, and must restore a custom prior handler.
+    cleanup_double_sigint_code = (
+        "import asyncio, os, signal, sys, warnings\n"
+        "from ate_env_rl.cli import _run_async\n"
+        "warnings.simplefilter('error', RuntimeWarning)\n"
+        "sentinel = lambda s, f: None\n"
+        "signal.signal(signal.SIGINT, sentinel)\n"
+        "cleanup_done = False\n"
+        "async def _coro():\n"
+        "    global cleanup_done\n"
+        "    loop = asyncio.get_running_loop()\n"
+        "    loop.call_soon(os.kill, os.getpid(), signal.SIGINT)\n"
+        "    try:\n"
+        "        await asyncio.sleep(5)\n"
+        "    finally:\n"
+        "        os.kill(os.getpid(), signal.SIGINT)\n"
+        "        await asyncio.sleep(0.05)\n"
+        "        cleanup_done = True\n"
+        "try:\n"
+        "    _run_async(_coro())\n"
+        "except KeyboardInterrupt:\n"
+        "    assert cleanup_done, 'async cleanup was interrupted by second SIGINT'\n"
+        "    assert signal.getsignal(signal.SIGINT) is sentinel\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n"
+    )
+    det_proc = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", cleanup_double_sigint_code],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10.0,
+    )
+    assert det_proc.returncode == 0, (det_proc.stdout, det_proc.stderr)
+
+    # 3. Two SIGINTs delivered back-to-back in a single event-loop callback must not raise
+    # synchronously mid-callback (unlike Runner._on_sigint), must let async cleanup finish,
+    # and must restore signal.default_int_handler.
+    same_tick_double_sigint_code = (
+        "import asyncio, os, signal, sys, warnings\n"
+        "from ate_env_rl.cli import _run_async\n"
+        "warnings.simplefilter('error', RuntimeWarning)\n"
+        "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_DFL)\n"
+        "both_sent = False\n"
+        "cleanup_done = False\n"
+        "def _send_two():\n"
+        "    global both_sent\n"
+        "    os.kill(os.getpid(), signal.SIGINT)\n"
+        "    os.kill(os.getpid(), signal.SIGINT)\n"
+        "    both_sent = True\n"
+        "async def _coro():\n"
+        "    global cleanup_done\n"
+        "    loop = asyncio.get_running_loop()\n"
+        "    loop.call_soon(_send_two)\n"
+        "    try:\n"
+        "        await asyncio.sleep(5)\n"
+        "    finally:\n"
+        "        await asyncio.sleep(0.05)\n"
+        "        cleanup_done = True\n"
+        "try:\n"
+        "    _run_async(_coro())\n"
+        "except KeyboardInterrupt:\n"
+        "    assert both_sent, 'second SIGINT raised synchronously inside callback'\n"
+        "    assert cleanup_done, 'async cleanup did not finish'\n"
+        "    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n"
+    )
+    tick_proc = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", same_tick_double_sigint_code],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10.0,
+    )
+    assert tick_proc.returncode == 0, (tick_proc.stdout, tick_proc.stderr)
+
+    # 4. Late SIGINT or SIGTERM (same-signal or mixed pairs) arriving during post-task
+    # teardown (asyncgen finalization / object __del__, mirroring AioChannel.__dealloc__)
+    # must neither print a traceback nor terminate via SIG_DFL, must keep SIGTERM
+    # precedence, and must not rely on loop.add_signal_handler/remove_signal_handler.
+    for first_sig, teardown_sig, exc_name in (
+        ("SIGINT", "SIGINT", "KeyboardInterrupt"),
+        ("SIGTERM", "SIGTERM", "_TerminatedBySignal"),
+        ("SIGTERM", "SIGINT", "_TerminatedBySignal"),
+        ("SIGINT", "SIGTERM", "_TerminatedBySignal"),
+    ):
+        teardown_sig_code = (
+            "import asyncio, os, signal, sys, warnings\n"
+            "from ate_env_rl.cli import _TerminatedBySignal, _run_async\n"
+            "warnings.simplefilter('error', RuntimeWarning)\n"
+            "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_DFL)\n"
+            "del_ran = False\n"
+            "ag_closed_in_teardown = False\n"
+            "live_gens = []\n"
+            "orig_new_loop = asyncio.new_event_loop\n"
+            "def _checked_new_loop():\n"
+            "    loop = orig_new_loop()\n"
+            "    def _forbid(*_a, **_kw):\n"
+            "        raise AssertionError('loop signal handler registration should not be used')\n"
+            "    loop.add_signal_handler = _forbid\n"
+            "    loop.remove_signal_handler = _forbid\n"
+            "    return loop\n"
+            "asyncio.new_event_loop = _checked_new_loop\n"
+            "class _TeardownProbe:\n"
+            "    def __del__(self):\n"
+            "        global del_ran\n"
+            f"        os.kill(os.getpid(), signal.{teardown_sig})\n"
+            "        del_ran = True\n"
+            "async def _coro():\n"
+            "    probe = _TeardownProbe()\n"
+            "    loop = asyncio.get_running_loop()\n"
+            "    # Keep ag referenced outside _coro so it stays alive until shutdown_asyncgens().\n"
+            "    async def _gen():\n"
+            "        nonlocal probe\n"
+            "        try:\n"
+            "            yield probe\n"
+            "        finally:\n"
+            "            global ag_closed_in_teardown\n"
+            f"            os.kill(os.getpid(), signal.{teardown_sig})\n"
+            "            ag_closed_in_teardown = True\n"
+            "            probe = None\n"
+            "    ag = _gen()\n"
+            "    live_gens.append(ag)\n"
+            "    await anext(ag)\n"
+            "    probe = None\n"
+            f"    loop.call_soon(os.kill, os.getpid(), signal.{first_sig})\n"
+            "    await asyncio.sleep(5)\n"
+            "try:\n"
+            "    _run_async(_coro())\n"
+            f"except {exc_name}:\n"
+            "    assert ag_closed_in_teardown\n"
+            "    assert del_ran\n"
+            "    assert signal.getsignal(signal.SIGINT) is signal.default_int_handler\n"
+            "    assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n"
+        )
+        td_proc = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", teardown_sig_code],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10.0,
+        )
+        assert td_proc.returncode == 0, (first_sig, teardown_sig, td_proc.stdout, td_proc.stderr)
+        assert "Traceback" not in td_proc.stderr
+        assert "Exception ignored" not in td_proc.stderr
+
+    # 5. main() restores prior custom SIGINT/SIGTERM handlers on normal exit, SIG_IGN is
+    # neither overwritten nor intercepted, and non-Python (None) handlers are left untouched.
+    restore_and_ign_code = (
+        "import signal, sys\n"
+        "from ate_env_rl.cli import main\n"
+        "sentinel_int = lambda s, f: None\n"
+        "sentinel_term = lambda s, f: None\n"
+        "signal.signal(signal.SIGINT, sentinel_int)\n"
+        "signal.signal(signal.SIGTERM, sentinel_term)\n"
+        "rc = main(['reap', '--endpoint', sys.argv[1], '--run-id', 'cli-r1', '--dry-run'])\n"
+        "assert rc == 0, rc\n"
+        "assert signal.getsignal(signal.SIGINT) is sentinel_int\n"
+        "assert signal.getsignal(signal.SIGTERM) is sentinel_term\n"
+        "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "rc_ign = main(['reap', '--endpoint', sys.argv[1], '--run-id', 'cli-r1', '--dry-run'])\n"
+        "assert rc_ign == 0, rc_ign\n"
+        "assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN\n"
+        "assert signal.getsignal(signal.SIGTERM) == signal.SIG_IGN\n"
+    )
+    restore_proc = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", restore_and_ign_code, client.endpoint],
+        capture_output=True,
+        text=True,
+        env=sub_env,
+        check=False,
+        timeout=10.0,
+    )
+    assert restore_proc.returncode == 0, restore_proc.stderr
+
+    none_handler_code = (
+        "import signal\n"
+        "from ate_env_rl.cli import _run_async\n"
+        "calls = []\n"
+        "signal.getsignal = lambda _s: None\n"
+        "signal.signal = lambda s, h: calls.append((s, h))\n"
+        "async def _coro():\n"
+        "    return 'ok'\n"
+        "assert _run_async(_coro()) == 'ok'\n"
+        "assert calls == [], calls\n"
+    )
+    none_proc = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", none_handler_code],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10.0,
+    )
+    assert none_proc.returncode == 0, (none_proc.stdout, none_proc.stderr)
+
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig_ign_live_code = (
+            "import asyncio, os, signal, sys\n"
+            "from ate_env_rl.cli import _run_async\n"
+            f"signal.signal(signal.{sig_name}, signal.SIG_IGN)\n"
+            "async def _coro():\n"
+            f"    os.kill(os.getpid(), signal.{sig_name})\n"
+            "    await asyncio.sleep(0.05)\n"
+            "    return 'done'\n"
+            "assert _run_async(_coro()) == 'done'\n"
+            f"assert signal.getsignal(signal.{sig_name}) == signal.SIG_IGN\n"
+        )
+        ign_live_proc = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", sig_ign_live_code],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10.0,
+        )
+        assert ign_live_proc.returncode == 0, (sig_name, ign_live_proc.stderr)
+
+    # 6. Simultaneous SIGTERM+SIGTERM and mixed SIGINT+SIGTERM pairs let cleanup finish,
+    # raise _TerminatedBySignal (exit 143), and restore custom prior handlers.
+    for first, second in (
+        (signal.SIGTERM, signal.SIGTERM),
+        (signal.SIGINT, signal.SIGTERM),
+        (signal.SIGTERM, signal.SIGINT),
+    ):
+        combo_code = (
+            "import asyncio, os, signal, sys, warnings\n"
+            "from ate_env_rl.cli import _TerminatedBySignal, _run_async\n"
+            "warnings.simplefilter('error', RuntimeWarning)\n"
+            "sentinel_int = lambda s, f: None\n"
+            "sentinel_term = lambda s, f: None\n"
+            "signal.signal(signal.SIGINT, sentinel_int)\n"
+            "signal.signal(signal.SIGTERM, sentinel_term)\n"
+            "cleanup_done = False\n"
+            "async def _coro():\n"
+            "    global cleanup_done\n"
+            "    loop = asyncio.get_running_loop()\n"
+            f"    loop.call_soon(os.kill, os.getpid(), signal.{first.name})\n"
+            "    try:\n"
+            "        await asyncio.sleep(5)\n"
+            "    finally:\n"
+            f"        os.kill(os.getpid(), signal.{second.name})\n"
+            "        await asyncio.sleep(0.05)\n"
+            "        cleanup_done = True\n"
+            "try:\n"
+            "    _run_async(_coro())\n"
+            "except _TerminatedBySignal:\n"
+            "    assert cleanup_done\n"
+            "    assert signal.getsignal(signal.SIGINT) is sentinel_int\n"
+            "    assert signal.getsignal(signal.SIGTERM) is sentinel_term\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n"
+        )
+        combo_proc = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", combo_code],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10.0,
+        )
+        assert combo_proc.returncode == 0, (first, second, combo_proc.stdout, combo_proc.stderr)
+
+    # 7. An internal CancelledError with no signal propagates as CancelledError (not
+    # KeyboardInterrupt or _TerminatedBySignal) and restores custom handlers cleanly.
+    non_signal_cancel_code = (
+        "import asyncio, signal, sys, warnings\n"
+        "from ate_env_rl.cli import _run_async\n"
+        "warnings.simplefilter('error', RuntimeWarning)\n"
+        "sentinel_int = lambda s, f: None\n"
+        "sentinel_term = lambda s, f: None\n"
+        "signal.signal(signal.SIGINT, sentinel_int)\n"
+        "signal.signal(signal.SIGTERM, sentinel_term)\n"
+        "async def _coro():\n"
+        "    raise asyncio.CancelledError('internal')\n"
+        "try:\n"
+        "    _run_async(_coro())\n"
+        "except asyncio.CancelledError:\n"
+        "    assert signal.getsignal(signal.SIGINT) is sentinel_int\n"
+        "    assert signal.getsignal(signal.SIGTERM) is sentinel_term\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n"
+    )
+    cancel_proc = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", non_signal_cancel_code],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10.0,
+    )
+    assert cancel_proc.returncode == 0, (cancel_proc.stdout, cancel_proc.stderr)
+
+    # 8. Bounded cleanup and follow-up signal escalation: a hung close()/finally (async
+    # or blocking sync) or a task swallowing CancelledError exits promptly via either a
+    # follow-up signal after the coalesce window or the cleanup timeout, restoring prior
+    # handlers, preserving SIGTERM precedence, and printing verify guidance from main().
+    for first_sig, second_sig, exc_name in (
+        ("SIGINT", "SIGINT", "KeyboardInterrupt"),
+        ("SIGINT", "SIGTERM", "_TerminatedBySignal"),
+        ("SIGTERM", "SIGINT", "_TerminatedBySignal"),
+    ):
+        followup_code = (
+            "import asyncio, gc, os, signal, sys, threading, time, warnings\n"
+            "from ate_env_rl.cli import _TerminatedBySignal, _run_async\n"
+            "warnings.simplefilter('error', RuntimeWarning)\n"
+            "sentinel_int = lambda s, f: None\n"
+            "sentinel_term = lambda s, f: None\n"
+            "signal.signal(signal.SIGINT, sentinel_int)\n"
+            "signal.signal(signal.SIGTERM, sentinel_term)\n"
+            "t_start = time.monotonic()\n"
+            "async def _coro():\n"
+            "    loop = asyncio.get_running_loop()\n"
+            f"    loop.call_soon(os.kill, os.getpid(), signal.{first_sig})\n"
+            "    try:\n"
+            "        await asyncio.sleep(30)\n"
+            "    finally:\n"
+            f"        tm = threading.Timer(0.15, os.kill, args=(os.getpid(), signal.{second_sig}))\n"
+            "        tm.daemon = True\n"
+            "        tm.start()\n"
+            "        await asyncio.sleep(30)\n"
+            "try:\n"
+            "    _run_async(_coro(), _signal_force_after_s=0.05, _cleanup_timeout_s=10.0)\n"
+            f"except {exc_name}:\n"
+            "    gc.collect()\n"
+            "    assert time.monotonic() - t_start < 2.0\n"
+            "    assert signal.getsignal(signal.SIGINT) is sentinel_int\n"
+            "    assert signal.getsignal(signal.SIGTERM) is sentinel_term\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n"
+        )
+        fu_proc = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", followup_code],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10.0,
+        )
+        assert fu_proc.returncode == 0, (first_sig, second_sig, fu_proc.stdout, fu_proc.stderr)
+        assert "Traceback" not in fu_proc.stderr
+        assert "Exception ignored" not in fu_proc.stderr
+        assert "Task was destroyed" not in fu_proc.stderr
+
+    sync_block_followup_code = (
+        "import asyncio, gc, os, signal, sys, threading, time, warnings\n"
+        "from ate_env_rl.cli import _run_async\n"
+        "warnings.simplefilter('error', RuntimeWarning)\n"
+        "sentinel_int = lambda s, f: None\n"
+        "signal.signal(signal.SIGINT, sentinel_int)\n"
+        "t_start = time.monotonic()\n"
+        "async def _coro():\n"
+        "    loop = asyncio.get_running_loop()\n"
+        "    loop.call_soon(os.kill, os.getpid(), signal.SIGINT)\n"
+        "    try:\n"
+        "        await asyncio.sleep(30)\n"
+        "    finally:\n"
+        "        tm = threading.Timer(0.15, os.kill, args=(os.getpid(), signal.SIGINT))\n"
+        "        tm.daemon = True\n"
+        "        tm.start()\n"
+        "        time.sleep(30)\n"
+        "try:\n"
+        "    _run_async(_coro(), _signal_force_after_s=0.05, _cleanup_timeout_s=10.0)\n"
+        "except KeyboardInterrupt:\n"
+        "    gc.collect()\n"
+        "    assert time.monotonic() - t_start < 2.0\n"
+        "    assert signal.getsignal(signal.SIGINT) is sentinel_int\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n"
+    )
+    sb_proc = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", sync_block_followup_code],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10.0,
+    )
+    assert sb_proc.returncode == 0, (sb_proc.stdout, sb_proc.stderr)
+    assert "Traceback" not in sb_proc.stderr
+    assert "Exception ignored" not in sb_proc.stderr
+    assert "Task was destroyed" not in sb_proc.stderr
+
+    # Teardown-phase bounds: (a) a follow-up signal during shutdown_asyncgens() aborts
+    # promptly and preserves SIGTERM precedence without leaking the loop or coroutines;
+    # (b) a first signal arriving only during hung shutdown_asyncgens() still obeys the
+    # cleanup timeout.
+    for sig_name, exc_name in (
+        ("SIGINT", "KeyboardInterrupt"),
+        ("SIGTERM", "_TerminatedBySignal"),
+    ):
+        teardown_followup_code = (
+            "import asyncio, gc, os, signal, sys, threading, time, warnings\n"
+            "from ate_env_rl.cli import _TerminatedBySignal, _run_async\n"
+            "warnings.simplefilter('error', RuntimeWarning)\n"
+            "sentinel_int = lambda s, f: None\n"
+            "sentinel_term = lambda s, f: None\n"
+            "signal.signal(signal.SIGINT, sentinel_int)\n"
+            "signal.signal(signal.SIGTERM, sentinel_term)\n"
+            "live_gens = []\n"
+            "t_start = time.monotonic()\n"
+            "async def _coro():\n"
+            "    loop = asyncio.get_running_loop()\n"
+            "    async def _gen():\n"
+            "        try:\n"
+            "            yield 1\n"
+            "        finally:\n"
+            f"            tm = threading.Timer(0.15, os.kill, args=(os.getpid(), signal.{sig_name}))\n"
+            "            tm.daemon = True\n"
+            "            tm.start()\n"
+            "            await asyncio.sleep(30)\n"
+            "    ag = _gen()\n"
+            "    live_gens.append(ag)\n"
+            "    await anext(ag)\n"
+            f"    loop.call_soon(os.kill, os.getpid(), signal.{sig_name})\n"
+            "    await asyncio.sleep(30)\n"
+            "try:\n"
+            "    _run_async(_coro(), _signal_force_after_s=0.05, _cleanup_timeout_s=10.0)\n"
+            f"except {exc_name}:\n"
+            "    live_gens.clear()\n"
+            "    gc.collect()\n"
+            "    assert time.monotonic() - t_start < 2.0\n"
+            "    assert signal.getsignal(signal.SIGINT) is sentinel_int\n"
+            "    assert signal.getsignal(signal.SIGTERM) is sentinel_term\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n"
+        )
+        tdf_proc = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", teardown_followup_code],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10.0,
+        )
+        assert tdf_proc.returncode == 0, (sig_name, tdf_proc.stdout, tdf_proc.stderr)
+        assert "Traceback" not in tdf_proc.stderr
+        assert "Exception ignored" not in tdf_proc.stderr
+        assert "Task was destroyed" not in tdf_proc.stderr
+
+    teardown_first_sig_code = (
+        "import asyncio, gc, os, signal, sys, time, warnings\n"
+        "from ate_env_rl.cli import _TerminatedBySignal, _run_async\n"
+        "warnings.simplefilter('error', RuntimeWarning)\n"
+        "sentinel_term = lambda s, f: None\n"
+        "signal.signal(signal.SIGTERM, sentinel_term)\n"
+        "live_gens = []\n"
+        "t_start = time.monotonic()\n"
+        "async def _coro():\n"
+        "    async def _gen():\n"
+        "        try:\n"
+        "            yield 1\n"
+        "        finally:\n"
+        "            os.kill(os.getpid(), signal.SIGTERM)\n"
+        "            await asyncio.sleep(30)\n"
+        "    ag = _gen()\n"
+        "    live_gens.append(ag)\n"
+        "    await anext(ag)\n"
+        "    return 'done'\n"
+        "try:\n"
+        "    _run_async(_coro(), _signal_force_after_s=10.0, _cleanup_timeout_s=0.2)\n"
+        "except _TerminatedBySignal:\n"
+        "    live_gens.clear()\n"
+        "    gc.collect()\n"
+        "    assert time.monotonic() - t_start < 2.0\n"
+        "    assert signal.getsignal(signal.SIGTERM) is sentinel_term\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n"
+    )
+    td1_proc = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", teardown_first_sig_code],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10.0,
+    )
+    assert td1_proc.returncode == 0, (td1_proc.stdout, td1_proc.stderr)
+    assert "Traceback" not in td1_proc.stderr
+    assert "Exception ignored" not in td1_proc.stderr
+    assert "Task was destroyed" not in td1_proc.stderr
+
+    # Signal in the main task followed by a hung shutdown_asyncgens() with no second
+    # signal: the remaining cleanup budget timer aborts teardown promptly.
+    teardown_after_main_sig_code = (
+        "import asyncio, gc, os, signal, sys, time, warnings\n"
+        "from ate_env_rl.cli import _run_async\n"
+        "warnings.simplefilter('error', RuntimeWarning)\n"
+        "sentinel_int = lambda s, f: None\n"
+        "signal.signal(signal.SIGINT, sentinel_int)\n"
+        "live_gens = []\n"
+        "t_start = time.monotonic()\n"
+        "async def _coro():\n"
+        "    loop = asyncio.get_running_loop()\n"
+        "    async def _gen():\n"
+        "        try:\n"
+        "            yield 1\n"
+        "        finally:\n"
+        "            await asyncio.sleep(30)\n"
+        "    ag = _gen()\n"
+        "    live_gens.append(ag)\n"
+        "    await anext(ag)\n"
+        "    loop.call_soon(os.kill, os.getpid(), signal.SIGINT)\n"
+        "    await asyncio.sleep(30)\n"
+        "try:\n"
+        "    _run_async(_coro(), _signal_force_after_s=10.0, _cleanup_timeout_s=0.2)\n"
+        "except KeyboardInterrupt:\n"
+        "    live_gens.clear()\n"
+        "    gc.collect()\n"
+        "    assert time.monotonic() - t_start < 2.0\n"
+        "    assert signal.getsignal(signal.SIGINT) is sentinel_int\n"
+        "    sys.exit(0)\n"
+        "sys.exit(1)\n"
+    )
+    td2_proc = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", teardown_after_main_sig_code],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10.0,
+    )
+    assert td2_proc.returncode == 0, (td2_proc.stdout, td2_proc.stderr)
+    assert "Traceback" not in td2_proc.stderr
+    assert "Exception ignored" not in td2_proc.stderr
+    assert "Task was destroyed" not in td2_proc.stderr
+
+    for mode, sig_name, exc_name in (
+        ("hung_finally", "SIGINT", "KeyboardInterrupt"),
+        ("swallow_cancel", "SIGTERM", "_TerminatedBySignal"),
+    ):
+        coro_body = (
+            "    try:\n"
+            "        await asyncio.sleep(30)\n"
+            "    finally:\n"
+            "        await asyncio.sleep(30)\n"
+            if mode == "hung_finally"
+            else (
+                "    while True:\n"
+                "        try:\n"
+                "            await asyncio.sleep(30)\n"
+                "        except asyncio.CancelledError:\n"
+                "            pass\n"
+            )
+        )
+        timeout_bound_code = (
+            "import asyncio, gc, os, signal, sys, time, warnings\n"
+            "from ate_env_rl.cli import _TerminatedBySignal, _run_async\n"
+            "warnings.simplefilter('error', RuntimeWarning)\n"
+            "sentinel_int = lambda s, f: None\n"
+            "sentinel_term = lambda s, f: None\n"
+            "signal.signal(signal.SIGINT, sentinel_int)\n"
+            "signal.signal(signal.SIGTERM, sentinel_term)\n"
+            "t_start = time.monotonic()\n"
+            "async def _coro():\n"
+            "    loop = asyncio.get_running_loop()\n"
+            f"    loop.call_soon(os.kill, os.getpid(), signal.{sig_name})\n"
+            f"{coro_body}"
+            "try:\n"
+            "    _run_async(_coro(), _signal_force_after_s=10.0, _cleanup_timeout_s=0.2)\n"
+            f"except {exc_name}:\n"
+            "    gc.collect()\n"
+            "    assert time.monotonic() - t_start < 2.0\n"
+            "    assert signal.getsignal(signal.SIGINT) is sentinel_int\n"
+            "    assert signal.getsignal(signal.SIGTERM) is sentinel_term\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n"
+        )
+        tb_proc = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", timeout_bound_code],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10.0,
+        )
+        assert tb_proc.returncode == 0, (mode, tb_proc.stdout, tb_proc.stderr)
+        assert "Traceback" not in tb_proc.stderr
+        assert "Exception ignored" not in tb_proc.stderr
+        assert "Task was destroyed" not in tb_proc.stderr
+
+    for sig_name, expected_rc, expected_prefix in (
+        ("SIGINT", 130, "interrupted:"),
+        ("SIGTERM", 143, "terminated by SIGTERM:"),
+    ):
+        main_hung_code = (
+            "import asyncio, gc, os, signal, sys, threading, time, warnings\n"
+            "import ate_env_rl.cli as cli\n"
+            "warnings.simplefilter('error', RuntimeWarning)\n"
+            "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+            "signal.signal(signal.SIGTERM, signal.SIG_DFL)\n"
+            "async def _hung_reap(*_a, **_kw):\n"
+            "    loop = asyncio.get_running_loop()\n"
+            f"    loop.call_soon(os.kill, os.getpid(), signal.{sig_name})\n"
+            "    try:\n"
+            "        await asyncio.sleep(30)\n"
+            "    finally:\n"
+            f"        tm = threading.Timer(1.1, os.kill, args=(os.getpid(), signal.{sig_name}))\n"
+            "        tm.daemon = True\n"
+            "        tm.start()\n"
+            "        await asyncio.sleep(30)\n"
+            "cli._reap_async = _hung_reap\n"
+            "t_start = time.monotonic()\n"
+            "rc = cli.main(['reap', '--endpoint', '127.0.0.1:7777', '--run-id', 'r1'])\n"
+            "gc.collect()\n"
+            "assert time.monotonic() - t_start < 4.0, time.monotonic() - t_start\n"
+            "sys.exit(rc)\n"
+        )
+        mh_proc = await asyncio.to_thread(
+            subprocess.run,
+            [sys.executable, "-c", main_hung_code],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10.0,
+        )
+        assert mh_proc.returncode == expected_rc, (sig_name, mh_proc.returncode, mh_proc.stderr)
+        assert expected_prefix in mh_proc.stderr
+        assert "ate-env-fleet verify" in mh_proc.stderr
+        assert "Traceback" not in mh_proc.stderr
+        assert "Exception ignored" not in mh_proc.stderr
+        assert "Task was destroyed" not in mh_proc.stderr
+
+    # Calling _run_async from a running event loop raises RuntimeError and closes coro cleanly.
+    from ate_env_rl.cli import _run_async
+
+    async def _noop() -> None:
+        return None
+
+    with pytest.raises(RuntimeError, match="running event loop"):
+        _run_async(_noop())
 
 
 async def test_fl75_cli_reap_orphans_guards_and_failures(fake_stack, tmp_path, monkeypatch, capsys):

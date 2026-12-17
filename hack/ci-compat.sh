@@ -62,7 +62,7 @@
 #     Docker workspace isolation, write-back patches, host network, and socket access details.
 #
 # See also:
-#   Makefile, Dockerfile.ci, flake.nix, nix/ci.nix, README.md "Local CI" section.
+#   Makefile, Dockerfile.ci, flake.nix, nix/ci.nix, docs/dev/local-ci.md.
 
 set -euo pipefail
 

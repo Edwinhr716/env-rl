@@ -1,0 +1,518 @@
+{
+  "files": {
+    "clients/python/src/ate_env_rl/observability.py": {
+      "MAX_FAMILIES": {
+        "models": [
+          "telemetry.dfy"
+        ],
+        "sha256": "bc9184b9f6bbaeb7c95f0915751ee68ae1b9a697d99f979a1f97da4dc501c0f6"
+      },
+      "_FAMILY_RE": {
+        "models": [
+          "telemetry.dfy"
+        ],
+        "sha256": "8b05cc91c55513acd2deae34b00791d3f77a27935f9242be8d116b53f227c89a"
+      },
+      "_ARCH_MARKERS": {
+        "models": [
+          "telemetry.dfy"
+        ],
+        "sha256": "c7272337e45b2b0ebefb1c6fd644050ba79fadc7fc4ce7d94f86b1cdd75a4d4b"
+      },
+      "_ESCAPED_FAMILY_RE": {
+        "models": [
+          "telemetry.dfy"
+        ],
+        "sha256": "1a794371b8fcb4a0167542a8b7e02eb6a206d73efc1128c7e3cf0f70a525b518"
+      },
+      "_bounded_family": {
+        "models": [
+          "telemetry.dfy"
+        ],
+        "sha256": "3bf99a3de20c86c5dedb6c7ff63d48172fa320b12d8e63628bbdb62ecce61512"
+      },
+      "repo_family": {
+        "models": [
+          "telemetry.dfy"
+        ],
+        "sha256": "17f2e943a1e9dee88c3cad40ea3dc713c881edddfc34539b7d2d2315ce1325c3"
+      },
+      "RunReport.add_phase": {
+        "models": [
+          "telemetry.dfy"
+        ],
+        "sha256": "6235f9970b57bd56ded547d12db326017a6fbbae3cf53b09738d7dd39549912d"
+      }
+    },
+    "clients/python/src/ate_env_rl/telemetry/tracing.py": {
+      "_CARRIER_KEYS": {
+        "models": [
+          "telemetry.dfy"
+        ],
+        "sha256": "b146eaeb3313bf9f63e15fb95d527d04a7051f074ea58a42205c8f6f667bea66"
+      },
+      "_current_carrier": {
+        "models": [
+          "telemetry.dfy"
+        ],
+        "sha256": "1c201b2621c4a364aed6d486b7f5817292ab662cccb0a6ed83464ea307fb8763"
+      },
+      "inject_metadata": {
+        "models": [
+          "telemetry.dfy"
+        ],
+        "sha256": "519da301e5ed3c26db37eeee23d4692f49ae0f6dce964a141b1af8350ccc432c"
+      }
+    },
+    "clients/python/src/ate_env_rl/backend/substrate.py": {
+      "SubstrateBackendDriver._acquire_internal": {
+        "models": [
+          "warm_pool.dfy",
+          "warm_pool_generations.dfy",
+          "warm_pool_drain.dfy",
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "085d542c0eeaff6106a3ecb51b982d3e7da4cefa1eb57b336afd7030e12939c2"
+      },
+      "SubstrateBackendDriver._warm_pool_internal": {
+        "models": [
+          "warm_pool.dfy",
+          "warm_pool_generations.dfy",
+          "warm_pool_drain.dfy",
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "90ad5c6be816ac562df273c69cb323ec2a11057b42c957d1e5380d4640628474"
+      },
+      "SubstrateBackendDriver._release_internal": {
+        "models": [
+          "warm_pool.dfy",
+          "warm_pool_drain.dfy",
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "60aeb6b8fcc0af18bcd13e9dc9f07a3d01fb5c6482a7fdb6466cf0bea32c4b90"
+      },
+      "SubstrateBackendDriver._reap_internal": {
+        "models": [
+          "warm_pool.dfy",
+          "warm_pool_generations.dfy",
+          "warm_pool_drain.dfy",
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "1ec898bdd2c85fa9680cc3aec00c7c61dfc95879d048c2bdb18a4de2ebf6a487"
+      },
+      "SubstrateBackendDriver._reap_actors": {
+        "models": [
+          "warm_pool.dfy",
+          "warm_pool_generations.dfy",
+          "warm_pool_drain.dfy",
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "89b766a25a6921b35fbe91e99c71fcbc907ecb0e9f6838d2f132a3ed59bb54eb"
+      },
+      "SubstrateBackendDriver._count_teardown": {
+        "models": [
+          "warm_pool_generations.dfy",
+          "warm_pool_drain.dfy"
+        ],
+        "sha256": "311e6749f8f47446b31a10f0c5f1d001a26dcaef9dd5c7cb2e3917d24e583974"
+      },
+      "SubstrateBackendDriver._may_pool": {
+        "models": [
+          "warm_pool_generations.dfy",
+          "warm_pool_drain.dfy",
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "5aa9e04f6e341dc44c010f272221850fe640d61f78711f2f5848835ad05ab3d0"
+      },
+      "SubstrateBackendDriver.unwarm_pool_async": {
+        "models": [
+          "warm_pool_drain.dfy"
+        ],
+        "sha256": "258bc5e75f20db4817e96d6d9661d0641e7ffe862ed2a67f35adaa3f2c34d61f"
+      },
+      "SubstrateBackendDriver.resize_pool_async": {
+        "models": [
+          "warm_pool_drain.dfy"
+        ],
+        "sha256": "c771808fa3213ad702f4cea1583d308988207cad5681c0747a59a752a174e55c"
+      },
+      "SubstrateBackendDriver._cancel_warm_calls": {
+        "models": [
+          "warm_pool_drain.dfy"
+        ],
+        "sha256": "f6983a3c027dfbab59a416841d5ad5ef7bdf250237761d1444411d3f6bd35b0d"
+      },
+      "SubstrateBackendDriver._own_drained_for_any_reap": {
+        "models": [
+          "warm_pool_drain.dfy"
+        ],
+        "sha256": "bd8a1b9c41538b4cc722da08c9e684860aa96de77a6a4fe9567e71eb3bcd3384"
+      },
+      "SubstrateBackendDriver._delete_drained": {
+        "models": [
+          "warm_pool_drain.dfy"
+        ],
+        "sha256": "b699b897e2bffcd2465aa5e6f98e81d725336fb2a1621910ccbaa2a9400da44d"
+      },
+      "SubstrateBackendDriver._delete_unpooled": {
+        "models": [
+          "warm_pool_drain.dfy",
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "0ca7015ff1aaa7018e69e31b9a7c9e6081ecbd0b1a8ccd14b25d3081bddb5338"
+      },
+      "SubstrateBackendDriver._delete_unpooled_after_teardown": {
+        "models": [
+          "warm_pool_drain.dfy",
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "8592230e514b3ecbb896c29d5fc5d5486f2f749d79da6b6560682c25a8f4a3e8"
+      },
+      "SubstrateBackendDriver._keep_for_any_reap": {
+        "models": [
+          "warm_pool_drain.dfy",
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "c4097b44b066acdc660a334b1fbb0a135da5093f719b3d0584755259c38c0bb3"
+      },
+      "SubstrateBackendDriver._own_for_any_reap": {
+        "models": [
+          "warm_pool_drain.dfy",
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "ba5e83f5c14f08100010e7e73e6f7c14047ffa3fd4868ce1bef5f977b17fb173"
+      },
+      "SubstrateBackendDriver._own_abandoned_create": {
+        "models": [
+          "warm_pool_drain.dfy"
+        ],
+        "sha256": "3b0d0c0a91261edbae8ac4022da61cab0b76d5d1ed1c6d640f01cf5c2ffde2b8"
+      },
+      "SubstrateBackendDriver._return_popped": {
+        "models": [
+          "warm_pool_drain.dfy",
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "a88ac964d155569b5543fad7f47d7bdb8b2210db7dbd3abfb456ef61fb990fb1"
+      },
+      "SubstrateBackendDriver._run_reaped_since": {
+        "models": [
+          "warm_pool_drain.dfy",
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "744e1d6ccc7166ffc04e78b2275a13c42c6e0005e871b56aba590a4634940d0a"
+      },
+      "SubstrateBackendDriver._restore_ttl_params": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "41fc6f6dada7dfe8d393c5c7029fc33d9c3599802defcc48530ba818a7c0bf0d"
+      },
+      "SubstrateBackendDriver._restore_ttl_after_failed_delete_async": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "759f1760eef702b1e4707e226422c76337c60017dc6a2c2220881caf6cb45bbf"
+      },
+      "SubstrateBackendDriver._restore_ttl_after_failed_delete_nowait": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "822572765ea631a6426864fc27a6272e81e25ce8a9ec4b68827348c24be3d9d9"
+      },
+      "SubstrateBackendDriver._spawn_background_delete": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "25912f969f7e1b1f5888be5bf8ddaea9119e1f89c0cbbf047c68a6b45784b0ee"
+      },
+      "SubstrateBackendDriver._background_delete": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "70937e12b19256e59d4b897cb575c6542458e9dd45b8fa520d886f9449ad953e"
+      },
+      "_loop_running": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "529a5ffbc5574e686e793a8d872bd3882ce30ce626d85335d98ccdf0c3520352"
+      }
+    },
+    "clients/python/src/ate_env_rl/follow.py": {
+      "_OUTPUT_ATTEMPTS": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "95d0526ea8f59ec3001b02448c12183b9eac536f9360c9195ff4cb064cfec1e2"
+      },
+      "_BACKOFF_S": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "94dbd558cc57c4b9683b3a012e990675551b6c9008a43fc967b7f9716cdbea79"
+      },
+      "follow_output": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "4882b537490e08fca107e4ff15cecd9c149ed6f9329adccc046d46169a272352"
+      },
+      "_attempt": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "5b11743dfdc53b046c6b4284d3d68468ce0015179dc1254b0805ef18be5dcada"
+      },
+      "_MAX_OFFSET": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "5b75cda8538cc0d7005e73ea4567989500220bf7d7ae513136606c5255a814e5"
+      },
+      "_OUTPUT_WINDOW_S": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "0f2406cb84c6a3bdebe01096cc29186920a2ce2574a7d82426f257e27400b385"
+      }
+    },
+    "clients/go/follow.go": {
+      "outputAttempts": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "48dcf9125b4064be01e4bc8473fd83400f7369c1e7554cff94af9f43c728b730"
+      },
+      "Process.followOutput": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "e105edd47476c3d798fb0afcd9a7745ea5a2a7748b2ab14cd924880b769c1ca3"
+      },
+      "Process.outputAttempt": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "68153b48c170530d7976e0ef46bf062da465a141110e6a22f156dd55982f5d4b"
+      },
+      "addOffset": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "193fb170858d8f3001d13f16c3f01855fa948c72e13e3d056dc66c2c5c359cd6"
+      },
+      "defaultOutputWindow": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "175fe8c1a885984985910d3190394e9e03a9db2773539d209ee574906a79711e"
+      }
+    },
+    "guest/process/service.go": {
+      "Service.StreamProcessOutput": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "344d1fe1f48eb967478ce6e378df752c1d8f5bc8790277f0767c77226866e7c0"
+      },
+      "outputCursor.flush": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "67e5fc05ef14b2dc5b26ba099554681d02392d181cf31ee5449522823eb0a698"
+      },
+      "outputCursor.send": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "a5e7219c06c25a51fe962366c992281dc2bfae7f26a8fc9455bc4d701cdb6bf2"
+      }
+    },
+    "clients/go/client.go": {
+      "Client.pollBounds": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "cb762947b204739253b5afab61716769077d9d1cd409bda4fd1ca030b14b164a"
+      }
+    },
+    "clients/go/env.go": {
+      "defaultPollMin": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "fa9b42918967a7455b72ca5d6894527b78c834abdc831b38057c587a32d880b8"
+      },
+      "defaultPollMax": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "cec00cb55eb2d5458a8dd04a0ab308367f2175a68ddf62c8fcd1fe431a92b9fc"
+      }
+    },
+    "guest/process/tracker.go": {
+      "ReadSpool": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "52eaec5698ef96e2dd5a72bee2675e62fa64434dd59afcadbe2143785ff16f94"
+      },
+      "maxSpoolRead": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "ee28afccfa365345f26b9be9314bb46181dcb6cdcac1c7bde06eeca713c30cce"
+      },
+      "Tracker.reap": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "0565aab8c1b8dcf37d7d24d0a17f480ce9a837f7b1465c6fc372ecd8c0b7c720"
+      },
+      "Tracker.pruneExpired": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "cfa826c7f993769edfb9c79e1d94870b0192af92f2662fed2efd998ef9d9b480"
+      },
+      "Tracker.forget": {
+        "models": [
+          "output_resume.dfy"
+        ],
+        "sha256": "641dddbfd835bcfa3cb4979407661cde90af83deca6685258d396139eb905f4b"
+      }
+    },
+    "clients/python/src/ate_env_rl/backend/_ttl.py": {
+      "_RenewalEntry": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "a24b54c925eb554ff579d8f7c443e2bab4883cd176c921c8ce5343077ed2df58"
+      },
+      "_TtlRenewalController._track_on_loop": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "fd1ab5f3043b7396be5a99e75e55dc6cd2b8c3662a4fbfb4e6de785b6f037429"
+      },
+      "_TtlRenewalController._restore_on_loop": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "e5bb48a8703cc60ab2c9fa8175be1f684d82612863407be1849162c5820706fa"
+      },
+      "_TtlRenewalController._is_stale_teardown": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "130f62657206b9d0d692c26588bdb2f181b3a08630f91312181b86a1ac4052f2"
+      },
+      "_TtlRenewalController._record_teardown_gen": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "28496324f48d56210b5d032c0bc2b3a31d7d72c93c8c2994e058dfebc5a46e36"
+      },
+      "_TtlRenewalController._set_state_on_loop": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "4bd0cefd94a81f1e7cb24af0c67715d3f3874d7ea7c1cb5222498140c2f5ce8f"
+      },
+      "_TtlRenewalController._remove_for_delete_on_loop": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "4f17fc54c54b49251b75790883b552e31f9c0c2df4e14bb49867f8dec616a499"
+      },
+      "_TtlRenewalController._remove_for_teardown_coro": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "e37e123103e9dbca1f92a61782a1e8f0b0b6a0dd12b63d149474452e99b5670a"
+      },
+      "_TtlRenewalController._report_warm_claim_not_found_on_loop": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "0e3bdf769c7477bb7d46d1125782420ead32f596118529b0657e5806b6d05229"
+      },
+      "_TtlRenewalController._renew_one": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "6458243109430fb8af50cbee586f8ec5cd7c39d2c7bc48fca59c2b58a773dacf"
+      },
+      "_TtlRenewalController._call_on_loop": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "86ccee0822df91947bb8ac03e8a171624f92e3c9b12aeb3d50967f58b299a321"
+      },
+      "_TtlRenewalController.track_async": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "6b5de3311aec414d998d429c1b16e8c01b41ab5cd078ff179c4a69decab3a74a"
+      },
+      "_TtlRenewalController.set_state_nowait": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "29f0cb0d304707359052724e6da007a0051742db2a6d957bb7c7776141027cd7"
+      },
+      "_TtlRenewalController.remove_for_delete_async": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "09f1972e1084e7496c416ab4ad389b618a816329942cc5f2c53d1a7ea862f63f"
+      },
+      "_TtlRenewalController.remove_nowait": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "4313fb12e45d304d5b3914a7fa2c7c8058b490f62ea3eeec4cb6df65cc1b5578"
+      },
+      "_TtlRenewalController.restore_after_failed_delete_async": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "f07b96e2a96ac5cd06d9518f7ee3b6e40d71849dbb6f36daa56cb78966c3bd60"
+      },
+      "_TtlRenewalController.restore_after_failed_delete_nowait": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "cf53cf0b52333eeb6c07aa19da1498f4aa0f77784701f85d142824008c986e0d"
+      },
+      "_TtlRenewalController.report_warm_claim_not_found_async": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "22cb5c0ea196c72f2ed7eba96b890bda19b01c22a6cebe70ed27adfdc1a8c56a"
+      },
+      "_TtlRenewalController._apply_dead_loop_teardown": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "8b79fd5a947552a9ca75c695f9ed359e283ca815e4b8b40e2e0b32ba5dcfbe9b"
+      },
+      "_TtlRenewalController.remove_for_teardown_async": {
+        "models": [
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "269a47d993803a95717bf833a2ed4b39b3dfd0aa95aba391625bed9c3c050c0d"
+      }
+    },
+    "clients/python/src/ate_env_rl/config.py": {
+      "WARM_POOL_RUN_ID": {
+        "models": [
+          "warm_pool_drain.dfy",
+          "warm_pool_ttl.dfy"
+        ],
+        "sha256": "25baa75089501bde7467f56d791b0c65e81acd49b1dfdcf402f4f64eaeaf56e3"
+      }
+    }
+  }
+}
