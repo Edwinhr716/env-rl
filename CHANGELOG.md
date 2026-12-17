@@ -20,6 +20,15 @@ user needs to know across them.
   `mirror` modes while preserving order, writes `OUT_JSON` atomically in all
   modes, and checkpoints `OUT_JSON` every `CHECKPOINT_INTERVAL` resolved images
   and on `INT`/`TERM` in `mirror` and `proxy` modes (#260, issue #227).
+- `integrations/openhands/hack/setup.sh`: single-command OpenHands setup helper
+  that builds and pushes `integrations/openhands/layer` (with `--layer-repo`,
+  defaulting to `linux/amd64,linux/arm64` and supporting single-arch
+  `--platform linux/amd64` or `linux/arm64`) or reuses an existing digest-pinned
+  image (`--layer-image`), reads the session key from `OH_SESSION_KEY` or
+  `--session-key-file`, and registers (or prints with `--print-manifest`) the
+  `oh-agent-server` base `ActorTemplate` via `ate-env manifest template` and
+  `kubectl-ate`. Decision D-5 (no published layer image) is unchanged
+  (`docs/plans/openhands/acceptance-criteria.md`, OH-32 to OH-36; Ref #230).
 - `clients/python`: fleet liveness checks, identity tracking, and lost-sandbox
   detection (`SandboxHandle.is_alive`, `SandboxHandle.is_alive_async`,
   `RuntimeGuestHook.is_alive` / `is_alive_async`,
