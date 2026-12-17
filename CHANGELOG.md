@@ -621,6 +621,25 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- `integrations/uni-agent` (breaking for callers catching `SandboxStartError`
+  after `start`): `AteEnvSandbox.is_alive()` calls `Env.is_alive(timeout=10.0)`
+  instead of reading actor status alone. It detects a dead guest behind a
+  `RUNNING` actor and a replaced or restarted sandbox without waking a
+  suspended environment. On `Unimplemented`, it falls back to reading status
+  with the same 10 s deadline. `AteEnvSandbox.start()` probes once with a 10 s
+  deadline after readiness succeeds and after releasing the startup slot,
+  outside `start_wait_s`, so `SANDBOX_STARTUP_TIMEOUT` must cover `start_wait_s`
+  plus 10 s. On post-start `exec`, `AteEnvShell.run`, `read_file`,
+  `write_file`, `upload_file`, and `download_file`, `SandboxUnavailableError`
+  (after retries) and a lost-process `CommandStartError` on an output stream
+  probe once with `lost_sandbox_error` and raise `SandboxLostError` when the
+  sandbox is lost. Transient and permanent probe errors keep the first error
+  unchanged. A crashed environment (`ate-env-start-failure: crashed`) after
+  `start` raises `SandboxLostError(reason="crashed")` with `crash_reason` from
+  one probe instead of `SandboxStartError`. `start()` keeps `SandboxStartError`
+  and sends no lost-sandbox probe. To upgrade, update callers that catch
+  `SandboxStartError` for a crash after `start` to catch `SandboxLostError`
+  (`docs/plans/uni-agent/acceptance-criteria.md`, `UA-7` to `UA-11`, Ref #140).
 - Built against Agent Substrate `v1.1.0` (`16a64bfc`, released 2026-12-15), from
   `v1.0.0` (`b34fbee7`), and updated `make check-substrate-head` to track
   `release-1.1` by default (`ARGS=main` checks upstream `main`). Upgrading also
