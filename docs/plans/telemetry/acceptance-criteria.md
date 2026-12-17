@@ -496,8 +496,8 @@ Conventions:
 - Command: `make ci-dafny` (the `.#dafny` devShell runs `hack/verify/dafny.py`).
 - Expected: `telemetry.dfy` 14 verified, 0 errors; `warm_pool.dfy` 16 verified, 3 errors;
   `warm_pool_generations.dfy` 32 verified, 3 errors; `warm_pool_drain.dfy` 65 verified, 10 errors;
-  the failing lemmas are the ones the README's table lists; the script prints
-  `All 4 Dafny models match docs/plans/telemetry/verify/README.md.`
+  `output_resume.dfy` 76 verified, 0 errors; the failing lemmas are the ones the README's table
+  lists; the script prints `All 5 Dafny models match docs/plans/telemetry/verify/README.md.`
 - Status: pass. CI's `Dafny models` job runs the check with the pinned nixpkgs' Dafny 4.11.0.
   Changing a README count, making a listed lemma verify, or adding an unlisted `.dfy` file each
   fails it (checked locally on copies of the directory).
@@ -509,7 +509,7 @@ Conventions:
   declarations are read with `go/parser` (`hack/verify/godecls`).
 - Command: `make verify-dafny-drift` (`hack/verify/test_dafny_drift.py`, then
   `hack/verify/dafny_drift.py`).
-- Expected: `Checked 29 modelled symbols in modelled-code.json.`
+- Expected: `Checked 51 modelled symbols in modelled-code.json.`
 - Status: pass. The Go CI job runs it. Tests: `test_changed_symbol_fails_and_names_its_models`,
   `test_removed_symbol_fails_also_with_update`, `test_missing_file_fails`,
   `test_model_with_no_entry_fails`, `test_comments_docstring_and_blank_lines_keep_it`,
