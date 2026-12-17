@@ -799,7 +799,10 @@ and set `label_environments=True`:
     or surviving environments, `2` on invalid arguments, unsupported server, or
     RPC errors, `130` on `SIGINT`, and `143` on `SIGTERM` (on `SIGINT` or
     `SIGTERM`, some deletes may have completed without a report; run
-    `ate-env-fleet verify` to check remaining environments).
+    `ate-env-fleet verify` to check remaining environments). Simultaneous
+    signals within `1` s coalesce cleanly; post-signal async cleanup is bounded
+    to `5` s, and a follow-up `SIGINT` or `SIGTERM` at least `1` s later aborts
+    hung cleanup right away (`SIGTERM` takes precedence over `SIGINT`).
   - Exit `0` from `reap` only means every listed environment was deleted and
     does not guarantee the run is clean under informer eventual consistency.
     Run `verify --settle-s 5` and re-reap on exit `1`:
