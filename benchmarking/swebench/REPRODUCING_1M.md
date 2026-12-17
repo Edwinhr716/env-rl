@@ -7,9 +7,9 @@ This guide shows how to set up, run, verify, and tear down the multi-turn reinfo
 
 ---
 
-## Software versions and fork dependencies
+## Software versions and dependencies
 
-This guide uses `gke-labs/env-rl` together with a pinned commit of [`gke-labs/substrate-rl`](https://github.com/gke-labs/substrate-rl) (an RL-focused fork of Agent Substrate). `env-rl`'s `go.mod` pins upstream `go.ate.dev/substrate v1.0.0`, and this pair of commits is tested together end to end:
+This guide uses `gke-labs/env-rl` together with a pinned commit of [`gke-labs/substrate-rl`](https://github.com/gke-labs/substrate-rl) (the RL frontier dev stream of Agent Substrate). `env-rl`'s `go.mod` pins upstream `go.ate.dev/substrate v1.0.0`, and this pair of commits is tested together end to end:
 
 | Repository | Tested commit | What it provides for this benchmark |
 | :--- | :--- | :--- |
@@ -18,7 +18,7 @@ This guide uses `gke-labs/env-rl` together with a pinned commit of [`gke-labs/su
 
 The full 1M-scale run relies on these components carried in `gke-labs/substrate-rl` at `4093d80e`:
 
-- **Bundled Riptide image provider plugin** (`_fork/extern/image-provider-plugin-riptide/`): streams container image layers on demand through GKE's `gcfsd-v2` and `containerd-gcfs-grpc`.
+- **Bundled image provider plugin for GKE Image Streaming** (`_fork/extern/image-provider-plugin-riptide/`): streams container image layers on demand through GKE's `gcfsd-v2` and `containerd-gcfs-grpc`.
 - **Worker overcommit via `ActorTemplate` `resources.requests`** (`substrate-rl#23`): books active resource requests during scheduling while enforcing higher burst `limits`.
 - **Scope-level authz cache and worker cache indices** (`substrate-rl#22`): caches authorization checks per atespace with `--authz-cache-ttl=5m`.
 - **`ActorTemplateReconciler` leader election** (`substrate-rl#36`): runs template reconciliation on a single elected `ate-api-server` replica instead of every replica scanning 36,000+ derived templates.
@@ -54,9 +54,9 @@ swebench-loader (16 Jobs, -width 66000 each = 1,056,000 max concurrent)
 
 Read these notes before provisioning a cluster:
 
-- **Use GKE Container-Optimized OS (`COS_CONTAINERD`) nodes.** The bundled Riptide plugin invokes `/home/kubernetes/bin/gcfsd-v2` and `/home/kubernetes/bin/containerd-gcfs-grpc`, which GKE preinstalls on `COS_CONTAINERD` nodes.
+- **Use GKE Container-Optimized OS (`COS_CONTAINERD`) nodes.** The bundled GKE Image Streaming plugin invokes `/home/kubernetes/bin/gcfsd-v2` and `/home/kubernetes/bin/containerd-gcfs-grpc`, which GKE preinstalls on `COS_CONTAINERD` nodes.
 - **Mirror your 36,000+ images into a same-region Artifact Registry first.** Pulling ~55 TB across the public internet hits upstream rate limits and adds cross-region latency.
-- **Turn off Riptide disk layer caching (`ENABLE_GCFS_LAYER_CACHING=false`).** With 36,000+ unique images, storing full uncompressed layers on node disks fills disks and slows cold starts. Stream directly from same-region Artifact Registry instead.
+- **Turn off GKE Image Streaming disk layer caching (`ENABLE_GCFS_LAYER_CACHING=false`).** With 36,000+ unique images, storing full uncompressed layers on node disks fills disks and slows cold starts. Stream directly from same-region Artifact Registry instead.
 - **Enable the `ImageProviderPlugin` preview gate.** Pass `--preview=ImageProviderPlugin` to `ate-setup`. Without it, `atelet` ignores `/run/ate/image-provider.sock` and pulls full images to disk.
 - **Mount `tmpfs` at `/var/lib/ate/snapshots` and set `--snapshot-upload-delay=30m` on `atelet`.** Multi-turn RL suspends and resumes on the same node between steps. Keeping checkpoints in `tmpfs` keeps resumes fast and avoids object-storage upload storms during active turns.
 - **Always pass `-park-each` with `-mode steps -park suspend-async`.** Without `-park-each`, `swebench-loader` tries to keep all ~2.19M sandboxes awake at once and runs out of worker capacity on Step 1.
@@ -71,8 +71,8 @@ Install these tools on your workstation and ensure `${HOME}/go/bin` is on your `
 | :--- | :--- | :--- |
 | `gcloud` | latest | Create the GKE cluster, node pools, Artifact Registry, and Cloud Storage bucket |
 | `kubectl` | 1.31+ | Apply manifests, check DaemonSets, and query PostgreSQL |
-| `kustomize` | 5.x | Render bundled Riptide manifests |
-| `ko` | 0.17+ | Build and push Substrate, Riptide, `ate-env-api`, and `swebench-loader` images |
+| `kustomize` | 5.x | Render the bundled GKE Image Streaming plugin manifests |
+| `ko` | 0.17+ | Build and push Substrate, the GKE Image Streaming plugin, `ate-env-api`, and `swebench-loader` images |
 | `go` | 1.27+ | Run `ate-setup`, `ate-env`, `kubectl-ate`, and `swebench-loader` |
 | `python3` | **3.11+** | Patch manifests, split shards, and run the verifier (3.11+ is required for `datetime.fromisoformat` on Go nanosecond timestamps) |
 
@@ -241,11 +241,11 @@ gcloud container node-pools create rl-workers \
 
 ## Step 2: Prepare worker nodes
 
-Every worker node needs three host-level settings before `atelet` and Riptide start:
+Every worker node needs three host-level settings before `atelet` and the GKE Image Streaming plugin start:
 
 1. **Larger Linux kernel tables:** Raise ARP neighbor table limits (`gc_thresh1..3`) and `fs.inotify.max_user_instances` so each node can run hundreds of active gVisor sandboxes.
 2. **`tmpfs` for local checkpoints:** Mount a memory-backed `tmpfs` (`size=55%`) at `/var/lib/ate/snapshots` so local suspend and resume stay in memory without touching disk.
-3. **Local NVMe SSD bind-mount for Riptide:** Bind-mount `/mnt/stateful_partition/kube-ephemeral-ssd/ate-riptide-gcfs` onto `/var/lib/ate/image-plugin-cache/riptide-gcfs`. The script fails loudly if the local SSD mount is missing so Riptide never falls back silently to the boot disk.
+3. **Local NVMe SSD bind-mount for GKE Image Streaming:** Bind-mount `/mnt/stateful_partition/kube-ephemeral-ssd/ate-riptide-gcfs` onto `/var/lib/ate/image-plugin-cache/riptide-gcfs`. The script fails loudly if the local SSD mount is missing so GKE Image Streaming never falls back silently to the boot disk.
 
 Create the `ate-system` namespace, apply `rl-worker-node-prep`, and wait for every worker node to finish before installing Substrate:
 
@@ -298,7 +298,7 @@ spec:
               mount -t tmpfs -o size=55%,mode=0755 tmpfs /var/lib/ate/snapshots
             fi
 
-            # 3. Require local NVMe SSD and bind-mount it for Riptide state
+            # 3. Require local NVMe SSD and bind-mount it for GKE Image Streaming state
             if [ ! -d /mnt/stateful_partition/kube-ephemeral-ssd ]; then
               echo "ERROR: /mnt/stateful_partition/kube-ephemeral-ssd is missing (check -lssd machine type and --ephemeral-storage-local-ssd)" >&2
               exit 1
@@ -320,7 +320,7 @@ kubectl -n ate-system rollout status ds/rl-worker-node-prep --timeout=300s
 
 ---
 
-## Step 3: Install Agent Substrate (`substrate-rl`) and Riptide
+## Step 3: Install Agent Substrate (`substrate-rl`) and GKE Image Streaming
 
 ### 3.1 Install the control plane and `atelet`
 
@@ -328,7 +328,7 @@ From the `substrate-rl` checkout (`4093d80e`), run `ate-setup`:
 
 - `--cluster-size=size10` applies the large PostgreSQL config (`80 vCPU` request, `140 GiB` RAM on `c3-standard-88`, `max_wal_size=16GB`, `autovacuum_max_workers=6`, `random_page_cost=1.1`), pins `ATE_API_POSTGRES_POOL_MAX_CONNS=64`, and raises `podcertificate-controller` rate limits. On a 4-node smoke-test cluster with a `c3-standard-44` Postgres node, pass `--cluster-size=size0` instead.
 - `--cordon-system-infra-components` schedules control-plane pods onto `ate-control-plane` (`ate.dev/workloadType=ate-system-infra`) and PostgreSQL onto `ate-postgres` (`ate.dev/workloadType=ate-postgres`).
-- `--preview=ImageProviderPlugin` tells `atelet` to prepare images via `/run/ate/image-provider.sock` whenever Riptide is running.
+- `--preview=ImageProviderPlugin` tells `atelet` to prepare images via `/run/ate/image-provider.sock` whenever the GKE Image Streaming plugin is running.
 - `--sandbox-classes=gvisor` skips microVM guest asset staging (`gs://<bucket>-assets`) on this gVisor-only cluster.
 - `--gcp-project-id`, `--snapshot-location`, and `--snapshot-transfer-gsa-name` wire GCS snapshot storage and credential exchange (all three are required by `ate-setup` on GKE).
 - `--ingress-allowed-spiffe-ids` puts `ate-env-api` on `atenet-router`'s mTLS allow-list.
@@ -455,7 +455,7 @@ kubectl -n ate-system rollout status deploy/atenet-router --timeout=180s
 kubectl -n ate-system rollout status ds/atelet --timeout=300s
 ```
 
-### 3.3 Deploy the bundled Riptide image provider plugin
+### 3.3 Deploy the bundled image provider plugin for GKE Image Streaming
 
 Each `image-provider-riptide` pod runs two containers:
 
@@ -673,7 +673,7 @@ Every image reference must be pinned by digest (`repo/name@sha256:...`). Tag-onl
 
 ### 5.2 Generate the placement plan
 
-Export your placement domains through a temporary port-forward to `ate-env-api` (with the `servicedns` CA bundle and bearer token from Step 4.1) and build `/tmp/image-placement.json`. **Omit `-node-cache-bytes`** for Riptide streaming runs: `-node-cache-bytes` caps unpacked disk budget per node and silently leaves most images in `unplaced` (where they receive no domain selector at runtime) when the dataset totals ~55 TB.
+Export your placement domains through a temporary port-forward to `ate-env-api` (with the `servicedns` CA bundle and bearer token from Step 4.1) and build `/tmp/image-placement.json`. **Omit `-node-cache-bytes`** for GKE Image Streaming streaming runs: `-node-cache-bytes` caps unpacked disk budget per node and silently leaves most images in `unplaced` (where they receive no domain selector at runtime) when the dataset totals ~55 TB.
 
 ```bash
 cd "${ENV_RL_DIR}"
@@ -752,7 +752,7 @@ EOF
 
 ## Step 6: Run a 1-shard smoke test
 
-Run a 2-minute smoke test on 100 images (300 tasks across 3 steps) to confirm Riptide image streaming, mTLS routing, `tmpfs` suspend, and warm wake all succeed with zero failures before launching all 16 shards. `RUN_ID` must be a lowercase DNS label of at most 20 characters (`maxRunIDLen` in `swebench-loader`).
+Run a 2-minute smoke test on 100 images (300 tasks across 3 steps) to confirm GKE Image Streaming, mTLS routing, `tmpfs` suspend, and warm wake all succeed with zero failures before launching all 16 shards. `RUN_ID` must be a lowercase DNS label of at most 20 characters (`maxRunIDLen` in `swebench-loader`).
 
 ```bash
 head -n 100 /tmp/shards/shard-01.jsonl > /tmp/smoke-100.jsonl
@@ -772,7 +772,7 @@ LOADER_TOLERATION_KEY=ate.dev/workloadType \
     -trajectory workload-rl-think -set THINK=5s
 ```
 
-Confirm the output ends with `"failed":0` and `loader exit code 0`, and check one `image-provider-riptide` pod's `image-provider-riptide` container logs to verify Riptide prepared the images:
+Confirm the output ends with `"failed":0` and `loader exit code 0`, and check one `image-provider-riptide` pod's `image-provider-riptide` container logs to verify that GKE Image Streaming prepared the images:
 
 ```bash
 RPOD="$(kubectl -n ate-system get pods -l app=ate-image-provider -o jsonpath='{.items[0].metadata.name}')"
@@ -1045,7 +1045,7 @@ gcloud compute disks list \
 | Symptom | Likely cause | Fix |
 | :--- | :--- | :--- |
 | `rl-worker-node-prep` crashes with `kube-ephemeral-ssd is missing` | Worker nodes do not have local NVMe SSD attached | Use an `-lssd` machine type (`c3-standard-22-lssd`) with `--ephemeral-storage-local-ssd=count=1`. |
-| Cold starts are slow or worker boot disks fill up | Riptide preview gate is off or disk layer caching is on | Confirm `atelet` has `--preview=ImageProviderPlugin`, `image-provider-riptide` is Ready on every worker node, and `ENABLE_GCFS_LAYER_CACHING=false` is set on container `riptide-provider`. |
+| Cold starts are slow or worker boot disks fill up | GKE Image Streaming preview gate is off or disk layer caching is on | Confirm `atelet` has `--preview=ImageProviderPlugin`, `image-provider-riptide` is Ready on every worker node, and `ENABLE_GCFS_LAYER_CACHING=false` is set on container `riptide-provider`. |
 | `no worker has room for the actor` during Step 1 | `-park-each` was omitted, so `swebench-loader` tried to keep all ~2.19M sandboxes awake at once | Always pass `-park-each` alongside `-mode steps -park suspend-async`. |
 | One or two `ate-api-server` pods run hot while others stay idle | `ate-env-api` kept old HTTP/2 connections open after `ate-api-server` was resized | Run `kubectl -n ate-env rollout restart deploy/ate-env-api` after `ate-api-server` finishes rolling out. |
 | `CreateContainerConfigError` on loader pods (`secret ... not found`) | `AUTH_TOKEN_SECRET` does not match the secret from `ate-env manifest auth-secret` | Check `kubectl -n ate-env get secrets` (default name is `ate-env-api-token`). |
