@@ -30,8 +30,6 @@ import io
 import itertools
 import json
 import logging
-import math
-import numbers
 import os
 import posixpath
 import re
@@ -62,11 +60,13 @@ from ate_env_rl import (
     ProcessExitedError,
     RpcError,
     SandboxLostError,
+    SandboxProtocolError,
     SandboxStartError,
     SandboxUnavailableError,
     ShellResult,
     TlsPassthroughRule,
 )
+from ate_env_rl.client import _grpc_timeout
 from ate_env_rl.errors import START_FAILURE_CRASHED
 from ate_env_rl.runtime.substrate_env_client import (
     guest_infra_error,
@@ -723,6 +723,13 @@ class AteEnvEnvironment(BaseEnvironment):
         """HB-55: probe once after readiness so Env records uid and guest boot ID."""
         try:
             await env.probe(timeout=_LIVENESS_PROBE_TIMEOUT)
+        except RpcError as exc:
+            if exc.code == grpc.StatusCode.UNIMPLEMENTED:
+                self.logger.warning(
+                    "identity probe after readiness is unsupported by server: %s", exc
+                )
+                return
+            self.logger.debug("identity probe failed after readiness: %s", exc)
         except Exception as exc:  # noqa: BLE001 - best-effort identity capture (HB-55)
             self.logger.debug("identity probe failed after readiness: %s", exc)
 
@@ -894,25 +901,39 @@ class AteEnvEnvironment(BaseEnvironment):
     ) -> SandboxLostError | None:
         """Probe once without waking and return why the sandbox is lost, or None (HB-56).
 
-        Returns what ``lost_sandbox_error`` (AE-33) returns for the environment:
-        a ``SandboxLostError`` with ``reason`` and ``crash_reason`` when the
-        sandbox is crashed, deleted, unreachable, replaced, or restarted, and
-        ``None`` when it is alive (including suspended while started, without
-        waking it) or when the probe fails transiently. Returns ``None`` with no
-        call before ``start`` and after ``stop``. Raises ``SandboxProtocolError``
-        when the server answers ``UNIMPLEMENTED``, and propagates task
-        cancellation and invalid ``timeout`` values.
+        Validates ``timeout`` (seconds, ``timedelta``, or ``None``) with
+        ``_grpc_timeout`` first, so invalid values raise ``TypeError`` or
+        ``ValueError`` before ``start`` and after ``stop``. A ``timeout`` of
+        ``0`` sends a zero gRPC deadline, which expires with
+        ``DEADLINE_EXCEEDED`` and returns ``None``.
+
+        With a valid ``timeout``, returns ``None`` with no call before ``start``
+        and after ``stop``. Otherwise returns what ``lost_sandbox_error``
+        (AE-33) returns: a ``SandboxLostError`` with ``reason`` and
+        ``crash_reason`` when the sandbox is crashed, deleted, unreachable,
+        replaced, or restarted, and ``None`` when it is alive (including
+        suspended while started, without waking it) or when the probe fails
+        transiently. Raises ``SandboxProtocolError`` for ``UNIMPLEMENTED`` and
+        any other permanent client error that ``lost_sandbox_error`` raises
+        (``PermissionDeniedError``, ``FailedPreconditionError``,
+        ``InvalidArgumentError``, ``UNAUTHENTICATED``, or another non-transient
+        error). Propagates ``asyncio.CancelledError`` unchanged.
         """
-        _validate_timeout(timeout)
+        _grpc_timeout(timeout)
         env = self._env
         if env is None:
             return None
         try:
             return await lost_sandbox_error(env, timeout=timeout)
-        except RpcError as exc:
-            if exc.code == grpc.StatusCode.UNIMPLEMENTED:
-                self._raise_mapped(exc)
-            raise
+        except EnvError as exc:
+            mapped = guest_infra_error(exc, self._env_id)
+            if not isinstance(mapped, SandboxProtocolError):
+                mapped = SandboxProtocolError(
+                    str(exc), sandbox_id=self._env_id, status=mapped.status
+                )
+            if mapped is exc:
+                raise
+            raise mapped from exc
 
     async def attach(self) -> None:
         raise RuntimeError(
@@ -1280,22 +1301,6 @@ class AteEnvEnvironment(BaseEnvironment):
                 with contextlib.suppress(Exception):
                     await handle.shell(self._tooled(f"rm -f {shlex.quote(archive)}"))
         extract_dir_from_bytes(data, target_dir)
-
-
-def _validate_timeout(timeout: float | timedelta | None) -> None:
-    """Validate ``timeout`` as ``ate_env_rl.client._grpc_timeout`` does."""
-    if timeout is None:
-        return
-    if isinstance(timeout, timedelta):
-        seconds = timeout.total_seconds()
-    elif isinstance(timeout, numbers.Real) and not isinstance(timeout, bool):
-        seconds = float(timeout)
-    else:
-        raise TypeError(
-            f"timeout takes seconds or a timedelta, not {type(timeout).__name__}"
-        )
-    if math.isnan(seconds) or seconds < 0:
-        raise ValueError(f"timeout must be zero or more seconds, not {timeout!r}")
 
 
 def _skip_scratch_cleanup(exc: BaseException) -> bool:

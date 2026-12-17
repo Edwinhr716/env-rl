@@ -2574,7 +2574,6 @@ def test_hb48_guest_process_start_regex_matches_tracker_go(make_env):
     assert quota_mapped.retryable is False
 
 
-
 # ---------------------------------------------------------------------------
 # Liveness (HB-55, HB-56)
 # ---------------------------------------------------------------------------
@@ -2644,7 +2643,7 @@ async def test_hb55_start_records_identity(fake, make_env):
         fake.state.unavailable_calls = 0
 
 
-async def test_hb55_start_ignores_probe_failure(fake, make_env):
+async def test_hb55_start_ignores_probe_failure(fake, make_env, caplog):
     """HB-55: a failed start probe does not fail start, and the first later probe records identity."""
     for code, msg in (
         (grpc.StatusCode.UNAVAILABLE, "probe unavailable"),
@@ -2656,7 +2655,16 @@ async def test_hb55_start_ignores_probe_failure(fake, make_env):
         calls_before = len(fake.state.probe_calls)
         fake.state.probe_errors = [(code, msg)]
         env = make_env()
-        await env.start(force_build=False)
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            await env.start(force_build=False)
+        probe_warnings = [
+            r for r in caplog.records if r.levelno == logging.WARNING and "identity probe" in r.message
+        ]
+        if code == grpc.StatusCode.UNIMPLEMENTED:
+            assert len(probe_warnings) == 1
+        else:
+            assert probe_warnings == []
         try:
             assert len(fake.state.probe_calls) == calls_before + 1
             assert env.env_id in fake.state.envs
@@ -2820,7 +2828,7 @@ async def test_hb56_lost_none_when_alive_or_suspended(fake, make_env):
 
 
 async def test_hb56_lost_none_on_probe_failure(fake, make_env):
-    """HB-56: transient and other non-Unimplemented probe failures return None."""
+    """HB-56: transient probe failures (AE-33) return None."""
     env = make_env()
     await env.start(force_build=False)
     try:
@@ -2829,8 +2837,6 @@ async def test_hb56_lost_none_on_probe_failure(fake, make_env):
             grpc.StatusCode.DEADLINE_EXCEEDED,
             grpc.StatusCode.INTERNAL,
             grpc.StatusCode.ABORTED,
-            grpc.StatusCode.PERMISSION_DENIED,
-            grpc.StatusCode.INVALID_ARGUMENT,
             grpc.StatusCode.RESOURCE_EXHAUSTED,
         ):
             fake.state.probe_error = (code, f"injected {code.name}")
@@ -2930,5 +2936,45 @@ async def test_hb56_lost_unimplemented_raises(fake, make_env):
     finally:
         fake.state.probe_unimplemented = False
         fake.state.probe_delay = 0.0
+        await env.stop(delete=True)
+
+
+async def test_hb56_lost_permission_denied_raises(fake, make_env):
+    """HB-56: permanent client errors from the probe raise SandboxProtocolError."""
+    env = make_env()
+    await env.start(force_build=False)
+    try:
+        # Even when the sandbox is crashed, a permanent refusal raises instead of returning None.
+        fake.state.envs[env.env_id]["status"] = CRASHED
+        fake.state.envs[env.env_id]["crash_reason"] = "oom killed"
+        for code, msg, cause_type, expected_status in (
+            (grpc.StatusCode.PERMISSION_DENIED, "probe denied", PermissionDeniedError, None),
+            (
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "invalid state",
+                FailedPreconditionError,
+                None,
+            ),
+            (
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "process has exited",
+                ProcessExitedError,
+                None,
+            ),
+            (grpc.StatusCode.INVALID_ARGUMENT, "bad id", InvalidArgumentError, None),
+            (grpc.StatusCode.UNAUTHENTICATED, "bad token", RpcError, "grpc UNAUTHENTICATED"),
+            (grpc.StatusCode.DATA_LOSS, "corrupt state", RpcError, "grpc DATA_LOSS"),
+        ):
+            fake.state.probe_error = (code, msg)
+            with pytest.raises(SandboxProtocolError) as exc_info:
+                await env.lost()
+            err = exc_info.value
+            assert type(err) is SandboxProtocolError
+            assert err.retryable is False
+            assert err.sandbox_id == env.env_id
+            assert err.status == expected_status
+            assert type(err.__cause__) is cause_type
+    finally:
+        fake.state.probe_error = None
         await env.stop(delete=True)
 

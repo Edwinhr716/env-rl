@@ -425,6 +425,15 @@ cold-boots on resume, subsequent commands can still succeed without raising an e
 Call `await env.lost(timeout=10.0)` between steps and before grading to verify that the sandbox is
 still the same live instance:
 
+```python
+from ate_env_rl import SandboxLostError
+
+lost: SandboxLostError | None = await env.lost()
+if lost is not None:
+    # Discard the episode instead of grading; lost.crash_reason is set for "crashed".
+    print(lost.reason, lost.crash_reason)
+```
+
 - `start` runs one best-effort liveness probe right after readiness succeeds (10 s deadline,
   outside `create_timeout_sec`) so the underlying `Env` records the sandbox's `uid` and guest boot
   ID. A failed probe during `start` does not fail `start`. The first later probe on the `Env` (such
@@ -434,11 +443,14 @@ still the same live instance:
   (`"crashed"`, `"deleted"`, `"unreachable"`, `"replaced"`, or `"restarted"`) and `crash_reason`
   (populated for `"crashed"`, empty otherwise) when the sandbox is lost.
 - It returns `None` when the sandbox is alive (including one suspended while started, without
-  waking it), when the probe fails transiently, or before `start` and after `stop` (with no RPC).
-- It raises `SandboxProtocolError` when the server answers `UNIMPLEMENTED` so an older
-  `ate-env-api` cannot silently disable liveness checks. Task cancellation
-  (`asyncio.CancelledError`) and invalid `timeout` values (`ValueError` or `TypeError`) also
-  propagate.
+  waking it), on a transient probe failure (`UNAVAILABLE`, `DEADLINE_EXCEEDED`,
+  `RESOURCE_EXHAUSTED`, `ABORTED`, `INTERNAL`, or a local `TimeoutError`), or before `start` and
+  after `stop` (with no RPC).
+- It raises `SandboxProtocolError` on `UNIMPLEMENTED` and any other permanent client error
+  (`PermissionDeniedError`, `FailedPreconditionError`, `InvalidArgumentError`, `UNAUTHENTICATED`,
+  or another non-transient client error) so liveness checks are never silently disabled. Task
+  cancellation (`asyncio.CancelledError`) and invalid `timeout` values (`ValueError` or
+  `TypeError`) also propagate.
 
 The provider's raised error classes (`SandboxStartError`, `SandboxUnavailableError`,
 `SandboxProtocolError`, `CommandStartError`) and the Harbor 0.26 `override_error_policy` names
