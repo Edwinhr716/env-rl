@@ -1,12 +1,15 @@
 # Plan: preflight pull-permission and disk-headroom checks
 
-Status: proposal, 2026-12-18, checked against `main` at `3fef899f`. The criteria are `AE-34` to
-`AE-39` and `AE-44` (`AE-40` to `AE-43` are the shutdown criteria of #275) in
-[ate-env-api/acceptance-criteria.md](../ate-env-api/acceptance-criteria.md), `PW-53` to `PW-55` in
+Status: implemented except `PW-55`; statuses checked against `main` at `393a73fd` (2026-12-18). The
+background and design sections below keep the #262 proposal written against `3fef899f`. Plan and
+criteria merged in #262: `AE-34` to `AE-39` and `AE-44` (`AE-40` to `AE-43` are the shutdown
+criteria of #275) in [ate-env-api/acceptance-criteria.md](../ate-env-api/acceptance-criteria.md),
+`PW-53` to `PW-55` in
 [preflight-warmer/acceptance-criteria.md](../preflight-warmer/acceptance-criteria.md), and `FL-101`
-to `FL-109` in [acceptance-criteria.md](./acceptance-criteria.md). Decisions `PC-A` to `PC-E` are
-proposals until review. Issue: #230. Part 1 of #230 (the OpenHands setup script, `OH-32` to `OH-36`)
-is met by #259.
+to `FL-109` in [acceptance-criteria.md](./acceptance-criteria.md). #285 meets `AE-34` to `AE-38`,
+`AE-44`, `PW-53`, and `PW-54`. #286 meets `FL-101` to `FL-109`, and #302 meets `AE-39` (the live
+cluster run). `PW-55` stays open (blocked on upstream Substrate). Issue: #230. Part 1 of #230 (the
+OpenHands setup script, `OH-32` to `OH-36`) is met by #259.
 
 ## Goal
 
@@ -599,9 +602,10 @@ configured `labels`/`time_to_live`), followed by `disk` / `disk:*`, then `pull` 
 
 ## Pull requests
 
-| Pull request | Content                                                                                                                                                                                             | Criteria                                               | After                    |
-| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ | ------------------------ |
-| this         | This plan and the `AE`, `PW`, and `FL` criteria                                                                                                                                                     | `AE-34`..`39`, `AE-44`, `PW-53`..`55`, `FL-101`..`109` |                          |
-| 1            | Proto, `CheckImagePull`, `PlacementDomain.node_cache_bytes`, Go/Python clients, CLI, parity files, threat model, stale `CRASHED`-delete comments in `placement.go` (`WarmImage`, `deleteWarmProbe`) | `AE-34` to `AE-39`, `AE-44`, `PW-53`, `PW-54`          | this                     |
-| 2            | Python fleet `preflight_report()` pull and disk checks, async parity, mock driver, `clients/python/README.md`                                                                                       | `FL-101` to `FL-109`                                   | 1                        |
-| 3            | Populate `PlacementDomain.node_cache_bytes` from `Worker.status` with smallest-positive aggregation                                                                                                 | `PW-55`                                                | 1 and upstream Substrate |
+| Pull request | Content                                                                                                                                                                                             | Criteria                                               | After                       |
+| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ | --------------------------- |
+| #262         | This plan and the `AE`, `PW`, and `FL` criteria                                                                                                                                                     | `AE-34`..`39`, `AE-44`, `PW-53`..`55`, `FL-101`..`109` |                             |
+| #285         | Proto, `CheckImagePull`, `PlacementDomain.node_cache_bytes`, Go/Python clients, CLI, parity files, threat model, stale `CRASHED`-delete comments in `placement.go` (`WarmImage`, `deleteWarmProbe`) | `AE-34` to `AE-38`, `AE-44`, `PW-53`, `PW-54`          | #262                        |
+| #286         | Python fleet `preflight_report()` pull and disk checks, async parity, mock driver, `clients/python/README.md`                                                                                       | `FL-101` to `FL-109`                                   | #285                        |
+| #302         | Record the live GKE Workload Identity run of `CheckImagePull`                                                                                                                                       | `AE-39`                                                | #285                        |
+| follow-up    | Populate `PlacementDomain.node_cache_bytes` from `Worker.status` with smallest-positive aggregation                                                                                                 | `PW-55`                                                | #285 and upstream Substrate |
