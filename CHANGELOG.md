@@ -7,6 +7,16 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `clients/python`: export `resolve_auth_token_source` and `AuthTokenSource`
+  from `ate_env_rl` and `ate_env_rl.client` to back `Client` and downstream
+  integrations with one bearer-token and token-file resolution path (thread-safe
+  atomic-replace reload, redacted `repr`/`str`, and `deepcopy` returning `self`),
+  and add `auth_token_file` support to `FleetConfig` (validated and normalized
+  to `str` without disk I/O), `SandboxFleet` / `AsyncSandboxFleet`,
+  `SubstrateBackendDriver` (eager validation when `client` is omitted), and all
+  six sync and async `reap_by_label`, `reap_orphans`, and `verify_by_label`
+  helpers (`docs/plans/caller-auth/acceptance-criteria.md`, CA-52 to CA-55;
+  Ref #226).
 - `ate-env manifest` takes `--wake-no-capacity-grace` and renders
   `ate-env-api`'s `-wake-no-capacity-grace` from it. With it, a guest call to
   an environment that no worker has room for fails after the grace with
