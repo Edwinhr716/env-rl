@@ -136,8 +136,8 @@ the agent-server layer and registers its base template.
 
 ## 3. What the integration depends on
 
-Tunix needs the items below from this repository. Each one belongs to another plan, and this plan
-only points at it.
+Tunix needs the items below from this repository. Most belong to another plan, and this plan only
+points at those.
 
 | Tunix need                                       | Why                                                                                | Owner                                                                                                                                            |
 | ------------------------------------------------ | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
