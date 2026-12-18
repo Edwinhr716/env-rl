@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import copy
 import dataclasses
 import os
@@ -947,7 +948,7 @@ async def test_ca52_resolve_auth_token_source_precedence_and_reload(tmp_path, mo
         await client.close()
 
 
-def test_ca52_auth_token_source_concurrent_reload(tmp_path):
+def test_ca52_auth_token_source_concurrent_reload(tmp_path, monkeypatch):
     """CA-52: File-backed AuthTokenSource reloads safely across concurrent threads."""
     tok_file = tmp_path / "rot-token"
     tok_file.write_text("tok-000\n", encoding="utf-8")
@@ -1013,6 +1014,87 @@ def test_ca52_auth_token_source_concurrent_reload(tmp_path):
     assert len(fail_errors) == 4
     _replace_file_atomic(tok_file, "recovered-tok\n")
     assert src() == "recovered-tok"
+
+    # Deterministic serialization check: hold a reloading reader in os.fstat and confirm a
+    # concurrent reader waits for the reload and reuses the cached value (one open).
+    _replace_file_atomic(tok_file, "serialized-tok\n")
+    expected_st = os.stat(tok_file)
+    real_open = builtins.open
+    real_fstat = os.fstat
+    target_path = str(tok_file)
+    probe_lock = threading.Lock()
+    open_count = 0
+    held_once = False
+    in_fstat = threading.Event()
+    release_fstat = threading.Event()
+    second_started = threading.Event()
+    second_returned = threading.Event()
+    serialized_results: list[str | None] = [None, None]
+    serialized_errors: list[BaseException | None] = [None, None]
+
+    def _counting_open(file, *args, **kwargs):
+        nonlocal open_count
+        if file == target_path or (
+            isinstance(file, os.PathLike) and os.fspath(file) == target_path
+        ):
+            with probe_lock:
+                open_count += 1
+        return real_open(file, *args, **kwargs)
+
+    def _blocking_fstat(fd):
+        nonlocal held_once
+        st = real_fstat(fd)
+        should_hold = False
+        if st.st_dev == expected_st.st_dev and st.st_ino == expected_st.st_ino:
+            with probe_lock:
+                if not held_once:
+                    held_once = True
+                    should_hold = True
+        if should_hold:
+            in_fstat.set()
+            if not release_fstat.wait(timeout=5.0):
+                raise AssertionError("timed out waiting to release os.fstat")
+        return st
+
+    def _first_reader() -> None:
+        try:
+            serialized_results[0] = src()
+        except BaseException as exc:
+            serialized_errors[0] = exc
+
+    def _second_reader() -> None:
+        second_started.set()
+        try:
+            serialized_results[1] = src()
+        except BaseException as exc:
+            serialized_errors[1] = exc
+        finally:
+            second_returned.set()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(builtins, "open", _counting_open)
+        mp.setattr(os, "fstat", _blocking_fstat)
+        t1 = threading.Thread(target=_first_reader)
+        t2 = threading.Thread(target=_second_reader)
+        t1.start()
+        try:
+            assert in_fstat.wait(timeout=5.0), "first reader did not reach os.fstat"
+            t2.start()
+            assert second_started.wait(timeout=5.0)
+            assert not second_returned.wait(timeout=0.05), (
+                "second reader returned before first reader left os.fstat"
+            )
+        finally:
+            release_fstat.set()
+            t1.join(timeout=5.0)
+            if t2.ident is not None:
+                t2.join(timeout=5.0)
+
+    assert not t1.is_alive()
+    assert not t2.is_alive()
+    assert serialized_errors == [None, None], serialized_errors
+    assert serialized_results == ["serialized-tok", "serialized-tok"]
+    assert open_count == 1
 
 
 def test_ca52_auth_token_source_redacts_and_deepcopy(tmp_path):
@@ -1091,9 +1173,12 @@ def test_ca52_resolve_auth_token_source_errors(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match=r"^ate_env_rl: auth_token_file "):
             resolve_auth_token_source(auth_token_file=empty)
 
-    # Missing, non-UTF-8, empty, control, and non-ASCII files keep exact cli.py prefixes.
+    # Missing, NUL-byte, non-UTF-8, empty, control, and non-ASCII files keep exact cli.py prefixes.
     with pytest.raises(ValueError, match=r"^ate_env_rl: reading auth_token_file "):
         resolve_auth_token_source(auth_token_file=tmp_path / "missing")
+
+    with pytest.raises(ValueError, match=r"^ate_env_rl: reading auth_token_file "):
+        resolve_auth_token_source(auth_token_file="bad\x00path")
 
     bad_utf8 = tmp_path / "bad_utf8"
     bad_utf8.write_bytes(b"\xff\xfe")

@@ -304,7 +304,7 @@ class _TokenFile:
         with self._lock:
             try:
                 st = os.stat(self._path)
-            except OSError as e:
+            except (OSError, ValueError) as e:
                 self._cached = None
                 self._stat = None
                 raise ValueError(f"ate_env_rl: reading {self._source} {self._path}: {e}") from e
@@ -315,7 +315,7 @@ class _TokenFile:
                 with open(self._path, encoding="utf-8") as f:
                     open_key = self._key(os.fstat(f.fileno()))
                     token = f.read().strip()
-            except (OSError, UnicodeDecodeError) as e:
+            except (OSError, ValueError) as e:
                 self._cached = None
                 self._stat = None
                 raise ValueError(f"ate_env_rl: reading {self._source} {self._path}: {e}") from e

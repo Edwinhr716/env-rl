@@ -95,49 +95,50 @@ def test_ca53_fleet_config_auth_token_file_validation_and_round_trip(monkeypatch
     def _forbid_io(*args, **kwargs):
         raise AssertionError("FleetConfig must not perform filesystem I/O at construction")
 
-    monkeypatch.setattr(os, "stat", _forbid_io)
-    monkeypatch.setattr(builtins, "open", _forbid_io)
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "stat", _forbid_io)
+        mp.setattr(builtins, "open", _forbid_io)
 
-    for raw in (
-        "/nonexistent/token/path",
-        Path("/nonexistent/token/path"),
-        _StrPathLike("/nonexistent/token/path"),
-        _PathEnum.TOK,
-        _FalsyStr("/nonexistent/token/path"),
-        _StrPathLike(_PathEnum.TOK),
-    ):
-        cfg = FleetConfig(auth_token_file=raw)
-        assert cfg.auth_token_file == "/nonexistent/token/path"
-        assert type(cfg.auth_token_file) is str
-        dumped = cfg.to_dict()
-        assert dumped["auth_token_file"] == "/nonexistent/token/path"
-        assert type(dumped["auth_token_file"]) is str
-        round_tripped = FleetConfig.from_dict(dumped)
-        assert round_tripped.auth_token_file == "/nonexistent/token/path"
-        assert round_tripped.auth_token is None
+        for raw in (
+            "/nonexistent/token/path",
+            Path("/nonexistent/token/path"),
+            _StrPathLike("/nonexistent/token/path"),
+            _PathEnum.TOK,
+            _FalsyStr("/nonexistent/token/path"),
+            _StrPathLike(_PathEnum.TOK),
+        ):
+            cfg = FleetConfig(auth_token_file=raw)
+            assert cfg.auth_token_file == "/nonexistent/token/path"
+            assert type(cfg.auth_token_file) is str
+            dumped = cfg.to_dict()
+            assert dumped["auth_token_file"] == "/nonexistent/token/path"
+            assert type(dumped["auth_token_file"]) is str
+            round_tripped = FleetConfig.from_dict(dumped)
+            assert round_tripped.auth_token_file == "/nonexistent/token/path"
+            assert round_tripped.auth_token is None
 
-    # Conflict with auth_token (including empty strings, SecretStr(""), and bad auth_token_file).
-    for tok, file_arg in (
-        ("s3cr3t", "/tmp/token"),
-        ("", "/tmp/token"),
-        (SecretStr("s3cr3t"), "/tmp/token"),
-        (SecretStr(""), "/tmp/token"),
-        ("s3cr3t", ""),
-        ("s3cr3t", 123),
-    ):
-        with pytest.raises(ValidationError, match="auth_token.*auth_token_file"):
-            FleetConfig(auth_token=tok, auth_token_file=file_arg)  # type: ignore[arg-type]
+        # Conflict with auth_token (including empty strings, SecretStr(""), and bad auth_token_file).
+        for tok, file_arg in (
+            ("s3cr3t", "/tmp/token"),
+            ("", "/tmp/token"),
+            (SecretStr("s3cr3t"), "/tmp/token"),
+            (SecretStr(""), "/tmp/token"),
+            ("s3cr3t", ""),
+            ("s3cr3t", 123),
+        ):
+            with pytest.raises(ValidationError, match="auth_token.*auth_token_file"):
+                FleetConfig(auth_token=tok, auth_token_file=file_arg)  # type: ignore[arg-type]
 
-    # Invalid types and empty path.
-    for bad in (
-        b"/tmp/token",
-        bytearray(b"/tmp/token"),
-        123,
-        _BytesPathLike(),
-        _IntPathLike(),
-        _RaisingPathLike(),
-        "",
-        _StrPathLike(""),
-    ):
-        with pytest.raises(ValidationError, match="auth_token_file"):
-            FleetConfig(auth_token_file=bad)  # type: ignore[arg-type]
+        # Invalid types and empty path.
+        for bad in (
+            b"/tmp/token",
+            bytearray(b"/tmp/token"),
+            123,
+            _BytesPathLike(),
+            _IntPathLike(),
+            _RaisingPathLike(),
+            "",
+            _StrPathLike(""),
+        ):
+            with pytest.raises(ValidationError, match="auth_token_file"):
+                FleetConfig(auth_token_file=bad)  # type: ignore[arg-type]
