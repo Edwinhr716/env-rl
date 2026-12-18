@@ -333,6 +333,16 @@ _GUEST_ERR_CASES: tuple[_ErrCase, ...] = (
         lambda: NotFoundError('file "/tmp/environment/x" not found (extra)'),
         is_env_not_found=True,
     ),
+    _ErrCase(
+        "nf_file_compound_actor",
+        lambda: NotFoundError('file "/tmp/a" not found; actor "sb-1" not found'),
+        is_env_not_found=True,
+    ),
+    _ErrCase(
+        "nf_prefixed_actor_file",
+        lambda: NotFoundError('actor "sb-1": file "/tmp/x" not found'),
+        is_env_not_found=True,
+    ),
     _ErrCase("nf_file_plain", lambda: NotFoundError('file "/tmp/missing.txt" not found')),
     _ErrCase("nf_generic", lambda: NotFoundError("process not found")),
     _ErrCase("runtime_err", lambda: RuntimeError("unexpected")),
@@ -361,6 +371,8 @@ _GUEST_ERR_CATEGORIES: tuple[tuple[str, ...], ...] = (
         "nf_actor_mixed",
         "nf_file_trailing_nl",
         "nf_file_trailing_suffix",
+        "nf_file_compound_actor",
+        "nf_prefixed_actor_file",
     ),
     (
         "nf_file_actor",
@@ -619,26 +631,29 @@ def _internal_probe_outcome_strategy(
         uid=st.sampled_from(("u1", "")),
         guest_boot_id=st.just(""),
     )
-    result_part = st.one_of(
-        _probe_result_strategy(),
-        _reachable_probe_strategy(),
-        _crashed_collision_probe_strategy(),
-        crashed_with_reason,
-    ).map(lambda r: ("result", r))
-    err_part = st.sampled_from(_INTERNAL_PROBE_ERR_TAGS).map(lambda tag: ("err", tag))
+    result_part = st.tuples(
+        st.just("result"),
+        st.one_of(
+            _probe_result_strategy(),
+            _reachable_probe_strategy(),
+            _crashed_collision_probe_strategy(),
+            crashed_with_reason,
+        ),
+    )
+    err_part = st.tuples(st.just("err"), st.sampled_from(_INTERNAL_PROBE_ERR_TAGS))
     unimpl_part = st.just(("err", "unimpl"))
     if bias_suspended:
         parts: list[st.SearchStrategy[tuple[str, Any]]] = [
-            _suspended_probe_strategy().map(lambda r: ("result", r)),
-            _suspended_probe_strategy().map(lambda r: ("result", r)),
-            _reachable_probe_strategy().map(lambda r: ("result", r)),
+            st.tuples(st.just("result"), _suspended_probe_strategy()),
+            st.tuples(st.just("result"), _suspended_probe_strategy()),
+            st.tuples(st.just("result"), _reachable_probe_strategy()),
             result_part,
             err_part,
             unimpl_part,
         ]
         if include_latched_running:
-            parts.append(_latched_running_probe_strategy().map(lambda r: ("result", r)))
-            parts.append(_latched_running_probe_strategy().map(lambda r: ("result", r)))
+            parts.append(st.tuples(st.just("result"), _latched_running_probe_strategy()))
+            parts.append(st.tuples(st.just("result"), _latched_running_probe_strategy()))
         return st.one_of(*parts)
     return st.one_of(result_part, result_part, err_part, unimpl_part)
 
@@ -743,6 +758,7 @@ class _FakeProcess:
         stream_error: BaseException | None = None,
     ) -> None:
         self.id = "proc-1"
+        self.env = env
         self._env = env
         self._stub = self
         self._exit_code = exit_code
@@ -957,18 +973,15 @@ class _HandleModel:
     rt_guest_reached: bool = False
     probe_unimplemented: bool = False
     sandbox_lost: bool = False
-    ever_lost: bool = False
     closed: bool = False
     releasing: bool = False
     released: bool = False
-    owned: bool = True
 
     def has_guest_reached(self) -> bool:
         return self.rt_guest_reached or self.env_guest_reached
 
     def mark_lost(self) -> None:
         self.sandbox_lost = True
-        self.ever_lost = True
 
 
 def _model_record_identity(m: _HandleModel, res: ProbeResult) -> tuple[bool, bool]:
@@ -1261,20 +1274,20 @@ def _err_triggers_probe(op: str, case: _ErrCase) -> bool:
 def _exec_outcome_strategy() -> st.SearchStrategy[tuple[str, Any]]:
     return st.one_of(
         st.just(("ok", (0, False))),
-        st.sampled_from((1, 2, 127)).map(lambda code: ("nonzero", (code, False))),
+        st.tuples(st.just("nonzero"), st.tuples(st.sampled_from((1, 2, 127)), st.just(False))),
         st.just(("timeout", (137, True))),
         st.just(("local_timeout", False)),
         st.just(("local_timeout", True)),
-        _guest_err_tag_strategy().map(lambda tag: ("err", tag)),
-        _guest_err_tag_strategy().map(lambda tag: ("err", tag)),
+        st.tuples(st.just("err"), _guest_err_tag_strategy()),
+        st.tuples(st.just("err"), _guest_err_tag_strategy()),
     )
 
 
 def _file_outcome_strategy() -> st.SearchStrategy[tuple[str, Any]]:
     return st.one_of(
         st.just(("ok", None)),
-        _guest_err_tag_strategy().map(lambda tag: ("err", tag)),
-        _guest_err_tag_strategy().map(lambda tag: ("err", tag)),
+        st.tuples(st.just("err"), _guest_err_tag_strategy()),
+        st.tuples(st.just("err"), _guest_err_tag_strategy()),
     )
 
 
@@ -1741,9 +1754,9 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
     @rule(
         timeout=st.sampled_from(_VALID_TIMEOUTS),
         outcome=st.one_of(
-            _probe_result_strategy().map(lambda r: ("result", r)),
-            _reachable_probe_strategy().map(lambda r: ("result", r)),
-            st.sampled_from(_IS_ALIVE_ERR_TAGS).map(lambda tag: ("err", tag)),
+            st.tuples(st.just("result"), _probe_result_strategy()),
+            st.tuples(st.just("result"), _reachable_probe_strategy()),
+            st.tuples(st.just("err"), st.sampled_from(_IS_ALIVE_ERR_TAGS)),
         ),
     )
     def call_is_alive_valid(
@@ -1917,11 +1930,9 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
             if want_recycle_arg:
                 assert self.client.suspends[ctx["suspends_before"] :] == [m.env_id]
                 assert self.client.deletes[ctx["deletes_before"] :] == []
-                m.owned = True
             else:
                 assert self.client.deletes[ctx["deletes_before"] :] == [m.env_id]
                 assert self.client.suspends[ctx["suspends_before"] :] == []
-                m.owned = False
         elif mode == "swallow_delete_err":
             assert raised is None
             m.released = True
@@ -1931,11 +1942,10 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
                 assert self.client.suspends[ctx["suspends_before"] :] == []
             assert self.client.deletes[ctx["deletes_before"] :] == [m.env_id]
             assert len(self.release_failures) == ctx["rel_fail_before"] + 1
-            m.owned = True
         else:  # raise_err
             assert type(raised) is RuntimeError
             m.released = False
-            m.owned = True
+        assert (id(self.handle) in self.fleet._fleet._active_handles) is (not m.released)
 
     @precondition(
         lambda self: self.model is not None
@@ -1992,8 +2002,6 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
         assert not self.client.probe_queue
         if self.env is not None:
             assert not self.env.guest_queue
-        if self.model is not None:
-            assert not self.model.ever_lost or self.model.sandbox_lost is True
 
     def teardown(self) -> None:
         try:
@@ -2002,6 +2010,7 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
                     self.finish_recycle()
                 if self.model is not None and not self.model.released:
                     self._begin_recycle(via_fleet=True, mode="ok", paused=False)
+                assert self.loop.run_until_complete(self.fleet.release_all()) == 0
                 self.client.suspend_error = None
                 self.client.delete_error = None
                 self.driver.raise_on_release = None
@@ -2034,48 +2043,60 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
 
 
 def _fill_outcome_strategy() -> st.SearchStrategy[tuple[str, Any]]:
-    non_reachable = st.builds(
-        ProbeResult,
-        status=st.sampled_from((EnvironmentStatus.SUSPENDED, EnvironmentStatus.RUNNING)),
-        crash_reason=st.just(""),
-        guest=st.sampled_from(
-            (GuestProbe.NOT_PROBED, GuestProbe.UNREACHABLE, GuestProbe.UNSPECIFIED)
+    non_reachable = st.tuples(
+        st.just("result"),
+        st.builds(
+            ProbeResult,
+            status=st.sampled_from((EnvironmentStatus.SUSPENDED, EnvironmentStatus.RUNNING)),
+            crash_reason=st.just(""),
+            guest=st.sampled_from(
+                (GuestProbe.NOT_PROBED, GuestProbe.UNREACHABLE, GuestProbe.UNSPECIFIED)
+            ),
+            uid=st.sampled_from(_UID_POOL),
+            guest_boot_id=st.just(""),
         ),
-        uid=st.sampled_from(_UID_POOL),
-        guest_boot_id=st.just(""),
-    ).map(lambda r: ("result", r))
-    mismatch_uid_reachable = st.builds(
-        ProbeResult,
-        status=st.just(EnvironmentStatus.RUNNING),
-        crash_reason=st.just(""),
-        guest=st.just(GuestProbe.REACHABLE),
-        uid=st.just("u2"),
-        guest_boot_id=st.sampled_from(("b2", "")),
-    ).map(lambda r: ("result", r))
-    empty_uid_reachable = st.builds(
-        ProbeResult,
-        status=st.just(EnvironmentStatus.RUNNING),
-        crash_reason=st.just(""),
-        guest=st.just(GuestProbe.REACHABLE),
-        uid=st.just(""),
-        guest_boot_id=st.sampled_from(("b2", "")),
-    ).map(lambda r: ("result", r))
-    older_guest_reachable = st.builds(
-        ProbeResult,
-        status=st.just(EnvironmentStatus.RUNNING),
-        crash_reason=st.just(""),
-        guest=st.just(GuestProbe.REACHABLE),
-        uid=st.sampled_from(("u1", "")),
-        guest_boot_id=st.just(""),
-    ).map(lambda r: ("result", r))
-    err_part = st.sampled_from(_INTERNAL_PROBE_ERR_TAGS).map(lambda tag: ("err", tag))
+    )
+    mismatch_uid_reachable = st.tuples(
+        st.just("result"),
+        st.builds(
+            ProbeResult,
+            status=st.just(EnvironmentStatus.RUNNING),
+            crash_reason=st.just(""),
+            guest=st.just(GuestProbe.REACHABLE),
+            uid=st.just("u2"),
+            guest_boot_id=st.sampled_from(("b2", "")),
+        ),
+    )
+    empty_uid_reachable = st.tuples(
+        st.just("result"),
+        st.builds(
+            ProbeResult,
+            status=st.just(EnvironmentStatus.RUNNING),
+            crash_reason=st.just(""),
+            guest=st.just(GuestProbe.REACHABLE),
+            uid=st.just(""),
+            guest_boot_id=st.sampled_from(("b2", "")),
+        ),
+    )
+    older_guest_reachable = st.tuples(
+        st.just("result"),
+        st.builds(
+            ProbeResult,
+            status=st.just(EnvironmentStatus.RUNNING),
+            crash_reason=st.just(""),
+            guest=st.just(GuestProbe.REACHABLE),
+            uid=st.sampled_from(("u1", "")),
+            guest_boot_id=st.just(""),
+        ),
+    )
+    err_part = st.tuples(st.just("err"), st.sampled_from(_INTERNAL_PROBE_ERR_TAGS))
     return st.one_of(
         non_reachable,
         non_reachable,
         mismatch_uid_reachable,
         empty_uid_reachable,
         older_guest_reachable,
-        _reachable_probe_strategy().map(lambda r: ("result", r)),
+        st.tuples(st.just("result"), _reachable_probe_strategy()),
         err_part,
         err_part,
         st.just(("err", "unimpl")),
@@ -2209,11 +2230,11 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
                 res = await self.handle.write_file_async("/tmp/w", b"x")
             else:
                 res = await self.handle.read_file_bytes_async("/tmp/r")
-            if next_hook[0] is not None:
+            while next_hook[0] is not None:
                 first_results.append(res)
                 coro = next_hook[0]()
                 next_hook[0] = None
-                return await coro
+                res = await coro
             return res
 
         task = self.loop.create_task(_call())
@@ -2231,19 +2252,19 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
         m = self.model
         probes_before = len(self.client.probe_calls)
 
+        if m.has_guest_reached() or m.probe_unimplemented:
+            waiter = self._make_waiter_task(op)
+            res = self.loop.run_until_complete(waiter.task)
+            assert self.client.probe_calls[probes_before:] == []
+            self._check_waiter_result(op, res)
+            return
+
         if self.fill_gate is not None:
             waiter = self._make_waiter_task(op)
             self.loop.run_until_complete(_spin())
             assert not waiter.task.done()
             assert self.client.probe_calls[probes_before:] == []
             self.waiters.append(waiter)
-            return
-
-        if m.has_guest_reached() or m.probe_unimplemented:
-            waiter = self._make_waiter_task(op)
-            res = self.loop.run_until_complete(waiter.task)
-            assert self.client.probe_calls[probes_before:] == []
-            self._check_waiter_result(op, res)
             return
 
         gate = asyncio.Event()
@@ -2287,9 +2308,57 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
         else:
             assert self.fill_probe_call.cancelled is True
             assert not self.fill_probe_call.completed
+            assert self.loop not in self.runtime._fill_probes
             self.fill_gate = None
             self.fill_probe_call = None
             self.fill_outcome = None
+
+    @precondition(
+        lambda self: len(self.waiters) == 1
+        and self.fill_gate is not None
+        and self.model is not None
+        and not self.model.closed
+        and not self.model.has_guest_reached()
+        and not self.model.probe_unimplemented
+    )
+    @rule(
+        op=st.sampled_from(("exec_str", "exec_list", "write", "read")),
+        next_probe_spec=_fill_outcome_strategy(),
+    )
+    def cancel_sole_waiter_and_reenter(
+        self, op: str, next_probe_spec: tuple[str, Any]
+    ) -> None:
+        """Cancel the sole waiter and queue a new waiter on the same tick before state.task finishes."""
+        assert self.runtime is not None and self.fill_probe_call is not None
+        assert self.model is not None
+        self._handle_steps += 1
+        m = self.model
+        w1 = self.waiters.pop()
+        old_call = self.fill_probe_call
+        gate2 = asyncio.Event()
+        outcome2 = _materialize_probe(next_probe_spec)
+        probes_before = len(self.client.probe_calls)
+
+        async def _same_tick() -> _FillWaiter:
+            self.client.probe_queue.append((outcome2, gate2))
+            w1.task.cancel()
+            w2 = self._make_waiter_task(op)
+            await asyncio.gather(w1.task, return_exceptions=True)
+            await _spin()
+            return w2
+
+        w2 = self.loop.run_until_complete(_same_tick())
+        assert w1.task.cancelled()
+        assert old_call.cancelled is True
+        assert not old_call.completed
+        assert not w2.task.done()
+        assert self.client.probe_calls[probes_before:] == [(m.env_id, _INTERNAL_PROBE_TIMEOUT_S)]
+        call2 = self.client.active_probes[-1]
+        assert not call2.completed and not call2.cancelled
+        self.waiters = [w2]
+        self.fill_gate = gate2
+        self.fill_probe_call = call2
+        self.fill_outcome = outcome2
 
     def _outcome_keeps_fill_eligible(self, outcome: ProbeResult | Exception) -> bool:
         if isinstance(outcome, ProbeResult):
@@ -2307,6 +2376,7 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
         m = self.model
         uid_before = m.uid
         boot_before = m.boot_id
+        env_reached_before = m.env_guest_reached
         outcome = self.fill_outcome
         self.fill_gate.set()
         results = self.loop.run_until_complete(asyncio.gather(*(w.task for w in self.waiters)))
@@ -2314,6 +2384,7 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
             self._check_waiter_result(w.op, res)
         assert self.fill_probe_call.completed is True
         assert not self.fill_probe_call.cancelled
+        assert self.loop not in self.runtime._fill_probes
         _model_apply_initial_or_fill(m, outcome)
         # Tracked in #276: _run_fill_probe currently flips runtime._guest_reached on
         # any REACHABLE reply even when env._uid is latched and probe uid mismatches.
@@ -2323,7 +2394,8 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
             and uid_before
             and outcome.uid != uid_before
         ):
-            assert self.env._guest_reached is False
+            if not env_reached_before:
+                assert self.env._guest_reached is False
             if not boot_before:
                 assert self.env._guest_boot_id == ""
             assert self.runtime._guest_reached is True
@@ -2336,6 +2408,9 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
         lambda self: self.fill_gate is not None
         and len(self.waiters) >= 2
         and self.fill_outcome is not None
+        and self.model is not None
+        and not self.model.has_guest_reached()
+        and not self.model.probe_unimplemented
         and self._outcome_keeps_fill_eligible(self.fill_outcome)
     )
     @rule(next_probe_spec=_fill_outcome_strategy())
@@ -2466,24 +2541,79 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
             return
         if kind == "egress_ok":
             self.env.guest_queue.append(None)
-            self.loop.run_until_complete(self.handle.check_egress_async(["example.com"]))
+            coro: Coroutine[Any, Any, Any] = self.handle.check_egress_async(["example.com"])
         elif kind == "exec_str_nz":
             self.env.guest_queue.append((1, False))
-            res = self.loop.run_until_complete(self.handle.exec_async("false", check=False))
-            assert res.exit_code == 1
+            coro = self.handle.exec_async("false", check=False)
         elif kind == "exec_list_nz":
             self.env.guest_queue.append((2, False))
-            res = self.loop.run_until_complete(self.handle.exec_async(["false"], check=False))
-            assert res.exit_code == 2
+            coro = self.handle.exec_async(["false"], check=False)
         elif kind == "exec_str_to":
             self.env.guest_queue.append((137, True))
-            res = self.loop.run_until_complete(self.handle.exec_async("sleep 9", check=False))
-            assert res.timed_out is True
+            coro = self.handle.exec_async("sleep 9", check=False)
         else:
             self.env.guest_queue.append((137, True))
-            res = self.loop.run_until_complete(self.handle.exec_async(["sleep", "9"], check=False))
+            coro = self.handle.exec_async(["sleep", "9"], check=False)
+
+        # Spin via create_task instead of run_until_complete(coro) so a buggy fill probe
+        # fails fast instead of deadlocking when fill_gate is currently held unset.
+        blocked = False
+        res: Any = None
+        task = self.loop.create_task(coro)
+        try:
+            self.loop.run_until_complete(_spin())
+            blocked = not task.done()
+            if not blocked:
+                res = task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+                self.loop.run_until_complete(asyncio.gather(task, return_exceptions=True))
+
+        assert not blocked and self.client.probe_calls[probes_before:] == [], (
+            f"non_eligible_call({kind}) triggered a fill probe "
+            f"(blocked={blocked}, probes={self.client.probe_calls[probes_before:]})"
+        )
+        if kind == "exec_str_nz":
+            assert res.exit_code == 1
+        elif kind == "exec_list_nz":
+            assert res.exit_code == 2
+        elif kind in ("exec_str_to", "exec_list_to"):
             assert res.timed_out is True
-        assert self.client.probe_calls[probes_before:] == []
+
+    @precondition(
+        lambda self: self.model is not None
+        and not self.model.closed
+        and not self.model.has_guest_reached()
+        and not self.model.probe_unimplemented
+        and not self.waiters
+    )
+    @rule(
+        first_kind=st.sampled_from(("err", "nonreach", "cancel")),
+        second_spec=_fill_outcome_strategy(),
+    )
+    def retry_fill_after_incomplete(
+        self, first_kind: str, second_spec: tuple[str, Any]
+    ) -> None:
+        """Complete or cancel an incomplete fill probe and verify the next eligible call retries."""
+        suspended = ProbeResult(
+            status=EnvironmentStatus.SUSPENDED,
+            crash_reason="",
+            guest=GuestProbe.NOT_PROBED,
+            uid=self.model.uid if self.model is not None else "",
+            guest_boot_id="",
+        )
+        if first_kind == "err":
+            self.start_fill_waiter("exec_str", ("err", "unavail"))
+            self.complete_fill_probe()
+        elif first_kind == "nonreach":
+            self.start_fill_waiter("write", ("result", suspended))
+            self.complete_fill_probe()
+        else:
+            self.start_fill_waiter("read", ("result", suspended))
+            self.cancel_one_waiter(0)
+        self.start_fill_waiter("exec_list", second_spec)
+        self.complete_fill_probe()
 
     @precondition(lambda self: self.model is not None and not self.model.closed and not self.waiters)
     @rule(exit_zero=st.booleans(), probe_spec=_fill_outcome_strategy())
@@ -2512,7 +2642,7 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
         else:
             assert self.client.probe_calls[probes_before:] == []
 
-    @precondition(lambda self: self.model is not None and not self.model.closed and not self.waiters)
+    @precondition(lambda self: self.model is not None and not self.model.closed)
     @rule(
         site=st.sampled_from(("loss_unavail", "loss_proc_lost", "crash_start")),
         probe_spec=_internal_probe_outcome_strategy(),
@@ -2567,12 +2697,12 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
         assert self.client.probe_calls[probes_before:] == [(m.env_id, _INTERNAL_PROBE_TIMEOUT_S)]
         _model_apply_initial_or_fill(m, outcome)
 
-    @precondition(lambda self: self.model is not None and not self.model.closed and not self.waiters)
+    @precondition(lambda self: self.model is not None and not self.model.closed)
     @rule(
         timeout=st.sampled_from(_VALID_TIMEOUTS),
         probe_spec=st.one_of(
-            _reachable_probe_strategy().map(lambda r: ("result", r)),
-            _probe_result_strategy().map(lambda r: ("result", r)),
+            st.tuples(st.just("result"), _reachable_probe_strategy()),
+            st.tuples(st.just("result"), _probe_result_strategy()),
             st.just(("unimpl", None)),
             st.just(("nf", None)),
         ),
@@ -2797,9 +2927,32 @@ def test_guest_error_matrix() -> None:
             client.probe_queue.append((probe_outcome, None))
             with pytest.raises(SandboxLostError) as exc_info:
                 loop.run_until_complete(handle.exec_async("echo coll"))
+            assert type(exc_info.value) is SandboxLostError
             assert exc_info.value.reason == want_reason
             assert exc_info.value.crash_reason == want_crash
             assert exc_info.value.__cause__ is orig
+            loop.run_until_complete(fleet.recycle(handle))
+
+        # Non-RUNNING UNREACHABLE probes are not lost in lost_sandbox_error (FL-92).
+        for status in (EnvironmentStatus.SUSPENDED, EnvironmentStatus.PAUSED):
+            handle, env, _m = acquire_fresh(alive_probe)
+            orig = SandboxUnavailableError("down", status="grpc UNAVAILABLE")
+            env.guest_queue.append(orig)
+            client.probe_queue.append(
+                (
+                    ProbeResult(
+                        status=status,
+                        crash_reason="",
+                        guest=GuestProbe.UNREACHABLE,
+                        uid="u1",
+                        guest_boot_id="b1",
+                    ),
+                    None,
+                )
+            )
+            with pytest.raises(SandboxUnavailableError) as exc_info:
+                loop.run_until_complete(handle.exec_async("echo non-running-unreachable"))
+            assert exc_info.value is orig
             loop.run_until_complete(fleet.recycle(handle))
 
         # 3. Every is_alive_async error table entry on a fresh handle.
@@ -2819,6 +2972,7 @@ def test_guest_error_matrix() -> None:
             with pytest.raises(spec.expected_type) as exc_info:
                 loop.run_until_complete(handle.is_alive_async(timeout=5.0))
             raised = exc_info.value
+            assert type(raised) is spec.expected_type
             assert client.probe_calls[probes_before:] == [(m.env_id, 5.0)]
             if spec.same_object:
                 assert raised is orig
@@ -2870,6 +3024,68 @@ def test_guest_error_matrix() -> None:
             assert loop.run_until_complete(handle.is_alive_async()) is True
             loop.run_until_complete(fleet.recycle(handle))
 
+        # 5. Real grpc.aio.AioRpcError through follow_output._unresumable (zero sleeps).
+        def _aio_err(code: grpc.StatusCode, details: str) -> grpc.aio.AioRpcError:
+            return grpc.aio.AioRpcError(
+                code, grpc.aio.Metadata(), grpc.aio.Metadata(), details=details
+            )
+
+        # Process NOT_FOUND -> ProcessLostError -> probes; alive keeps ProcessLostError and recycles.
+        handle, env, m = acquire_fresh(alive_probe)
+        env.guest_queue.append(("stream_err", _aio_err(grpc.StatusCode.NOT_FOUND, "proc gone")))
+        client.probe_queue.append((alive_probe, None))
+        probes_before = len(client.probe_calls)
+        with pytest.raises(ProcessLostError):
+            loop.run_until_complete(handle.exec_async(["echo", "stream"]))
+        assert client.probe_calls[probes_before:] == [(m.env_id, _INTERNAL_PROBE_TIMEOUT_S)]
+        rel_before = len(driver.release_calls)
+        loop.run_until_complete(fleet.recycle(handle))
+        assert driver.release_calls[rel_before:] == [(m.env_id, True)]
+
+        # Process NOT_FOUND -> ProcessLostError -> crashed probe -> SandboxLostError and deletes.
+        handle, env, m = acquire_fresh(alive_probe)
+        env.guest_queue.append(("stream_err", _aio_err(grpc.StatusCode.NOT_FOUND, "proc gone")))
+        client.probe_queue.append((crashed_probe, None))
+        with pytest.raises(SandboxLostError) as exc_info:
+            loop.run_until_complete(handle.exec_async(["echo", "stream"]))
+        assert type(exc_info.value) is SandboxLostError
+        assert exc_info.value.reason == "crashed"
+        assert exc_info.value.crash_reason == "oom"
+        assert type(exc_info.value.__cause__) is ProcessLostError
+        rel_before = len(driver.release_calls)
+        loop.run_until_complete(fleet.recycle(handle))
+        assert driver.release_calls[rel_before:] == [(m.env_id, False)]
+
+        # Environment NOT_FOUND -> NotFoundError -> SandboxUnavailableError -> probes and deletes.
+        handle, env, m = acquire_fresh(alive_probe)
+        env.guest_queue.append(
+            ("stream_err", _aio_err(grpc.StatusCode.NOT_FOUND, 'environment "sb-1" not found'))
+        )
+        client.probe_queue.append((alive_probe, None))
+        probes_before = len(client.probe_calls)
+        with pytest.raises(SandboxUnavailableError) as exc_info:
+            loop.run_until_complete(handle.exec_async(["echo", "stream"]))
+        assert type(exc_info.value) is SandboxUnavailableError
+        assert client.probe_calls[probes_before:] == [(m.env_id, _INTERNAL_PROBE_TIMEOUT_S)]
+        rel_before = len(driver.release_calls)
+        loop.run_until_complete(fleet.recycle(handle))
+        assert driver.release_calls[rel_before:] == [(m.env_id, False)]
+
+        # PERMISSION_DENIED -> PermissionDeniedError -> SandboxProtocolError, 0 probes, recycles.
+        handle, env, m = acquire_fresh(alive_probe)
+        env.guest_queue.append(
+            ("stream_err", _aio_err(grpc.StatusCode.PERMISSION_DENIED, "denied"))
+        )
+        probes_before = len(client.probe_calls)
+        with pytest.raises(SandboxProtocolError) as exc_info:
+            loop.run_until_complete(handle.exec_async(["echo", "stream"]))
+        assert type(exc_info.value) is SandboxProtocolError
+        assert client.probe_calls[probes_before:] == []
+        rel_before = len(driver.release_calls)
+        loop.run_until_complete(fleet.recycle(handle))
+        assert driver.release_calls[rel_before:] == [(m.env_id, True)]
+
+        assert loop.run_until_complete(fleet.release_all()) == 0
         loop.run_until_complete(fleet.teardown())
         assert not client.live
     finally:
@@ -2903,14 +3119,31 @@ def _verify_fill_probe_guards() -> None:
         guest_boot_id="",
     )
 
-    # 1. Older waiter's finally must not pop a replacement fill probe state2.
+    # 1. Older waiter's finally must not pop a replacement fill probe (2 consecutive steps).
     m = _FillProbeAndSuppressionMachine()
     try:
         m.init_state(seed_uid=False, init_probe=("result", suspended_u1))
         m.start_fill_waiter("exec_str", ("result", suspended_u1))
         m.start_fill_waiter("write", ("result", suspended_u1))
+        m.complete_fill_probe_with_replacement(("result", suspended_u1))
         m.complete_fill_probe_with_replacement(("result", reachable_u1_b1))
         m.complete_fill_probe()
+        assert m.runtime is not None and m.loop not in m.runtime._fill_probes
+    finally:
+        m.teardown()
+
+    # 1b. Same-tick sole-waiter cancel and re-entry must pop the cancelled entry before w2 enters.
+    m = _FillProbeAndSuppressionMachine()
+    try:
+        m.init_state(seed_uid=False, init_probe=("result", suspended_u1))
+        m.start_fill_waiter("exec_str", ("result", suspended_u1))
+        # Non-eligible calls while a fill probe is in flight must complete without waiting or probing.
+        m.non_eligible_call("exec_str_nz")
+        m.non_eligible_call("exec_list_to")
+        m.non_eligible_call("egress_ok")
+        m.cancel_sole_waiter_and_reenter("write", ("result", reachable_u1_b1))
+        m.complete_fill_probe()
+        assert m.runtime is not None and m.loop not in m.runtime._fill_probes
     finally:
         m.teardown()
 
