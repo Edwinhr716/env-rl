@@ -58,8 +58,8 @@ tracks exit hooks for it.
 FL-101 to FL-109 are met by #286, for issue #230 (parts 2 and 3; `FL-107` refines `FL-1` for loaded
 derived images). Their plan is [preflight-checks.md](./preflight-checks.md). The server RPC and
 clients are `AE-34` to `AE-39` and `AE-44` of the
-[API criteria](../ate-env-api/acceptance-criteria.md) (`AE-34` to `AE-38` and `AE-44` met by #285),
-and `PlacementDomain.node_cache_bytes` is `PW-53` to `PW-55` of the
+[API criteria](../ate-env-api/acceptance-criteria.md) (`AE-34` to `AE-38` and `AE-44` met by #285,
+`AE-39` met by #302), and `PlacementDomain.node_cache_bytes` is `PW-53` to `PW-55` of the
 [preflight-warmer criteria](../preflight-warmer/acceptance-criteria.md) (`PW-53` and `PW-54` met by
 #285). Their tests live in `clients/python/tests/test_fleet_preflight_checks.py`.
 
