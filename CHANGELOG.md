@@ -7,6 +7,14 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `ate-env manifest` takes `--wake-no-capacity-grace` and renders
+  `ate-env-api`'s `-wake-no-capacity-grace` from it. With it, a guest call to
+  an environment that no worker has room for fails after the grace with
+  `ResourceExhausted` and `ate-env-start-failure: no-capacity`. Before, the
+  operator had to add the flag to the Deployment by hand. Use it on a pool
+  where a full pool is a normal state, for example one actor per worker.
+  Without the flag, or with `0`, the manifest is unchanged and the server
+  waits the whole wake budget (#217).
 - `integrations/uni-agent/scripts/resolve_images.sh` and
   `benchmarking/swebench/mirror-images.sh` now share
   `hack/util/crane-mirror.sh` to mint one `gcloud` OAuth token into a private

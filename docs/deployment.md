@@ -285,6 +285,14 @@ both into a retryable `SandboxStartError` whose `reason` is the trailer's value.
 wait on the router unless `X-Env-Wake-Wait` asks the proxy to wait instead (see
 [Reaching a service inside an environment](./port-proxy.md)).
 
+`ate-env manifest --wake-no-capacity-grace` renders the server flag. Set it on a pool where a full
+pool is a normal state, for example one actor per worker. `create` on a full pool still succeeds,
+and without the grace the first guest call waits the whole budget. On a GKE run with 5 CPU workers
+that each hold one actor, the first call to a 6th environment failed after 302 s by default and
+after 5.5 s with `--wake-no-capacity-grace=5s` (#217). A longer grace rides out a short full period,
+and a shorter one fails sooner. It must be shorter than `ate-env-api`'s `--wake-budget` (a server
+flag, not an `ate-env manifest` flag) to have an effect.
+
 `ate-env-api` can export traces and serve Prometheus metrics; both are off by default:
 
 - `--enable-tracing` exports OpenTelemetry traces over OTLP/gRPC, configured by
