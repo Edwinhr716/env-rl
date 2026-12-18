@@ -15,9 +15,11 @@
 package apiservice_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"fmt"
+	"log"
 	"net"
 	"regexp"
 	"strings"
@@ -736,7 +738,8 @@ func TestAE35CheckImagePullWithoutGlobalViewerRole(t *testing.T) {
 		t.Fatalf("without global viewer role: resp=%v err=%v, want OK with node", resp, err)
 	}
 
-	// Verify the fallback capNodes = 1 bounds concurrent probes to 1 * WarmMaxProbesPerNode (1).
+	// Verify the fallback capNodes = 1 bounds concurrent probes to 1 * WarmMaxProbesPerNode (1),
+	// even across distinct caller-supplied worker_selector values, and keeps warmSlotRegistry bounded.
 	started := make(chan struct{})
 	release := make(chan struct{})
 	var first atomic.Bool
@@ -749,22 +752,41 @@ func TestAE35CheckImagePullWithoutGlobalViewerRole(t *testing.T) {
 	}
 	done1 := make(chan error, 1)
 	go func() {
-		_, err := client.CheckImagePull(context.Background(), &ateenvv1alpha.CheckImagePullRequest{RootfsImage: testRootfsImage})
+		_, err := client.CheckImagePull(context.Background(), &ateenvv1alpha.CheckImagePullRequest{
+			RootfsImage:    testRootfsImage,
+			WorkerSelector: map[string]string{"ate-env/domain": "d0"},
+		})
 		done1 <- err
 	}()
 	<-started
 
-	// Second call on the same selector times out waiting for the 1-slot cap.
+	// Second call with a DIFFERENT worker_selector still shares the base template's
+	// warmSlots key and times out waiting for the 1-slot cap without creating a template.
+	_, createsBefore := control.TemplateCalls()
 	resp2, err2 := client.CheckImagePull(context.Background(), &ateenvv1alpha.CheckImagePullRequest{
-		RootfsImage:  testRootfsImage,
-		ProbeTimeout: durationpb.New(50 * time.Millisecond),
+		RootfsImage:    testRootfsImage,
+		WorkerSelector: map[string]string{"ate-env/domain": "d1"},
+		ProbeTimeout:   durationpb.New(50 * time.Millisecond),
 	})
 	if err2 != nil || resp2.GetStatus() != ateenvv1alpha.PullCheckStatus_PULL_CHECK_STATUS_ERROR {
-		t.Errorf("second call under capNodes=1: resp=%v err=%v, want PULL_CHECK_STATUS_ERROR", resp2, err2)
+		t.Errorf("second call with distinct selector under capNodes=1: resp=%v err=%v, want PULL_CHECK_STATUS_ERROR", resp2, err2)
+	}
+	_, createsAfter := control.TemplateCalls()
+	if createsAfter != createsBefore {
+		t.Errorf("waiting call with distinct selector created a template (%d -> %d)", createsBefore, createsAfter)
+	}
+	if control.MaxActors() != 1 {
+		t.Errorf("MaxActors = %d, want 1 under capNodes=1 across selectors", control.MaxActors())
+	}
+	if got := srv.WarmSlotRegistryLen(); got != 1 {
+		t.Errorf("WarmSlotRegistryLen = %d, want 1 (caller selectors must not add slot keys)", got)
 	}
 	close(release)
 	if err := <-done1; err != nil {
 		t.Errorf("first call: %v", err)
+	}
+	if got := srv.WarmSlotRegistryLen(); got != 1 {
+		t.Errorf("post-release WarmSlotRegistryLen = %d, want 1", got)
 	}
 }
 
@@ -1312,6 +1334,105 @@ func TestAE36CheckImagePullRecordsUndeletedResources(t *testing.T) {
 				control.ActorCount(), control.TemplateCount(), srv.WarmProbesInFlight())
 		}
 	})
+
+	t.Run("error return logs leftover actor and template names with atespace", func(t *testing.T) {
+		var buf syncLogBuffer
+		oldOut := log.Writer()
+		log.SetOutput(&buf)
+		t.Cleanup(func() { log.SetOutput(oldOut) })
+
+		control := newPullHookControl()
+		seedPullBase(control.Server)
+		control.onDeleteActor = func(ctx context.Context, req *ateapipb.DeleteActorRequest) (*ateapipb.Actor, error, bool) {
+			return nil, status.Error(codes.FailedPrecondition, "actor stuck"), true
+		}
+		started := make(chan struct{})
+		control.onResumeActor = func(ctx context.Context, req *ateapipb.ResumeActorRequest) (*ateapipb.ResumeActorResponse, error, bool) {
+			close(started)
+			<-ctx.Done()
+			return nil, status.FromContextError(ctx.Err()).Err(), true
+		}
+		client, srv := newPullCheckEnv(t, control)
+
+		callerCtx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		go func() {
+			_, err := client.CheckImagePull(callerCtx, &ateenvv1alpha.CheckImagePullRequest{RootfsImage: testRootfsImage})
+			errCh <- err
+		}()
+		<-started
+		cancel()
+		if err := <-errCh; status.Code(err) != codes.Canceled {
+			t.Fatalf("err = %v, want Canceled", err)
+		}
+		waitPullSlotsReleased(t, srv)
+		probeName := control.lastCreatedTemplate().GetMetadata().GetName()
+		wantLine := fmt.Sprintf("in ate-env left undeleted_actor=%s undeleted_template=%s", probeName, probeName)
+		if !strings.Contains(buf.String(), wantLine) {
+			t.Errorf("server log missing %q:\n%s", wantLine, buf.String())
+		}
+	})
+
+	t.Run("error return logs leftover template name with non-default atespace", func(t *testing.T) {
+		var buf syncLogBuffer
+		oldOut := log.Writer()
+		log.SetOutput(&buf)
+		t.Cleanup(func() { log.SetOutput(oldOut) })
+
+		control := newPullHookControl()
+		control.AddWorker(fakecontrol.Worker("ate-system", "pool-d0", "node-d0-1", d0Labels, 8))
+		control.AddTemplate(&ateapipb.ActorTemplate{
+			Metadata:       &ateapipb.ResourceMetadata{Atespace: "custom-space", Name: "default-template"},
+			WorkerSelector: &ateapipb.Selector{MatchLabels: map[string]string{"workload": "default-env"}},
+			Containers:     []*ateapipb.Container{{Name: "guest", Image: testGuestImage}},
+		})
+		control.DeleteTemplateErr = status.Error(codes.FailedPrecondition, "template stuck")
+		// Synchronous control-plane auth error guarantees resp == nil on return.
+		control.FailResumes(1, codes.PermissionDenied, "ateapi denied resume")
+		client, srv := newPullCheckEnv(t, control)
+
+		_, err := client.CheckImagePull(context.Background(), &ateenvv1alpha.CheckImagePullRequest{
+			RootfsImage: testRootfsImage,
+			Atespace:    "custom-space",
+		})
+		if status.Code(err) != codes.PermissionDenied {
+			t.Fatalf("err = %v, want PermissionDenied", err)
+		}
+		waitPullSlotsReleased(t, srv)
+		probeName := control.lastCreatedTemplate().GetMetadata().GetName()
+		wantLine := fmt.Sprintf("in custom-space left undeleted_template=%s", probeName)
+		if !strings.Contains(buf.String(), wantLine) {
+			t.Errorf("server log missing %q:\n%s", wantLine, buf.String())
+		}
+	})
+}
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func waitPullSlotsReleased(t *testing.T, srv *apiservice.Server) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for srv.WarmProbesInFlight() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("slots held = %d after 5s, want 0", srv.WarmProbesInFlight())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }
 
 // TestAE36CheckImagePullConcurrentCallsIsolated verifies concurrent calls use
@@ -1437,7 +1558,9 @@ func TestAE36CheckImagePullRespectsWarmSlots(t *testing.T) {
 
 // TestAE36CheckImagePullCutOffTemplateCreate verifies that when
 // CreateActorTemplate is cut off with no UID yet, cleanup attempts
-// DeleteActorTemplate with an empty UID.
+// DeleteActorTemplate with an empty UID and rechecks across
+// warmLateCreateSettle on NotFound until a late commit is deleted or the
+// settle window ends.
 func TestAE36CheckImagePullCutOffTemplateCreate(t *testing.T) {
 	apiservice.SetWarmTimings(t, time.Millisecond, 5*time.Millisecond, 5*time.Second)
 
@@ -1460,6 +1583,72 @@ func TestAE36CheckImagePullCutOffTemplateCreate(t *testing.T) {
 		}
 		if uid := delReqs[0].GetOptions().GetUid(); uid != "" {
 			t.Errorf("DeleteActorTemplate uid = %q, want empty on cut-off create", uid)
+		}
+		if control.TemplateCount() != 1 || srv.WarmProbesInFlight() != 0 {
+			t.Errorf("leftovers: templates=%d slots=%d, want 1 and 0", control.TemplateCount(), srv.WarmProbesInFlight())
+		}
+	})
+
+	t.Run("Unavailable cut-off that commits after first NotFound is deleted during settle window", func(t *testing.T) {
+		apiservice.SetWarmLateCreateSettle(t, 40*time.Millisecond)
+		control := newPullHookControl()
+		seedPullBase(control.Server)
+		var savedReq *ateapipb.CreateActorTemplateRequest
+		control.onCreateTemplate = func(ctx context.Context, req *ateapipb.CreateActorTemplateRequest) (*ateapipb.ActorTemplate, error, bool) {
+			savedReq = proto.Clone(req).(*ateapipb.CreateActorTemplateRequest)
+			return nil, status.Error(codes.Unavailable, "connection reset before commit"), true
+		}
+		var deleteAttempt atomic.Int32
+		control.onDeleteTemplate = func(ctx context.Context, req *ateapipb.DeleteActorTemplateRequest) (*ateapipb.ActorTemplate, error, bool) {
+			if deleteAttempt.Add(1) == 1 {
+				// First delete sees NotFound, then the cut-off create commits late.
+				resp, err := control.Server.DeleteActorTemplate(ctx, req)
+				_, _ = control.Server.CreateActorTemplate(context.Background(), savedReq)
+				return resp, err, true
+			}
+			return nil, nil, false
+		}
+		client, srv := newPullCheckEnv(t, control)
+
+		_, err := client.CheckImagePull(context.Background(), &ateenvv1alpha.CheckImagePullRequest{RootfsImage: testRootfsImage})
+		if status.Code(err) != codes.Unavailable {
+			t.Fatalf("late-committing cut-off CreateActorTemplate: err = %v, want Unavailable", err)
+		}
+		delReqs := control.deletedTemplateRequests()
+		if len(delReqs) != 2 {
+			t.Fatalf("DeleteActorTemplate calls = %d, want 2 (initial NotFound + settle recheck)", len(delReqs))
+		}
+		for i, r := range delReqs {
+			if uid := r.GetOptions().GetUid(); uid != "" {
+				t.Errorf("DeleteActorTemplate[%d] uid = %q, want empty on cut-off create", i, uid)
+			}
+		}
+		if control.TemplateCount() != 1 || srv.WarmProbesInFlight() != 0 {
+			t.Errorf("leftovers: templates=%d slots=%d, want 1 and 0", control.TemplateCount(), srv.WarmProbesInFlight())
+		}
+	})
+
+	t.Run("Unavailable cut-off that never commits stops after settle rechecks", func(t *testing.T) {
+		apiservice.SetWarmLateCreateSettle(t, 40*time.Millisecond)
+		control := newPullHookControl()
+		seedPullBase(control.Server)
+		control.onCreateTemplate = func(ctx context.Context, req *ateapipb.CreateActorTemplateRequest) (*ateapipb.ActorTemplate, error, bool) {
+			return nil, status.Error(codes.Unavailable, "dropped before reaching store"), true
+		}
+		client, srv := newPullCheckEnv(t, control)
+
+		_, err := client.CheckImagePull(context.Background(), &ateenvv1alpha.CheckImagePullRequest{RootfsImage: testRootfsImage})
+		if status.Code(err) != codes.Unavailable {
+			t.Fatalf("never-committed cut-off CreateActorTemplate: err = %v, want Unavailable", err)
+		}
+		delReqs := control.deletedTemplateRequests()
+		if len(delReqs) != 3 {
+			t.Fatalf("DeleteActorTemplate calls = %d, want 3 (initial NotFound + 2 settle rechecks)", len(delReqs))
+		}
+		for i, r := range delReqs {
+			if uid := r.GetOptions().GetUid(); uid != "" {
+				t.Errorf("DeleteActorTemplate[%d] uid = %q, want empty on cut-off create", i, uid)
+			}
 		}
 		if control.TemplateCount() != 1 || srv.WarmProbesInFlight() != 0 {
 			t.Errorf("leftovers: templates=%d slots=%d, want 1 and 0", control.TemplateCount(), srv.WarmProbesInFlight())

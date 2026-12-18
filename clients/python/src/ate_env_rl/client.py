@@ -158,11 +158,17 @@ def _as_timedelta(value: float | timedelta) -> timedelta:
 
     A timedelta holds whole microseconds. A non-zero number of seconds below
     one microsecond, positive or negative, would round to zero, which a time
-    to live reads as "no deadline": it is refused with ValueError.
+    to live reads as "no deadline": it is refused with ValueError. A number
+    too large for a timedelta (including infinities) is also refused with
+    ValueError.
     """
     if isinstance(value, timedelta):
         return value
-    delta = timedelta(seconds=value)
+    try:
+        delta = timedelta(seconds=value)
+    except OverflowError:
+        # The value is not printed: an integer can have thousands of digits.
+        raise ValueError("a duration overflows timedelta") from None
     if value != 0 and delta == timedelta(0):
         raise ValueError(f"a duration of {value!r} s is below one microsecond")
     return delta
@@ -1694,8 +1700,12 @@ class Client:
         Runs one bounded ephemeral probe on ``ate-env-api`` under ``atelet``'s
         credential provider without starting a golden snapshot bake or creating
         a derived ``<base>-<digest12>`` template. ``timeout`` is validated with
-        ``_grpc_timeout`` before any RPC. Against an older server without the
-        RPC, raises ``RpcError`` with ``code == grpc.StatusCode.UNIMPLEMENTED``.
+        ``_grpc_timeout`` before any RPC. Non-finite, sub-microsecond non-zero,
+        or overflowing ``probe_timeout`` numbers raise ``ValueError`` locally
+        before any RPC; non-positive values (such as ``0`` or ``-1``) are sent
+        to the server and rejected with ``InvalidArgument``, matching the Go
+        client. Against an older server without the RPC, raises ``RpcError``
+        with ``code == grpc.StatusCode.UNIMPLEMENTED``.
         """
         rpc_timeout = _grpc_timeout(timeout)
         template = None
@@ -1712,12 +1722,28 @@ class Client:
             if isinstance(probe_timeout, timedelta):
                 req.probe_timeout.FromTimedelta(probe_timeout)
             elif isinstance(probe_timeout, numbers.Real) and not isinstance(probe_timeout, bool):
-                sec = float(probe_timeout)
+                try:
+                    sec = float(probe_timeout)
+                except OverflowError:
+                    # The value is not printed: it can have thousands of digits.
+                    raise ValueError(
+                        "ate_env_rl: probe_timeout must be finite, "
+                        "not a number that a float cannot hold"
+                    ) from None
                 if not math.isfinite(sec):
                     raise ValueError(
                         f"ate_env_rl: probe_timeout must be finite, not {probe_timeout!r}"
                     )
-                req.probe_timeout.FromTimedelta(_as_timedelta(sec))
+                if sec == 0 and probe_timeout != 0:
+                    # A non-zero number too small for a float becomes 0.0/-0.0.
+                    raise ValueError(
+                        "ate_env_rl: probe_timeout is non-zero and below one microsecond"
+                    )
+                try:
+                    delta = _as_timedelta(sec)
+                except ValueError as err:
+                    raise ValueError(f"ate_env_rl: probe_timeout: {err}") from None
+                req.probe_timeout.FromTimedelta(delta)
             else:
                 raise TypeError(
                     "ate_env_rl: probe_timeout takes seconds or a timedelta, "

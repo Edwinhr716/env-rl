@@ -767,18 +767,21 @@ func grpcCode(err error) codes.Code {
 	return status.Code(errors.Unwrap(err))
 }
 
-// createMayHaveLanded reports whether a CreateActor that failed with err may
-// have made the actor all the same: the call was cut off (an api server
-// restarting, the attempt's deadline, the probe's budget or the stream
-// ending) rather than refused, and the control plane may have kept the
-// actor. A refusal (InvalidArgument, FailedPrecondition, AlreadyExists,
-// ResourceExhausted, PermissionDenied, ...) made nothing.
+// createMayHaveLanded reports whether a CreateActor or CreateActorTemplate
+// that failed with err may have stored the resource all the same: the call was
+// cut off (an api server restarting, the attempt's deadline, the probe's budget
+// or the stream ending) rather than refused, and the control plane may have
+// kept the resource. A refusal (InvalidArgument, FailedPrecondition,
+// AlreadyExists, ResourceExhausted, PermissionDenied, ...) made nothing.
 func createMayHaveLanded(err error) bool {
-	switch grpcCode(err) {
+	if err == nil {
+		return false
+	}
+	switch grpcStatus(err).Code() {
 	case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled:
 		return true
 	}
-	return false
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
 }
 
 // warmRetryable reports whether err is one of the transient failures a

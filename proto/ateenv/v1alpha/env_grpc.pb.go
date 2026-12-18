@@ -179,7 +179,9 @@ type EnvironmentServiceClient interface {
 	// provider, without starting a golden snapshot bake or creating a
 	// <base>-<digest12> derived template. It runs one bounded ephemeral probe
 	// actor with no egress policy and cleans up both actor and template under a
-	// detached context. A server that predates the RPC answers UNIMPLEMENTED.
+	// detached context. A node that already holds the digest in its local image
+	// cache can answer OK without contacting the registry. A server that
+	// predates the RPC answers UNIMPLEMENTED.
 	CheckImagePull(ctx context.Context, in *CheckImagePullRequest, opts ...grpc.CallOption) (*CheckImagePullResponse, error)
 }
 
@@ -492,7 +494,9 @@ type EnvironmentServiceServer interface {
 	// provider, without starting a golden snapshot bake or creating a
 	// <base>-<digest12> derived template. It runs one bounded ephemeral probe
 	// actor with no egress policy and cleans up both actor and template under a
-	// detached context. A server that predates the RPC answers UNIMPLEMENTED.
+	// detached context. A node that already holds the digest in its local image
+	// cache can answer OK without contacting the registry. A server that
+	// predates the RPC answers UNIMPLEMENTED.
 	CheckImagePull(context.Context, *CheckImagePullRequest) (*CheckImagePullResponse, error)
 	mustEmbedUnimplementedEnvironmentServiceServer()
 }

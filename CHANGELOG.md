@@ -727,6 +727,9 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- `ate-env-api`: `WarmImage` and `CheckImagePull` probe polling (`waitRunning`)
+  now stops immediately on control-plane `PermissionDenied` or `Unauthenticated`
+  errors instead of retrying until the probe timeout (#285).
 - OpenHands (`integrations/openhands`): `AteEnvWorkspace` now probes sandbox
   liveness and identity via `Client.probe` alongside `/health`. After its first
   health wait succeeds, the workspace probes once with a 10 s deadline to keep

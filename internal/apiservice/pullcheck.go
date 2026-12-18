@@ -132,10 +132,16 @@ func (s *Server) CheckImagePull(ctx context.Context, req *ateenvv1alpha.CheckIma
 	}
 	derived.GoldenEgressPolicy = nil
 
+	slotSelector := mergedSelector
 	capNodes, lerr := s.listedNodes(ctx, mergedSelector)
 	if lerr != nil {
 		if grpcStatus(lerr).Code() == codes.PermissionDenied {
 			capNodes = 1
+			// Without ListWorkers, mergedSelector is unvalidated and
+			// caller-controlled; key warmSlots on the base template's
+			// selector so distinct request selectors share the capNodes = 1
+			// cap and cannot grow warmSlotRegistry unboundedly.
+			slotSelector = baseTmpl.GetWorkerSelector().GetMatchLabels()
 		} else {
 			if cerr := callerContextErr(ctx); cerr != nil {
 				return nil, cerr
@@ -148,7 +154,7 @@ func (s *Server) CheckImagePull(ctx context.Context, req *ateenvv1alpha.CheckIma
 	pctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 
-	key := selectorKey(mergedSelector)
+	key := selectorKey(slotSelector)
 	limit := capNodes * s.warmMaxProbesPerNode()
 	slots := s.warmSlots.get(key)
 	if _, err := slots.acquire(pctx, 1, limit, func(inflight int) {
@@ -166,12 +172,13 @@ func (s *Server) CheckImagePull(ctx context.Context, req *ateenvv1alpha.CheckIma
 
 	var (
 		tmplCreated    bool
+		tmplUncertain  bool
 		tmplUID        string
 		actorCreated   bool
 		actorUncertain bool
 	)
 	defer func() {
-		undeletedActor, undeletedTemplate := s.cleanupPullProbe(ctx, atespace, probeName, tmplCreated, tmplUID, actorCreated, actorUncertain)
+		undeletedActor, undeletedTemplate := s.cleanupPullProbe(ctx, atespace, probeName, tmplCreated, tmplUncertain, tmplUID, actorCreated, actorUncertain)
 		slots.release(1)
 		if resp != nil {
 			resp.UndeletedActor = undeletedActor
@@ -181,8 +188,9 @@ func (s *Server) CheckImagePull(ctx context.Context, req *ateenvv1alpha.CheckIma
 
 	createdTmpl, err := s.client.CreateActorTemplate(pctx, derived)
 	if err != nil {
-		if mayHaveLanded(err) {
+		if createMayHaveLanded(err) {
 			tmplCreated = true
+			tmplUncertain = true
 		}
 		if cerr := callerContextErr(ctx); cerr != nil {
 			return nil, cerr
@@ -190,7 +198,7 @@ func (s *Server) CheckImagePull(ctx context.Context, req *ateenvv1alpha.CheckIma
 		if isAuthGRPCError(err) {
 			return nil, toGRPCError(err)
 		}
-		if callerContextErr(pctx) != nil && mayHaveLanded(err) {
+		if callerContextErr(pctx) != nil && createMayHaveLanded(err) {
 			return &ateenvv1alpha.CheckImagePullResponse{
 				Status:   ateenvv1alpha.PullCheckStatus_PULL_CHECK_STATUS_ERROR,
 				Detail:   truncateUTF8(fmt.Sprintf("create template: %v", err), pullProbeDetailMaxBytes),
@@ -214,10 +222,10 @@ func (s *Server) CheckImagePull(ctx context.Context, req *ateenvv1alpha.CheckIma
 		if err == nil || (cut && grpcStatus(err).Code() == codes.AlreadyExists) {
 			return nil
 		}
-		cut = cut || mayHaveLanded(err)
+		cut = cut || createMayHaveLanded(err)
 		return err
 	})
-	actorCreated = createErr == nil || cut || mayHaveLanded(createErr)
+	actorCreated = createErr == nil || cut || createMayHaveLanded(createErr)
 	actorUncertain = cut
 	if createErr != nil {
 		if cerr := callerContextErr(ctx); cerr != nil {
@@ -320,16 +328,6 @@ func (s *Server) CheckImagePull(ctx context.Context, req *ateenvv1alpha.CheckIma
 	}, nil
 }
 
-// mayHaveLanded reports whether a failed create call may still have stored the
-// resource on the control plane.
-func mayHaveLanded(err error) bool {
-	switch grpcStatus(err).Code() {
-	case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled:
-		return true
-	}
-	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
-}
-
 // isAuthGRPCError reports whether err carries a control-plane PermissionDenied
 // or Unauthenticated status, which AE-34 and AE-44 propagate via toGRPCError
 // rather than classifying as a registry pull denial.
@@ -375,7 +373,9 @@ func truncateUTF8(s string, maxBytes int) string {
 // cleanupPullProbe deletes the probe actor (when created or cut off) and the
 // ephemeral template under one shared detached warmDeleteTimeout budget (AE-36).
 // If actor deletion fails, the template is kept and both names are returned.
-func (s *Server) cleanupPullProbe(ctx context.Context, atespace, name string, tmplCreated bool, tmplUID string, actorCreated, actorUncertain bool) (undeletedActor, undeletedTemplate string) {
+// Each leftover name is logged with the atespace so callers that receive a
+// gRPC error instead of a response still have an audit trail on the server.
+func (s *Server) cleanupPullProbe(ctx context.Context, atespace, name string, tmplCreated, tmplUncertain bool, tmplUID string, actorCreated, actorUncertain bool) (undeletedActor, undeletedTemplate string) {
 	if !tmplCreated && !actorCreated {
 		return "", ""
 	}
@@ -387,15 +387,17 @@ func (s *Server) cleanupPullProbe(ctx context.Context, atespace, name string, tm
 			undeletedActor = name
 			if tmplCreated {
 				undeletedTemplate = name
-				log.Printf("apiservice: pull probe %s/%s: keeping ephemeral template %s because probe actor was not deleted: %v", atespace, name, name, err)
+				log.Printf("apiservice: check-image-pull cleanup in %s left undeleted_actor=%s undeleted_template=%s (template kept because actor delete failed): %v", atespace, undeletedActor, undeletedTemplate, err)
+			} else {
+				log.Printf("apiservice: check-image-pull cleanup in %s left undeleted_actor=%s: %v", atespace, undeletedActor, err)
 			}
 			return undeletedActor, undeletedTemplate
 		}
 	}
 	if tmplCreated {
-		if err := s.deletePullProbeTemplate(dctx, atespace, name, tmplUID); err != nil {
+		if err := s.deletePullProbeTemplate(dctx, atespace, name, tmplUID, tmplUncertain); err != nil {
 			undeletedTemplate = name
-			log.Printf("apiservice: pull probe template %s/%s not deleted: %v", atespace, name, err)
+			log.Printf("apiservice: check-image-pull cleanup in %s left undeleted_template=%s: %v", atespace, undeletedTemplate, err)
 		}
 	}
 	return undeletedActor, undeletedTemplate
@@ -403,12 +405,40 @@ func (s *Server) cleanupPullProbe(ctx context.Context, atespace, name string, tm
 
 // deletePullProbeTemplate deletes the ephemeral probe template within dctx,
 // treating ate.ErrNotFound as deleted and retrying transient Aborted,
-// Unavailable, and ResourceExhausted failures (AE-36).
-func (s *Server) deletePullProbeTemplate(dctx context.Context, atespace, name, uid string) error {
+// Unavailable, and ResourceExhausted failures (AE-36). When uncertain is true
+// (a cut-off CreateActorTemplate), an initial NotFound is rechecked across
+// warmLateCreateSettle so a late-committing template is deleted.
+func (s *Server) deletePullProbeTemplate(dctx context.Context, atespace, name, uid string, uncertain bool) error {
 	wait, retryMax := warmRetryInitial.Load(), warmRetryMax.Load()
+	rechecks := 0
+	settle := warmLateCreateSettle.Load()
+	step := time.Duration(0)
+	if warmLateCreateRechecks > 0 {
+		step = settle / time.Duration(warmLateCreateRechecks)
+	}
 	for attempt := 1; ; attempt++ {
 		err := s.client.DeleteActorTemplate(dctx, atespace, name, uid)
-		if err == nil || errors.Is(err, ate.ErrNotFound) {
+		if err == nil {
+			return nil
+		}
+		if errors.Is(err, ate.ErrNotFound) {
+			if !uncertain || settle <= 0 || rechecks == warmLateCreateRechecks {
+				return nil
+			}
+			if deadline, ok := dctx.Deadline(); ok && time.Until(deadline) < step {
+				return nil
+			}
+			rechecks++
+			select {
+			case <-time.After(step):
+				continue
+			case <-dctx.Done():
+				return nil
+			}
+		}
+		if rechecks > 0 && (dctx.Err() != nil || grpcStatus(err).Code() == codes.DeadlineExceeded) {
+			// An earlier delete found no template; the budget ended while
+			// this one watched for a late create.
 			return nil
 		}
 		retry := false

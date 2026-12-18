@@ -1096,16 +1096,36 @@ async def test_ae37_check_image_pull_result(fake_stack):
         assert got.undeleted_template == "pull-probe-0123456789abcdef"
         assert fakes.environments.pull_requests[-1].probe_timeout.ToTimedelta() == timedelta(seconds=30)
 
+    # Non-positive probe_timeout values are sent on the wire so the server rejects them (matching Go).
+    for non_positive, want_delta in (
+        (0, timedelta(0)),
+        (-1, timedelta(seconds=-1)),
+        (timedelta(0), timedelta(0)),
+        (timedelta(seconds=-1), timedelta(seconds=-1)),
+    ):
+        await client.check_image_pull(img, probe_timeout=non_positive)
+        assert fakes.environments.pull_requests[-1].probe_timeout.ToTimedelta() == want_delta
+
     # Invalid probe_timeout values are rejected locally before any RPC.
     before = len(fakes.environments.pull_requests)
     for bad, exc_type in (
         (True, TypeError),
+        (False, TypeError),
         ("10", TypeError),
         (float("inf"), ValueError),
+        (float("-inf"), ValueError),
         (float("nan"), ValueError),
+        (1e20, ValueError),
+        (-1e20, ValueError),
+        (1e308, ValueError),
+        (10**400, ValueError),
+        (-(10**400), ValueError),
         (1e-9, ValueError),
+        (-1e-9, ValueError),
+        (Fraction(1, 10**400), ValueError),
+        (Fraction(-1, 10**400), ValueError),
     ):
-        with pytest.raises(exc_type):
+        with pytest.raises(exc_type, match="probe_timeout"):
             await client.check_image_pull(img, probe_timeout=bad)  # type: ignore[arg-type]
     assert len(fakes.environments.pull_requests) == before
 
