@@ -137,18 +137,21 @@ errors propagate via `toGRPCError`), and `warmSelector` merges the selector (`Fa
 conflict). `DeriveImageTemplate` runs next (`InvalidArgument` on failure).
 
 `CheckImagePull` calls `listedNodes` on the merged selector. If `ListWorkers` returns
-`PermissionDenied`, it falls back to `capNodes = 1` so clusters without the global viewer role can
-still probe one node. Any other `listedNodes` error (including `FailedPrecondition` when no active
-worker matches) propagates via `toGRPCError`, matching `WarmImage`.
+`PermissionDenied`, it falls back to `capNodes = 1` and keys `warmSlots` on the base template's
+selector so clusters without the global viewer role can still probe one node while distinct caller
+`worker_selector` values share that cap and cannot grow `warmSlots`. Any other `listedNodes` error
+(including `FailedPrecondition` when no active worker matches) propagates via `toGRPCError`,
+matching `WarmImage`.
 
 A single child context `pctx` bounded by `probe_timeout` wraps `slots.acquire` and all probe calls
 so a stuck `WarmImage` round cannot hang a probe indefinitely when the caller sets no gRPC deadline.
-`CheckImagePull` acquires one slot from `warmSlots` using key `selectorKey(mergedSelector)` and
-limit `capNodes * s.warmMaxProbesPerNode()` (default 2 per node). It generates one shared name
-`pull-probe-<16 hex>` (27 characters, independent of base template length and within 63 characters)
-for both the ephemeral template and the probe actor. Using 16 hex digits avoids the `-<12 hex>`
-suffix shape of `<base>-<digest12>` that `internal/reporter` (`templateOf`) and #222 (`TG-A`) use to
-recognize derived templates. On the derived template copy, it sets
+`CheckImagePull` acquires one slot from `warmSlots` using key `selectorKey(mergedSelector)` (or
+`selectorKey(baseTmpl.GetWorkerSelector().GetMatchLabels())` when `ListWorkers` returned
+`PermissionDenied`) and limit `capNodes * s.warmMaxProbesPerNode()` (default 2 per node). It
+generates one shared name `pull-probe-<16 hex>` (27 characters, independent of base template length
+and within 63 characters) for both the ephemeral template and the probe actor. Using 16 hex digits
+avoids the `-<12 hex>` suffix shape of `<base>-<digest12>` that `internal/reporter` (`templateOf`)
+and #222 (`TG-A`) use to recognize derived templates. On the derived template copy, it sets
 `snapshot_config.golden_snapshot_config.mode` to `GOLDEN_SNAPSHOT_MODE_DISABLED`, sets
 `preferred_fidelity` to `SNAPSHOT_FIDELITY_MEMORY` whenever it is `SNAPSHOT_FIDELITY_UNSPECIFIED`
 (including when `snapshot_config` is nil, for compatibility with fakes and older servers;
@@ -198,8 +201,9 @@ is not called). On definitive `CreateActor` refusal, it skips actor deletion. Wh
 created or actor deletion succeeds or returns `NotFound`, it calls `DeleteActorTemplate` using the
 template's UID precondition (treating `ate.ErrNotFound` as deleted and retrying transient `Aborted`,
 `Unavailable`, and `ResourceExhausted`). On a cut-off `CreateActorTemplate` with no UID yet, it
-attempts `DeleteActorTemplate` with an empty UID. Any leftover name is logged and returned in
-`undeleted_actor` or `undeleted_template`.
+attempts `DeleteActorTemplate` with an empty UID and rechecks across `warmLateCreateSettle` when
+`DeleteActorTemplate` observes `NotFound` so a late-committing template is deleted. Any leftover
+name is logged with its atespace and returned in `undeleted_actor` or `undeleted_template`.
 
 ### Pull-probe deduplication key and RPC shape (`PC-B`)
 

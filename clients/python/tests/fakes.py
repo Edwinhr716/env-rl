@@ -142,6 +142,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         self.domain_nodes: dict[str, list[str]] = {}
         self._domain_counter: dict[str, int] = {}
         self.node_slots: dict[str, int] = {}
+        self.node_cache_bytes: dict[str, int] = {}
         self.deny_list_workers = False
         # How many ListPlacementDomains calls answer UNAVAILABLE first.
         self.list_unavailable_first = 0
@@ -200,6 +201,12 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         self.probe_unimplemented = False
         self.probe_fail: tuple[grpc.StatusCode, str] | None = None
         self.probe_delay_s = 0.0
+        # CheckImagePull state: recorded requests/deadlines and scripted replies.
+        self.pull_requests: list[env_pb2.CheckImagePullRequest] = []
+        self.pull_deadlines: list[float | None] = []
+        self.pull_unimplemented = False
+        self.pull_fail: tuple[grpc.StatusCode, str] | None = None
+        self.pull_responses: dict[str, env_pb2.CheckImagePullResponse] = {}
 
     async def _check_auth(self, context) -> None:
         if self.required_auth_token is None:
@@ -758,6 +765,7 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
                 name=f"pool-{name}", worker_namespace="ate-system",
                 nodes=len(set(self.domain_nodes[name])), workers=len(self.domain_nodes[name]),
                 node_slots=self.node_slots.get(name, 0),
+                node_cache_bytes=self.node_cache_bytes.get(name, 0),
             )
             d.selector["ate-env/domain"] = name
         return resp
@@ -916,6 +924,24 @@ class FakeEnvironmentService(env_pb2_grpc.EnvironmentServiceServicer):
         if self.warm_waited:
             coverage.waited.FromTimedelta(timedelta(seconds=self.warm_waited))
         yield env_pb2.WarmImageEvent(coverage=coverage)
+
+    async def CheckImagePull(self, request, context):
+        await self._check_auth(context)
+        self.pull_requests.append(request)
+        rem = context.time_remaining()
+        self.pull_deadlines.append(rem if rem is not None and rem < 1e9 else None)
+        if self.pull_unimplemented:
+            await context.abort(grpc.StatusCode.UNIMPLEMENTED, "CheckImagePull is unimplemented")
+        if self.pull_fail is not None:
+            await context.abort(*self.pull_fail)
+        if request.rootfs_image in self.pull_responses:
+            return self.pull_responses[request.rootfs_image]
+        resp = env_pb2.CheckImagePullResponse(
+            status=env_pb2.PULL_CHECK_STATUS_OK,
+            node="node-1",
+        )
+        resp.duration.FromTimedelta(timedelta(milliseconds=50))
+        return resp
 
     async def GetServerInfo(self, request, context):
         await self._check_auth(context)

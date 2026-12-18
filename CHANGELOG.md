@@ -7,6 +7,14 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `EnvironmentService.CheckImagePull` RPC, Go client (`Client.CheckImagePull`),
+  and Python client (`Client.check_image_pull`, `PullCheckStatus`,
+  `PullCheckResult`) to verify worker-node registry pull access for a
+  digest-pinned `rootfs_image` via a bounded ephemeral probe without starting a
+  golden snapshot bake or leaving derived templates behind; and
+  `PlacementDomain.node_cache_bytes` across the proto, Go/Python clients,
+  `ImagePlacement.from_dict`, and `ate-env placement-domains` (both the JSON
+  integer field and a `CACHE` table column) (#285, issue #230).
 - `integrations/openhands`: add `AteEnvWorkspace.api_token_file` and
   `ClusterConfig.auth_token_file` backed by `ate_env_rl.resolve_auth_token_source`,
   with `SUBSTRATE_ENV_AUTH_TOKEN` and `SUBSTRATE_ENV_AUTH_TOKEN_FILE` fallback
@@ -719,6 +727,9 @@ user needs to know across them.
   instant queries as before, and `-interval` takes no window.
 
 ### Changed
+- `ate-env-api`: `WarmImage` and `CheckImagePull` probe polling (`waitRunning`)
+  now stops immediately on control-plane `PermissionDenied` or `Unauthenticated`
+  errors instead of retrying until the probe timeout (#285).
 - OpenHands (`integrations/openhands`): `AteEnvWorkspace` now probes sandbox
   liveness and identity via `Client.probe` alongside `/health`. After its first
   health wait succeeds, the workspace probes once with a 10 s deadline to keep

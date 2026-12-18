@@ -93,4 +93,5 @@ var SpanOperationsForTest = []string{
 	opEnsureImageTemplate,
 	opListPlacementDomains,
 	opWarmImage,
+	opCheckImagePull,
 }
