@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from fractions import Fraction
 
 import grpc.aio
 import pytest
@@ -41,6 +42,7 @@ from ate_env_rl._gen.ateenv.v1alpha import env_pb2, env_pb2_grpc, guest_pb2_grpc
 from ate_env_rl.client import (
     _MAX_GRPC_RECV_BYTES,
     _auth_interceptors,
+    _grpc_timeout,
     _normalize_target,
 )
 
@@ -689,8 +691,9 @@ async def test_eg46_timeout_is_the_grpc_deadline(fake_stack):
 
 async def test_eg46_timeout_takes_seconds_or_timedelta(fake_stack):
     """EG-46, timeout= values: a timedelta is sent as its seconds. A value of
-    another type is TypeError, and a negative or NaN one ValueError, both
-    naming timeout and raised before any RPC."""
+    another type is TypeError. A negative, NaN or infinite one, or a number
+    too large for a float, is ValueError. Both errors name timeout and are
+    raised before any RPC."""
     client, fakes = fake_stack
     server = fakes.environments
     env = await client.create("dev1")
@@ -705,6 +708,9 @@ async def test_eg46_timeout_takes_seconds_or_timedelta(fake_stack):
         (True, TypeError),
         (-1, ValueError),
         (float("nan"), ValueError),
+        (float("inf"), ValueError),
+        (float("-inf"), ValueError),
+        (10**400, ValueError),
         (timedelta(seconds=-1), ValueError),
     ]
     for bad, error in bad_values:
@@ -714,6 +720,68 @@ async def test_eg46_timeout_takes_seconds_or_timedelta(fake_stack):
             await client.check_egress("dev1", ["pypi.org"], timeout=bad)
     assert len(server.egress_deadlines) == 2
     assert server.egress_waits == [False]
+
+
+def test_eg46_grpc_timeout_accepted_values():
+    """EG-46: None sets no deadline. A finite number of seconds, zero or more,
+    and a timedelta come back as float seconds."""
+    assert _grpc_timeout(None) is None
+    accepted = [
+        (0, 0.0),
+        (1.5, 1.5),
+        (30, 30.0),
+        (Fraction(1, 4), 0.25),
+        (timedelta(0), 0.0),
+        (timedelta(seconds=2), 2.0),
+        (timedelta(milliseconds=1500), 1.5),
+    ]
+    for value, seconds in accepted:
+        got = _grpc_timeout(value)
+        assert isinstance(got, float) and got == seconds, value
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        float("inf"),
+        float("-inf"),
+        float("nan"),
+        10**400,
+        -(10**400),
+        Fraction(10**400),
+        10**5000,
+        -(10**5000),
+        -1,
+        -0.5,
+        Fraction(-1, 10**400),
+        Fraction(-1, 10**5000),
+        timedelta(seconds=-1),
+    ],
+    ids=[
+        "inf",
+        "-inf",
+        "nan",
+        "10**400",
+        "-10**400",
+        "Fraction(10**400)",
+        "10**5000",
+        "-10**5000",
+        "-1",
+        "-0.5",
+        "Fraction(-1, 10**400)",
+        "Fraction(-1, 10**5000)",
+        "-1s",
+    ],
+)
+def test_eg46_grpc_timeout_rejected_values(bad):
+    """EG-46: a negative, NaN or infinite timeout, or a number too large for a
+    float, is ValueError with the message of the other timeout errors. A
+    negative number that a float rounds to -0.0 is refused too. The message
+    is short: it does not print a number of hundreds of digits (10**400), or
+    one above the 4300-digit limit of int to str (10**5000)."""
+    message = "^ate_env_rl: timeout must be a finite number of seconds, zero or more, not .{1,60}$"
+    with pytest.raises(ValueError, match=message):
+        _grpc_timeout(bad)
 
 
 async def test_eg16_empty_egress_policy_is_sent(fake_stack):
