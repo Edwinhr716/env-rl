@@ -1485,9 +1485,11 @@ class SubstrateBackendDriver(BackendDriver):
                     logger.warning(
                         "Warm actor %s not found on server, dropping from pool", actor_id
                     )
-                    await self._ttl.report_warm_claim_not_found_async(actor_id)
-                    with self._lock:
-                        self._owned_actors.pop(actor_id, None)
+                    try:
+                        await self._ttl.report_warm_claim_not_found_async(actor_id)
+                    finally:
+                        with self._lock:
+                            self._owned_actors.pop(actor_id, None)
                     continue
                 except Exception as e:
                     # Put back on unexpected error and raise; the claim above
