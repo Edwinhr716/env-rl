@@ -291,9 +291,10 @@ func parseWarmOptions(req *ateenvv1alpha.WarmImageRequest, maxPerNode int) (warm
 // database queues, a create a few seconds after the derived template was
 // made) are retried within the probe's timeout, so one api-server restart
 // does not fail every probe of a round, and with it the call. A probe's
-// delete is retried too; a probe still there when the budget ends, which a
-// CRASHED probe is because Substrate cannot delete one today, is listed in
-// the coverage's undeleted_probes for the caller to sweep. A probe with a
+// delete is retried too; a probe still there when the budget ends (for example
+// on an older control plane that refuses to delete a CRASHED probe, though
+// Substrate v1.1.0 accepts CRASHED deletes) is listed in the coverage's
+// undeleted_probes for the caller to sweep. A probe with a
 // create attempt that was cut off can still be committed by the control
 // plane after its delete, even when a later attempt was confirmed: its
 // delete is repeated for a short settle window, and before the round gives
@@ -886,9 +887,9 @@ func (s *Server) waitRunning(ctx context.Context, atespace, id string, timeout t
 // within warmDeleteTimeout. Aborted, Unavailable and ResourceExhausted, the
 // failures a control plane under load hands 3 to 13% of deletes, are retried
 // with backoff; a probe that never existed is fine. The error returned is a
-// probe still there, logged here and listed in the coverage for a sweep. A
-// CRASHED probe (a resume that failed) is one: Substrate refuses to delete it
-// today (its DeleteVolumes prerequisite is not met), and that refusal is
+// probe still there, logged here and listed in the coverage for a sweep.
+// Substrate v1.1.0 accepts DeleteActor on CRASHED probes, though older control
+// planes may still refuse it with FailedPrecondition, and that refusal is
 // final.
 //
 // For an uncertain probe (a create attempt was cut off), a probe that is gone
@@ -901,6 +902,14 @@ func (s *Server) waitRunning(ctx context.Context, atespace, id string, timeout t
 func (s *Server) deleteWarmProbe(ctx context.Context, atespace, id string, uncertain bool) error {
 	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), warmDeleteTimeout.Load())
 	defer cancel()
+	return s.deleteWarmProbeWithContext(dctx, atespace, id, uncertain)
+}
+
+// deleteWarmProbeWithContext runs deleteWarmProbe's retry and late-create
+// settle logic within the caller-provided detached context dctx so callers
+// such as CheckImagePull can share one warmDeleteTimeout budget across actor
+// and template cleanup.
+func (s *Server) deleteWarmProbeWithContext(dctx context.Context, atespace, id string, uncertain bool) error {
 	wait, retryMax := warmRetryInitial.Load(), warmRetryMax.Load()
 	rechecks := 0
 	settle := warmLateCreateSettle.Load()

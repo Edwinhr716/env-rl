@@ -7,6 +7,14 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `EnvironmentService.CheckImagePull` RPC, Go client (`Client.CheckImagePull`),
+  and Python client (`Client.check_image_pull`, `PullCheckStatus`,
+  `PullCheckResult`) to verify worker-node registry pull access for a
+  digest-pinned `rootfs_image` via a bounded ephemeral probe without starting a
+  golden snapshot bake or leaving derived templates behind; and
+  `PlacementDomain.node_cache_bytes` across the proto, Go/Python clients,
+  `ImagePlacement.from_dict`, and `ate-env placement-domains` (both the JSON
+  integer field and a `CACHE` table column) (issue #230).
 - `integrations/openhands`: add `AteEnvWorkspace.api_token_file` and
   `ClusterConfig.auth_token_file` backed by `ate_env_rl.resolve_auth_token_source`,
   with `SUBSTRATE_ENV_AUTH_TOKEN` and `SUBSTRATE_ENV_AUTH_TOKEN_FILE` fallback
