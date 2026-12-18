@@ -1959,6 +1959,19 @@ user needs to know across them.
   stays as a re-export of the new module, with the same names.
 
 ### Fixed
+- `clients/python`: fixed two two-loop TTL renewal cancellation races and
+  closed-loop pending-call cleanup in `SubstrateBackendDriver` and
+  `_TtlRenewalController`. Cancelling `release_async`, `unwarm_pool_async`, or
+  `resize_pool_async` while awaiting `restore_after_failed_delete_async` now
+  restores TTL renewal on the controller loop. Cancelling `acquire_async` while
+  awaiting `report_warm_claim_not_found_async` now removes the expired actor
+  from `_owned_actors` and the renewal set and records the pooled loss once.
+  `recover_if_loop_closed` now resolves stale `_pending_calls` and
+  `_pending_teardown_futs` for the abandoned injected loop, removes those
+  teardown targets from `_entries`, and records their teardown generations in
+  both the non-empty and empty-entries paths
+  (`docs/plans/fleet-sdk/acceptance-criteria.md`, FL-42, FL-45, FL-48, FL-49,
+  Ref #132).
 - `clients/go`: a follow of the output (`Run` without `Poll`, `Wait`) no
   longer reopens the stream when a server failure such as `PermissionDenied`
   arrives as the output window ends. It returns the failure from that attempt,
