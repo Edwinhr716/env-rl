@@ -740,11 +740,9 @@ user needs to know across them.
   (port 53), default `SandboxConfig` versions move to `gvisor-default` `v9` and
   `microvm` `v3` (suspended actors on `v2`/`v6`/`v7` resume without memory,
   keeping files), and `gs://` `storage_location` bucket-plus-path length is
-  capped at 338 characters. Known limitation: when an actor is larger than every
-  eligible worker, Substrate `v1.1.0` returns `the actor is larger than every
-  eligible worker` instead of `no worker has room for the actor`;
-  `routerNoCapacity` does not match that new string yet, so the call waits for
-  the wake budget and omits the `ate-env-start-failure: no-capacity` trailer.
+  capped at 338 characters. When an actor is larger than every eligible worker,
+  Substrate `v1.1.0` returns `the actor is larger than every eligible worker`
+  instead of `no worker has room for the actor`.
 - `integrations/harbor`: guest filesystem `PermissionDeniedError` and
   `InvalidArgumentError` rejections on file operations and guest
   concurrent-process limit `RESOURCE_EXHAUSTED` rejections on command calls now
@@ -1934,6 +1932,14 @@ user needs to know across them.
   stays as a re-export of the new module, with the same names.
 
 ### Fixed
+- `ate-env-api`: a guest call to an environment that is larger than every
+  eligible worker now counts as no-capacity. Substrate `v1.1.0` answers `the
+  actor is larger than every eligible worker` for it, and `ate-env-api` matched
+  only `no worker has room for the actor`. With `-wake-no-capacity-grace`, the
+  call now fails after the grace with `ResourceExhausted` and the
+  `ate-env-start-failure: no-capacity` trailer. Before, it waited the whole
+  `-wake-budget` and had no trailer. Without the grace the call still waits the
+  wake budget (`docs/plans/ate-env-api/acceptance-criteria.md`, `WF-25`, issue #255).
 - `clients/python`: `Client`, `SubstrateBackendDriver`, and the `reap_by_label`,
   `reap_orphans`, and `verify_by_label` helpers (sync and async) now unwrap
   `ate_env_rl.config.SecretStr` bearer tokens (such as `FleetConfig.auth_token`)
