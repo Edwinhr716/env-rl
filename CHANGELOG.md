@@ -7,6 +7,15 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `integrations/uni-agent`: route `AteEnvSandbox` with the default
+  `auth_token_env="SUBSTRATE_ENV_AUTH_TOKEN"` through
+  `ate_env_rl.resolve_auth_token_source()` so `SUBSTRATE_ENV_AUTH_TOKEN_FILE`
+  works and reloads on atomic replace across `_client_for` (keyed by
+  `(endpoint, token or "", token_file)`) and the detached Ray
+  `_SandboxCoordinator` actor (receiving plain-`str` keyword-only `token_file`),
+  while keeping custom `auth_token_env` values isolated from both default
+  variables (`docs/plans/uni-agent/acceptance-criteria.md`, UA-16 to UA-18;
+  Ref #226).
 - `clients/python`: export `resolve_auth_token_source` and `AuthTokenSource`
   from `ate_env_rl` and `ate_env_rl.client` to back `Client` and downstream
   integrations with one bearer-token and token-file resolution path (thread-safe
