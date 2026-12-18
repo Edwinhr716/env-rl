@@ -439,9 +439,11 @@ PreflightStatus = Literal["ok", "failed", "skipped"]
 class PreflightCheck:
     """One check of ``preflight_report()`` (FL-1).
 
-    ``name`` is ``connectivity``, ``placement``, or ``image:<image>``.
-    ``status`` is ``ok``, ``failed``, or ``skipped`` (the server lacks the
-    RPC, or the connectivity check failed); ``detail`` says what was seen.
+    ``name`` is ``connectivity``, ``placement``, ``image:<image>``,
+    ``labels``, ``time_to_live``, ``disk`` / ``disk:*``, or ``pull`` /
+    ``pull:*``. ``status`` is ``ok``, ``failed``, or ``skipped`` (the server
+    lacks the RPC, or the connectivity check failed); ``detail`` says what
+    was seen.
     """
 
     name: str
