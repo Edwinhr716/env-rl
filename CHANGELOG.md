@@ -2001,6 +2001,13 @@ user needs to know across them.
   stays as a re-export of the new module, with the same names.
 
 ### Fixed
+- `ate-env-api`: `ProbeEnvironment` now returns `RUNNING` and
+  `GUEST_PROBE_UNREACHABLE` when a probe try returns `Canceled` at or after
+  `ProbeRunningBudget` expiry while the caller context is live. Before, a try
+  that returned `Canceled` at the exact budget deadline before Go's context
+  timer set `tryCtx.Err()` returned `Canceled` instead, unlike budget-capped
+  re-reads (`docs/plans/ate-env-api/acceptance-criteria.md`, `AE-26`, `AE-32`,
+  #267, Ref #140).
 - `clients/python`: fixed two two-loop TTL renewal cancellation races and
   closed-loop pending-call cleanup in `SubstrateBackendDriver` and
   `_TtlRenewalController`. Cancelling `release_async`, `unwarm_pool_async`, or
