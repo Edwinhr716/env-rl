@@ -142,6 +142,14 @@ _INT32_MAX = 2**31 - 1
 # ListEnvironments page of 4,096-byte crash reasons fits.
 _MAX_GRPC_RECV_BYTES = 32 * 1024 * 1024
 
+# The largest timeout the SDK accepts: 100 years of 365 days, which is
+# 3,153,600,000 seconds. The bound is fixed, so the same value passes or
+# fails on every day. grpc fails a call with DEADLINE_EXCEEDED, and does not
+# send it, when time.time() + timeout reaches 2**63 nanoseconds, which is
+# 11 April 2262 (measured with grpcio 1.85.0 and 1.86.0). 100 years stays
+# below that until 2162.
+_MAX_TIMEOUT_S = 100 * 365 * 24 * 60 * 60
+
 
 def _as_timedelta(value: float | timedelta) -> timedelta:
     """A duration argument, seconds or a timedelta, as a timedelta.
@@ -162,21 +170,48 @@ def _grpc_timeout(timeout: float | timedelta | None) -> float | None:
     """A ``timeout`` argument, seconds or a timedelta, as gRPC deadline seconds.
 
     None sets no deadline. A value that is neither a number nor a timedelta
-    is refused with TypeError, and a negative or NaN one with ValueError,
-    before any RPC, rather than failing inside grpc.
+    is refused with TypeError. A negative, NaN or infinite one is refused with
+    ValueError, and so is a number too large for a float. A finite one above
+    100 years (``_MAX_TIMEOUT_S``, 3,153,600,000 seconds) is refused with
+    ValueError too, and exactly 100 years is accepted. Each error is raised
+    before any RPC. grpc does not send a call whose timeout is infinite or
+    ends after 11 April 2262: it fails it with DEADLINE_EXCEEDED.
     """
     if timeout is None:
         return None
     if isinstance(timeout, timedelta):
         seconds = timeout.total_seconds()
     elif isinstance(timeout, numbers.Real) and not isinstance(timeout, bool):
-        seconds = float(timeout)
+        try:
+            seconds = float(timeout)
+        except OverflowError:
+            # The value is not printed: it can have thousands of digits.
+            raise ValueError(
+                "ate_env_rl: timeout must be a finite number of seconds, zero or more,"
+                " not a number that a float cannot hold"
+            ) from None
+        if seconds == 0 and timeout < 0:
+            # A negative number too small for a float becomes -0.0, and
+            # -0.0 < 0 is false. The value is not printed: it can have
+            # thousands of digits.
+            raise ValueError(
+                "ate_env_rl: timeout must be a finite number of seconds, zero or more,"
+                " not a negative number that a float rounds to zero"
+            )
     else:
         raise TypeError(
             f"ate_env_rl: timeout takes seconds or a timedelta, not {type(timeout).__name__}"
         )
-    if math.isnan(seconds) or seconds < 0:
-        raise ValueError(f"ate_env_rl: timeout must be zero or more seconds, not {timeout!r}")
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError(
+            f"ate_env_rl: timeout must be a finite number of seconds, zero or more, not {timeout!r}"
+        )
+    if seconds > _MAX_TIMEOUT_S:
+        # The float is printed: the value itself can have thousands of digits.
+        raise ValueError(
+            f"ate_env_rl: timeout must be at most {_MAX_TIMEOUT_S} seconds (100 years),"
+            f" not {seconds!r} seconds"
+        )
     return seconds
 
 
@@ -1315,9 +1350,10 @@ class Client:
         for the feature ``egress_policy_wait`` first.
 
         ``timeout`` (seconds or a ``timedelta``) is the gRPC deadline of the
-        call. None, the default, sets none. A negative or NaN value is
-        ``ValueError`` and a value of another type is ``TypeError``, before
-        any RPC.
+        call. None, the default, sets none. A negative, NaN or infinite value,
+        a number too large for a float, or a value above 100 years
+        (3,153,600,000 seconds) is ``ValueError`` and a value of another type
+        is ``TypeError``, before any RPC.
 
         A rule Substrate would refuse is ``InvalidArgumentError`` and changes
         nothing, and an environment that does not exist is
