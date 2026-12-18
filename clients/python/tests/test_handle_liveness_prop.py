@@ -27,8 +27,9 @@ Scope note:
 - Sticky-loss monotonicity, probe counts, 10 s internal probe deadlines,
   UNIMPLEMENTED suppression, fill-probe coalescing and cancellation, and
   close_async vs _end_release ordering are verified as direct invariants.
-- Sync exec, write_file, read_file_bytes, is_alive, and SandboxFleet stay
-  covered by the existing FL-58 and FL-89 to FL-99 unit tests.
+- Sync exec, write_file, read_file_bytes, check_egress, is_alive, recycle,
+  and SandboxFleet stay covered by the existing FL-58 and FL-89 to FL-99
+  unit tests.
 """
 
 from __future__ import annotations
@@ -2240,6 +2241,28 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
         task = self.loop.create_task(_call())
         return _FillWaiter(op=op, task=task, next_hook=next_hook, first_results=first_results)
 
+    def _run_non_blocking(
+        self, task: asyncio.Task[Any], probes_before: int, label: str
+    ) -> Any:
+        """Spin a task expected to finish without probing; cancel on stall to avoid deadlocks."""
+        blocked = False
+        res: Any = None
+        try:
+            self.loop.run_until_complete(_spin())
+            blocked = not task.done()
+            if not blocked:
+                res = task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+                self.loop.run_until_complete(asyncio.gather(task, return_exceptions=True))
+
+        assert not blocked and self.client.probe_calls[probes_before:] == [], (
+            f"{label} triggered a fill probe "
+            f"(blocked={blocked}, probes={self.client.probe_calls[probes_before:]})"
+        )
+        return res
+
     @precondition(lambda self: self.model is not None and not self.model.closed and len(self.waiters) < 4)
     @rule(
         op=st.sampled_from(("exec_str", "exec_list", "write", "read")),
@@ -2254,8 +2277,7 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
 
         if m.has_guest_reached() or m.probe_unimplemented:
             waiter = self._make_waiter_task(op)
-            res = self.loop.run_until_complete(waiter.task)
-            assert self.client.probe_calls[probes_before:] == []
+            res = self._run_non_blocking(waiter.task, probes_before, f"start_fill_waiter({op})")
             self._check_waiter_result(op, res)
             return
 
@@ -2557,23 +2579,8 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
 
         # Spin via create_task instead of run_until_complete(coro) so a buggy fill probe
         # fails fast instead of deadlocking when fill_gate is currently held unset.
-        blocked = False
-        res: Any = None
         task = self.loop.create_task(coro)
-        try:
-            self.loop.run_until_complete(_spin())
-            blocked = not task.done()
-            if not blocked:
-                res = task.result()
-        finally:
-            if not task.done():
-                task.cancel()
-                self.loop.run_until_complete(asyncio.gather(task, return_exceptions=True))
-
-        assert not blocked and self.client.probe_calls[probes_before:] == [], (
-            f"non_eligible_call({kind}) triggered a fill probe "
-            f"(blocked={blocked}, probes={self.client.probe_calls[probes_before:]})"
-        )
+        res = self._run_non_blocking(task, probes_before, f"non_eligible_call({kind})")
         if kind == "exec_str_nz":
             assert res.exit_code == 1
         elif kind == "exec_list_nz":
@@ -2842,6 +2849,13 @@ def test_guest_error_matrix() -> None:
         uid="u1",
         guest_boot_id="",
     )
+    crashed_empty_reason_probe = ProbeResult(
+        status=EnvironmentStatus.CRASHED,
+        crash_reason="",
+        guest=GuestProbe.NOT_PROBED,
+        uid="u1",
+        guest_boot_id="",
+    )
 
     try:
         # 1. Every operation x every guest error case on a fresh handle, verified via recycle.
@@ -2850,9 +2864,12 @@ def test_guest_error_matrix() -> None:
             for case in _GUEST_ERR_CASES:
                 norm_op = "exec" if op in ("exec_str", "exec_list") else op
                 triggers = _err_triggers_probe(norm_op, case)
-                probe_variants: tuple[ProbeResult | None, ...] = (
-                    (alive_probe, crashed_probe) if triggers else (None,)
-                )
+                if not triggers:
+                    probe_variants: tuple[ProbeResult | None, ...] = (None,)
+                elif case.is_start_error and case.start_reason == "crashed":
+                    probe_variants = (alive_probe, crashed_probe, crashed_empty_reason_probe)
+                else:
+                    probe_variants = (alive_probe, crashed_probe)
                 for probe_outcome in probe_variants:
                     handle, env, m = acquire_fresh(alive_probe)
                     orig = case.factory()
@@ -2934,8 +2951,14 @@ def test_guest_error_matrix() -> None:
             loop.run_until_complete(fleet.recycle(handle))
 
         # Non-RUNNING UNREACHABLE probes are not lost in lost_sandbox_error (FL-92).
-        for status in (EnvironmentStatus.SUSPENDED, EnvironmentStatus.PAUSED):
-            handle, env, _m = acquire_fresh(alive_probe)
+        for status in (
+            EnvironmentStatus.UNSPECIFIED,
+            EnvironmentStatus.RESUMING,
+            EnvironmentStatus.SUSPENDING,
+            EnvironmentStatus.SUSPENDED,
+            EnvironmentStatus.PAUSED,
+        ):
+            handle, env, m = acquire_fresh(alive_probe)
             orig = SandboxUnavailableError("down", status="grpc UNAVAILABLE")
             env.guest_queue.append(orig)
             client.probe_queue.append(
@@ -2953,7 +2976,9 @@ def test_guest_error_matrix() -> None:
             with pytest.raises(SandboxUnavailableError) as exc_info:
                 loop.run_until_complete(handle.exec_async("echo non-running-unreachable"))
             assert exc_info.value is orig
+            rel_before = len(driver.release_calls)
             loop.run_until_complete(fleet.recycle(handle))
+            assert driver.release_calls[rel_before:] == [(m.env_id, False)]
 
         # 3. Every is_alive_async error table entry on a fresh handle.
         for spec in _IS_ALIVE_ERR_TABLE:
@@ -3147,6 +3172,74 @@ def _verify_fill_probe_guards() -> None:
     finally:
         m.teardown()
 
+    # 1c. Mid-tick re-entry after state.task finishes but before the waiter's finally pops
+    # _fill_probes[loop] must start a fresh fill probe instead of re-awaiting the done task.
+    m = _FillProbeAndSuppressionMachine()
+    try:
+        m.init_state(seed_uid=False, init_probe=("result", suspended_u1))
+        m.start_fill_waiter("exec_str", ("result", suspended_u1))
+        assert m.handle is not None and m.runtime is not None and m.env is not None
+        assert m.fill_gate is not None and m.model is not None
+        w1 = m.waiters.pop()
+        gate1 = m.fill_gate
+        m.fill_gate = None
+        m.fill_probe_call = None
+        m.fill_outcome = None
+
+        async def _mid_tick_reenter() -> tuple[ExecResult, Any, int]:
+            assert m.handle is not None and m.runtime is not None and m.env is not None
+            gate1.set()
+            # One turn runs state1.task to completion; w1's shield continuation is queued behind us.
+            await asyncio.sleep(0)
+            state1 = m.runtime._fill_probes.get(m.loop)
+            assert state1 is not None and state1.task.done() and not w1.task.done()
+            probes_before = len(m.client.probe_calls)
+            m.env.guest_queue.append((0, False))
+            m.client.probe_queue.append((reachable_u1_b1, None))
+            res2 = await m.handle.exec_async("echo mid-tick")
+            res1 = await w1.task
+            return res2, res1, probes_before
+
+        res2, res1, probes_before = m.loop.run_until_complete(_mid_tick_reenter())
+        assert res2.exit_code == 0 and res2.timed_out is False
+        m._check_waiter_result(w1.op, res1)
+        assert m.client.probe_calls[probes_before:] == [(m.model.env_id, _INTERNAL_PROBE_TIMEOUT_S)]
+        assert m.env._guest_reached is True and m.env._guest_boot_id == "b1"
+        assert m.loop not in m.runtime._fill_probes
+        assert not m.client.probe_queue
+    finally:
+        m.teardown()
+
+    # 1d. Short-circuit while a fill probe is already in flight: once guest_reached or
+    # probe_unimplemented flips, a new eligible call must return without waiting or probing.
+    for flip_kind in ("guest_reached", "probe_unimplemented"):
+        m = _FillProbeAndSuppressionMachine()
+        try:
+            m.init_state(seed_uid=False, init_probe=("result", suspended_u1))
+            m.start_fill_waiter("exec_str", ("result", suspended_u1))
+            if flip_kind == "guest_reached":
+                m.explicit_is_alive(5.0, ("result", reachable_u1_b1))
+            else:
+                m.trigger_loss_or_crash_probe("loss_unavail", ("err", "unimpl"))
+            m.start_fill_waiter("write", ("result", reachable_u1_b1))
+            m.complete_fill_probe()
+            assert m.runtime is not None and m.loop not in m.runtime._fill_probes
+        finally:
+            m.teardown()
+
+    # 1e. Cancelling one of two waiters on a coalesced fill probe must keep the probe running
+    # for the remaining waiter.
+    m = _FillProbeAndSuppressionMachine()
+    try:
+        m.init_state(seed_uid=False, init_probe=("result", suspended_u1))
+        m.start_fill_waiter("exec_str", ("result", reachable_u1_b1))
+        m.start_fill_waiter("write", ("result", suspended_u1))
+        m.cancel_one_waiter(0)
+        m.complete_fill_probe()
+        assert m.runtime is not None and m.loop not in m.runtime._fill_probes
+    finally:
+        m.teardown()
+
     # 2. Queued fill probe must re-check _closed, _probe_unimplemented, and _has_guest_reached on entry.
     for kind in ("close", "unimpl", "is_alive_reachable"):
         m = _FillProbeAndSuppressionMachine()
@@ -3201,7 +3294,9 @@ def test_handle_liveness_and_recycle_prop() -> None:
     """FL-58, FL-89, FL-90, FL-91, FL-92, FL-93, FL-95, FL-97, FL-99: stateful handle liveness and sticky recycle."""
     run_state_machine_as_test(
         _HandleLivenessMachine,
-        settings=settings(max_examples=250, stateful_step_count=18, deadline=None),
+        settings=settings(
+            max_examples=250, stateful_step_count=18, deadline=None, report_multiple_bugs=False
+        ),
     )
 
 
@@ -3210,5 +3305,7 @@ def test_fill_probe_and_suppression_prop() -> None:
     _verify_fill_probe_guards()
     run_state_machine_as_test(
         _FillProbeAndSuppressionMachine,
-        settings=settings(max_examples=250, stateful_step_count=18, deadline=None),
+        settings=settings(
+            max_examples=250, stateful_step_count=18, deadline=None, report_multiple_bugs=False
+        ),
     )
