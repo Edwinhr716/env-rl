@@ -87,8 +87,9 @@ const (
 	// or fast-path check (FailedPrecondition; the message carries the control
 	// plane's crash reason or router error).
 	StartFailureCrashed = "crashed"
-	// StartFailureNoCapacity: no worker had room to run the environment for
-	// the whole WakeNoCapacityGrace (ResourceExhausted).
+	// StartFailureNoCapacity: for the whole WakeNoCapacityGrace, no worker
+	// had room to run the environment, or the environment was larger than
+	// every eligible worker (ResourceExhausted).
 	StartFailureNoCapacity = "no-capacity"
 )
 
