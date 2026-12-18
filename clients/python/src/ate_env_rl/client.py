@@ -66,6 +66,7 @@ from .types import (
     ImageStatus,
     PlacementDomain,
     ProbeResult,
+    PullCheckResult,
     ServerInfo,
     SuspendMode,
     WarmImageCoverage,
@@ -78,6 +79,7 @@ from .types import (
     _image_status_from_pb,
     _placement_domain_from_pb,
     _probe_result_from_pb,
+    _pull_check_result_from_pb,
     _server_info_from_pb,
     _warm_coverage_from_pb,
     _warm_probe_from_pb,
@@ -1675,6 +1677,63 @@ class Client:
         if coverage is None:
             raise SandboxProtocolError("WarmImage ended without a coverage")
         return coverage
+
+    async def check_image_pull(
+        self,
+        rootfs_image: str,
+        *,
+        template_name: str | None = None,
+        template_atespace: str | None = None,
+        atespace: str | None = None,
+        worker_selector: Mapping[str, str] | None = None,
+        probe_timeout: float | timedelta | None = None,
+        timeout: float | timedelta | None = None,
+    ) -> PullCheckResult:
+        """Verify that worker nodes can pull one digest-pinned rootfs image (AE-37).
+
+        Runs one bounded ephemeral probe on ``ate-env-api`` under ``atelet``'s
+        credential provider without starting a golden snapshot bake or creating
+        a derived ``<base>-<digest12>`` template. ``timeout`` is validated with
+        ``_grpc_timeout`` before any RPC. Against an older server without the
+        RPC, raises ``RpcError`` with ``code == grpc.StatusCode.UNIMPLEMENTED``.
+        """
+        rpc_timeout = _grpc_timeout(timeout)
+        template = None
+        if template_name or template_atespace:
+            template = env_pb2.Template(name=template_name or "", atespace=template_atespace or "")
+        req = env_pb2.CheckImagePullRequest(
+            rootfs_image=rootfs_image,
+            template=template,
+            atespace=atespace or "",
+        )
+        if worker_selector:
+            req.worker_selector.update(worker_selector)
+        if probe_timeout is not None:
+            if isinstance(probe_timeout, bool):
+                raise TypeError(
+                    "ate_env_rl: probe_timeout takes seconds or a timedelta, not bool"
+                )
+            if isinstance(probe_timeout, timedelta):
+                req.probe_timeout.FromTimedelta(probe_timeout)
+            else:
+                req.probe_timeout.FromTimedelta(timedelta(seconds=probe_timeout))
+        with self._rpc_span(
+            "check_image_pull",
+            "CheckImagePull",
+            lambda: {
+                "ate_env.rootfs_image": image_ref_attr(rootfs_image),
+                "ate.template.name": template_name,
+                "ate.template.atespace": template_atespace,
+                "ate.atespace": atespace,
+            },
+        ):
+            try:
+                resp = await self._environments.CheckImagePull(
+                    req, metadata=self._auth_metadata(), timeout=rpc_timeout
+                )
+            except grpc.RpcError as e:
+                raise map_rpc_error(e) from e
+        return _pull_check_result_from_pb(resp)
 
     def env(self, id: str, *, atespace: str = DEFAULT_ATESPACE) -> Env:
         """Return a handle to an environment without checking that it exists."""
