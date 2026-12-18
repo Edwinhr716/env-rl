@@ -331,7 +331,7 @@ async def test_fl102_deduplicates_per_scope_and_selector(fake_stack, monkeypatch
     placement = {
         IMG_AR_1: {"ate-env/domain": "d0"},
         IMG_AR_2: {"ate-env/domain": "d0"},
-        IMG_AR_OTHER: {"ate-env/domain": "d0"},
+        IMG_AR_OTHER: {"ate-env/domain": "d1"},  # single selector d1 != d0 -> still unbracketed per-scope
         img_hub_1: {"ate-env/domain": "d0"},
         img_hub_2: {"ate-env/domain": "d0"},
         img_hub_d1: {"ate-env/domain": "d1"},
@@ -340,16 +340,20 @@ async def test_fl102_deduplicates_per_scope_and_selector(fake_stack, monkeypatch
         _sync_report,
         client,
         tasks,
-        cfg_kw={"image_templates": {routed_img: "fixed-tmpl"}, "placement": placement},
+        cfg_kw={
+            "image_templates": {routed_img: "fixed-tmpl"},
+            "node_selector": {"pool-class": "cpu"},
+            "placement": placement,
+        },
         check_pull=True,
     )
 
     reqs = fakes.environments.pull_requests
     assert {(r.rootfs_image, tuple(sorted(r.worker_selector.items()))) for r in reqs} == {
-        (IMG_AR_1, (("ate-env/domain", "d0"),)),
-        (IMG_AR_OTHER, (("ate-env/domain", "d0"),)),
-        (img_hub_1, (("ate-env/domain", "d0"),)),
-        (img_hub_d1, (("ate-env/domain", "d1"),)),
+        (IMG_AR_1, (("ate-env/domain", "d0"), ("pool-class", "cpu"))),
+        (IMG_AR_OTHER, (("ate-env/domain", "d1"), ("pool-class", "cpu"))),
+        (img_hub_1, (("ate-env/domain", "d0"), ("pool-class", "cpu"))),
+        (img_hub_d1, (("ate-env/domain", "d1"), ("pool-class", "cpu"))),
     }
     assert len(reqs) == 4
     for r in reqs:
@@ -367,8 +371,8 @@ async def test_fl102_deduplicates_per_scope_and_selector(fake_stack, monkeypatch
     assert [c.name for c in pull_checks] == [
         "pull:us-central1-docker.pkg.dev/proj/repo-a",
         "pull:us-central1-docker.pkg.dev/proj/repo-b",
-        "pull:docker.io[ate-env/domain=d0]",
-        "pull:docker.io[ate-env/domain=d1]",
+        "pull:docker.io[ate-env/domain=d0,pool-class=cpu]",
+        "pull:docker.io[ate-env/domain=d1,pool-class=cpu]",
     ]
     assert all(c.status == "ok" for c in pull_checks)
 
@@ -588,30 +592,32 @@ async def test_fl103_pull_undeleted_reported_and_strict_raises(fake_stack):
             status=env_pb2.PULL_CHECK_STATUS_OK,
             node="node-1",
             undeleted_actor="pull-probe-aaaa1111bbbb2222",
-            undeleted_template="pull-probe-aaaa1111bbbb2222",
+            undeleted_template="pull-probe-tttt1111uuuu2222",
         ),
         IMG_AR_OTHER: env_pb2.CheckImagePullResponse(
             status=env_pb2.PULL_CHECK_STATUS_DENIED,
             detail="403 Forbidden",
             undeleted_actor="pull-probe-cccc3333dddd4444",
-            undeleted_template="pull-probe-cccc3333dddd4444",
+            undeleted_template="pull-probe-vvvv3333wwww4444",
         ),
     }
 
-    # OK with undeleted leftovers does not fail strict=True, and still reports leftovers.
+    # OK with undeleted leftovers does not fail strict=True, and reports both actor and template.
     rep_ok = await asyncio.to_thread(
         _sync_report, client, [Task(id="a", image=IMG_AR_1)], strict=True, check_pull=True
     )
     chk_ok = rep_ok.check("pull:us-central1-docker.pkg.dev/proj/repo-a")
     assert chk_ok is not None and chk_ok.status == "ok"
-    assert "pull-probe-aaaa1111bbbb2222" in chk_ok.detail
+    assert "undeleted_actor=pull-probe-aaaa1111bbbb2222" in chk_ok.detail
+    assert "undeleted_template=pull-probe-tttt1111uuuu2222" in chk_ok.detail
 
     # Failed pull with leftovers fails report and raises PreflightError under strict=True.
     tasks = [Task(id="a", image=IMG_AR_1), Task(id="b", image=IMG_AR_OTHER)]
     rep_fail = await asyncio.to_thread(_sync_report, client, tasks, check_pull=True)
     chk_fail = rep_fail.check("pull:us-central1-docker.pkg.dev/proj/repo-b")
     assert chk_fail is not None and chk_fail.status == "failed"
-    assert "pull-probe-cccc3333dddd4444" in chk_fail.detail
+    assert "undeleted_actor=pull-probe-cccc3333dddd4444" in chk_fail.detail
+    assert "undeleted_template=pull-probe-vvvv3333wwww4444" in chk_fail.detail
     assert "403 Forbidden" in chk_fail.detail
 
     with pytest.raises(PreflightError, match="pull:us-central1-docker.pkg.dev/proj/repo-b"):
@@ -627,13 +633,14 @@ async def test_fl104_disk_args_validation():
     """FL-104: all four disk args are keyword-only and validated before observer phase or RPC."""
     for cls in (SandboxFleet, AsyncSandboxFleet):
         params = inspect.signature(cls.preflight_report).parameters
-        for name in (
-            "node_disk_budget_bytes",
-            "image_sizes",
-            "unpack_factor",
-            "disk_headroom_fraction",
+        for name, default in (
+            ("node_disk_budget_bytes", None),
+            ("image_sizes", None),
+            ("unpack_factor", 2.5),
+            ("disk_headroom_fraction", None),
         ):
             assert params[name].kind is inspect.Parameter.KEYWORD_ONLY
+            assert params[name].default == default
 
     invalid_kwargs: list[dict[str, Any]] = [
         # node_disk_budget_bytes
@@ -673,6 +680,7 @@ async def test_fl104_disk_args_validation():
         {"unpack_factor": 0},
         {"unpack_factor": 0.0},
         {"unpack_factor": -1.5},
+        {"unpack_factor": -(10**400)},
         {"unpack_factor": float("nan")},
         {"unpack_factor": float("inf")},
         {"unpack_factor": float("-inf")},
@@ -681,9 +689,11 @@ async def test_fl104_disk_args_validation():
         {"disk_headroom_fraction": False},
         {"disk_headroom_fraction": "0.2"},
         {"disk_headroom_fraction": -0.01},
+        {"disk_headroom_fraction": -(10**400)},
         {"disk_headroom_fraction": 1.0},
         {"disk_headroom_fraction": 1},
         {"disk_headroom_fraction": 1.5},
+        {"disk_headroom_fraction": 10**400},
         {"disk_headroom_fraction": float("nan")},
         {"disk_headroom_fraction": float("inf")},
         {"disk_headroom_fraction": float("-inf")},
@@ -1024,6 +1034,37 @@ async def test_fl106_disk_ambiguous_name_and_single_list_rpc(fake_stack):
     assert rep_ambig.check("disk:shared").status == "failed"
     assert "ambiguous" in rep_ambig.check("disk:shared").detail.lower()
 
+    # Qualified keys apply cleanly with a single ListPlacementDomains RPC, and mixing
+    # qualified "ns-a/shared" with ambiguous "shared" applies ns-a/shared while failing disk:shared.
+    fakes.environments.list_domains_calls = 0
+    rep_mixed = await asyncio.to_thread(
+        _sync_report,
+        client,
+        tasks,
+        cfg_kw={"placement": placement},
+        node_disk_budget_bytes={"ns-a/shared": 1000, "shared": 1000},
+        disk_headroom_fraction=0,
+    )
+    assert fakes.environments.list_domains_calls == 1
+    assert rep_mixed.check("disk:ns-a/shared").status == "ok"
+    assert rep_mixed.check("disk:ns-b/shared").status == "skipped"
+    assert rep_mixed.check("disk:shared").status == "failed"
+
+    # AsyncSandboxFleet also reuses a single ListPlacementDomains RPC.
+    fakes.environments.list_domains_calls = 0
+    afleet = AsyncSandboxFleet(_cfg(client, placement=placement))
+    try:
+        afleet.load_tasks(tasks)
+        rep_async = await afleet.preflight_report(
+            node_disk_budget_bytes={"ns-a/shared": 1000, "ns-b/shared": 200},
+            disk_headroom_fraction=0.0,
+        )
+        assert fakes.environments.list_domains_calls == 1
+        assert rep_async.check("disk:ns-a/shared").status == "ok"
+        assert rep_async.check("disk:ns-b/shared").status == "failed"
+    finally:
+        await afleet.close_async()
+
     # Qualified keys apply cleanly with a single ListPlacementDomains RPC.
     fakes.environments.list_domains_calls = 0
     rep_qual = await asyncio.to_thread(
@@ -1335,3 +1376,13 @@ async def test_fl108_mock_driver_pull_and_disk():
         await afleet_fail.preflight_report(check_pull=True, node_disk_budget_bytes=500)
         == rep_pull_fail
     )
+
+    # MockBackendDriver(fail_preflight=True, fail_pull=True): failed connectivity skips pull checks.
+    drv_conn_fail = MockBackendDriver(fail_preflight=True, fail_pull=True)
+    fleet_conn_fail = SandboxFleet(FleetConfig(backend="mock"), driver=drv_conn_fail)
+    fleet_conn_fail.load_tasks(tasks)
+    rep_conn_fail = fleet_conn_fail.preflight_report(check_pull=True, node_disk_budget_bytes=1000)
+    assert rep_conn_fail.check("connectivity").status == "failed"
+    assert rep_conn_fail.check("disk").status == "skipped"
+    assert rep_conn_fail.check("pull:us-central1-docker.pkg.dev/proj/repo-a").status == "skipped"
+    assert rep_conn_fail.check("pull:us-central1-docker.pkg.dev/proj/repo-b").status == "skipped"

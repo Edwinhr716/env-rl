@@ -131,7 +131,7 @@ def validate_preflight_report_options(
     if (
         isinstance(unpack_factor, bool)
         or not isinstance(unpack_factor, (int, float))
-        or not math.isfinite(unpack_factor)
+        or (isinstance(unpack_factor, float) and not math.isfinite(unpack_factor))
         or unpack_factor <= 0
     ):
         raise ValidationError(
@@ -145,7 +145,10 @@ def validate_preflight_report_options(
         if (
             isinstance(disk_headroom_fraction, bool)
             or not isinstance(disk_headroom_fraction, (int, float))
-            or not math.isfinite(disk_headroom_fraction)
+            or (
+                isinstance(disk_headroom_fraction, float)
+                and not math.isfinite(disk_headroom_fraction)
+            )
             or disk_headroom_fraction < 0.0
             or disk_headroom_fraction >= 1.0
         ):
@@ -203,7 +206,9 @@ def format_selector_bracket(sel_items: tuple[tuple[str, str], ...]) -> str:
 
 def repo_scope(image: str) -> str:
     """Normalize an OCI image reference to its pull-check repository scope (FL-102, PC-B)."""
-    head = image.partition("@sha256:")[0]
+    head, sep, _ = image.rpartition("@sha256:")
+    if not sep:
+        head = image
     if "/" not in head:
         host = "docker.io"
         path = ""
@@ -276,7 +281,7 @@ def format_pull_check(
         leftovers.append(f"undeleted_template={outcome.undeleted_template}")
     leftover_suffix = f"; cleanup leftover: {', '.join(leftovers)}" if leftovers else ""
 
-    if outcome.status == PullCheckStatus.OK:
+    if not isinstance(outcome.status, bool) and outcome.status == PullCheckStatus.OK:
         node_part = f" on node {outcome.node}" if outcome.node else ""
         detail = (
             f"probed {image}{node_part} "
@@ -525,14 +530,19 @@ def build_disk_checks(
     if isinstance(options.node_disk_budget_bytes, Mapping):
         for key in options.node_disk_budget_bytes:
             if key in ambiguous_names:
-                checks.append(
-                    PreflightCheck(
-                        f"disk:{key}",
-                        "failed",
-                        f"ambiguous domain budget key {key!r}: matches multiple returned "
-                        "placement domains; qualify as <worker_namespace>/<name>",
-                    )
+                ambig_check = PreflightCheck(
+                    f"disk:{key}",
+                    "failed",
+                    f"ambiguous domain budget key {key!r}: matches multiple returned "
+                    "placement domains; qualify as <worker_namespace>/<name>",
                 )
+                existing_idx = next(
+                    (i for i, c in enumerate(checks) if c.name == ambig_check.name), None
+                )
+                if existing_idx is not None:
+                    checks[existing_idx] = ambig_check
+                else:
+                    checks.append(ambig_check)
             elif key not in valid_qualified and key not in valid_unqualified:
                 checks.append(
                     PreflightCheck(

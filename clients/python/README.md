@@ -1206,8 +1206,9 @@ checks, and optional pull-permission probes (`pull:<scope>`) last:
 - **Pull permission (`check_pull=True`):** Opt-in (`False` by default so default
   `preflight_report()` stays read-only). When enabled, sends at most one
   `CheckImagePull` RPC per unique repository scope (`<host>/<project>/<repo>`
-  for `*.pkg.dev` Artifact Registry repositories with three path segments,
-  normalized registry host otherwise) and worker selector, capped at 4 in flight
+  for `*.pkg.dev` Artifact Registry repositories with at least three non-empty
+  path segments, normalized registry host otherwise) and worker selector, capped
+  at 4 in flight
   with a 210 s per-call timeout. Each probe tests one representative image under
   `atelet`'s credential provider using an ephemeral disabled-golden template
   without starting a golden snapshot bake. Because `atelet` caches unpacked
