@@ -36,6 +36,7 @@ from .._preflight_checks import (
     PREFLIGHT_PULL_TIMEOUT_S,
     PullTarget,
     format_pull_check,
+    record_preflight_domains,
 )
 from .._preflight_checks import (
     pools_with_nodes as _pools_with_nodes,
@@ -143,9 +144,6 @@ def _preflight_error_check(name: str, err: BaseException) -> PreflightCheck:
 # client sets no per-call deadline and the driver has no setting for one, so
 # a call that does not answer holds its slot until the caller gives up.
 _PREFLIGHT_STATUS_CONCURRENCY = 8
-
-# How many CheckImagePull calls preflight_report(check_pull=True) keeps in flight (FL-102).
-_PREFLIGHT_PULL_CONCURRENCY = PREFLIGHT_PULL_CONCURRENCY
 
 
 # How long a reap, and close(), wait for the background deletes a cancelled
@@ -950,14 +948,27 @@ class SubstrateBackendDriver(BackendDriver):
             FLEET_OWNER_LABEL: owner,
         }
 
-    async def _preflight_checks_with_domains_async(
-        self, images: Sequence[str]
-    ) -> tuple[list[PreflightCheck], list[PlacementDomain] | None]:
-        """Run ``ListPlacementDomains`` once and ``GetImageStatus`` checks (FL-1, FL-106).
+    async def preflight_checks_async(self, images: Sequence[str]) -> list[PreflightCheck]:
+        """The checks of ``SandboxFleet.preflight_report()`` after connectivity (FL-1).
 
-        Returns ``(checks, domains)`` where ``domains`` is the returned list on
-        success (possibly empty) and ``None`` when ``ListPlacementDomains``
-        failed or returned ``UNIMPLEMENTED``.
+        A ``placement`` check (``ListPlacementDomains`` for the base
+        template): ok when, for each worker selector the creates of
+        ``images`` send (the fleet's ``node_selector`` with each image's
+        ``placement`` labels over it, as ``worker_selector_for`` builds it),
+        a pool with nodes matches; with no image, the ``node_selector``
+        alone. An image routed through ``image_templates`` creates from
+        another template and adds no selector. The returned domains are also
+        shared with the enclosing ``preflight_report()`` call for disk
+        headroom checks without issuing a second ``ListPlacementDomains`` RPC
+        (FL-106).
+
+        One ``image:<image>`` check per digest-pinned image that creates
+        derive a template for (``GetImageStatus``, at most
+        ``_PREFLIGHT_STATUS_CONCURRENCY`` calls in flight): failed when its
+        golden snapshot's bake failed or when neither the base template nor
+        the derived template exists, else ok with the template and golden
+        state. An RPC that answers UNIMPLEMENTED makes its checks skipped
+        (FL-3); any other error makes them failed with the error.
         """
         template = self.default_template or "default-template"
         base_missing = False
@@ -971,6 +982,7 @@ class SubstrateBackendDriver(BackendDriver):
             placement = _preflight_error_check("placement", e)
         else:
             placement = self._placement_check(images, domains)
+        record_preflight_domains(self, domains)
 
         derived = [i for i in images if i not in self.image_templates and _DIGEST.search(i)]
         slots = asyncio.Semaphore(_PREFLIGHT_STATUS_CONCURRENCY)
@@ -1006,34 +1018,7 @@ class SubstrateBackendDriver(BackendDriver):
                 ))
             else:
                 checks.append(PreflightCheck(name, "ok", detail))
-        return [*checks, placement], domains
-
-    def _preflight_checks_with_domains(
-        self, images: Sequence[str]
-    ) -> tuple[list[PreflightCheck], list[PlacementDomain] | None]:
-        return self._sync(self._preflight_checks_with_domains_async(images))
-
-    async def preflight_checks_async(self, images: Sequence[str]) -> list[PreflightCheck]:
-        """The checks of ``SandboxFleet.preflight_report()`` after connectivity (FL-1).
-
-        A ``placement`` check (``ListPlacementDomains`` for the base
-        template): ok when, for each worker selector the creates of
-        ``images`` send (the fleet's ``node_selector`` with each image's
-        ``placement`` labels over it, as ``worker_selector_for`` builds it),
-        a pool with nodes matches; with no image, the ``node_selector``
-        alone. An image routed through ``image_templates`` creates from
-        another template and adds no selector.
-
-        One ``image:<image>`` check per digest-pinned image that creates
-        derive a template for (``GetImageStatus``, at most
-        ``_PREFLIGHT_STATUS_CONCURRENCY`` calls in flight): failed when its
-        golden snapshot's bake failed or when neither the base template nor
-        the derived template exists, else ok with the template and golden
-        state. An RPC that answers UNIMPLEMENTED makes its checks skipped
-        (FL-3); any other error makes them failed with the error.
-        """
-        checks, _ = await self._preflight_checks_with_domains_async(images)
-        return checks
+        return [*checks, placement]
 
     def _placement_check(
         self, images: Sequence[str], domains: Sequence[PlacementDomain]
@@ -1064,7 +1049,7 @@ class SubstrateBackendDriver(BackendDriver):
         if not targets:
             return []
         template = self.default_template or "default-template"
-        slots = asyncio.Semaphore(_PREFLIGHT_PULL_CONCURRENCY)
+        slots = asyncio.Semaphore(PREFLIGHT_PULL_CONCURRENCY)
 
         async def _probe(target: PullTarget) -> Any:
             async with slots:

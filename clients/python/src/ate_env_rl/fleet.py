@@ -36,6 +36,7 @@ from ._preflight_checks import (
     DEFAULT_UNPACK_FACTOR,
     build_disk_checks,
     build_pull_targets,
+    capture_preflight_domains,
     filter_derived_images,
     validate_preflight_report_options,
 )
@@ -874,10 +875,14 @@ class SandboxFleet:
         on failure.
 
         Arguments are validated before entering the ``preflight_report``
-        observer phase or issuing any RPC. The observer records the call as
-        the phase ``preflight_report``, apart from ``preflight()``'s
-        ``preflight``: ``error`` when ``strict=True`` raises, else ``ok``
-        (the report carries the failed checks).
+        observer phase or issuing any RPC. ``SandboxFleet`` calls only the
+        synchronous backend hooks (``preflight_checks`` and
+        ``preflight_pull_checks``); drivers that define only the async hooks
+        (``preflight_checks_async`` or ``preflight_pull_checks_async``) need
+        ``AsyncSandboxFleet``. The observer records the call as the phase
+        ``preflight_report``, apart from ``preflight()``'s ``preflight``:
+        ``error`` when ``strict=True`` raises, else ``ok`` (the report
+        carries the failed checks).
         """
         opts = validate_preflight_report_options(
             check_pull=check_pull,
@@ -893,11 +898,10 @@ class SandboxFleet:
             checks = [_connectivity_check(self.backend.preflight)]
             connectivity_ok = checks[0].status == "ok"
             domains = None
-            if connectivity_ok and hasattr(self.backend, "_preflight_checks_with_domains"):
-                backend_checks, domains = self.backend._preflight_checks_with_domains(images)
-                checks += backend_checks
-            elif connectivity_ok and hasattr(self.backend, "preflight_checks"):
-                checks += self.backend.preflight_checks(images)
+            if connectivity_ok and hasattr(self.backend, "preflight_checks"):
+                with capture_preflight_domains(self.backend) as captured:
+                    checks += self.backend.preflight_checks(images)
+                domains = captured.domains
             elif not connectivity_ok:
                 checks += _skipped_checks(images, "the connectivity check failed")
             checks += self._server_feature_preflight_checks(connectivity_ok=connectivity_ok)

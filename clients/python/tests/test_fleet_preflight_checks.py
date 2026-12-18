@@ -40,6 +40,7 @@ from ate_env_rl._gen.ateenv.v1alpha import env_pb2
 from ate_env_rl._preflight_checks import apply_headroom, repo_scope
 from ate_env_rl.backend.base import BackendDriver
 from ate_env_rl.backend.mock import MockBackendDriver
+from ate_env_rl.backend.substrate import SubstrateBackendDriver
 from ate_env_rl.client import Client
 from ate_env_rl.config import ValidationError
 from ate_env_rl.loop_runner import LoopRunner
@@ -250,6 +251,177 @@ async def test_fl101_invalid_check_pull_raises():
             await afleet.preflight_report(check_pull=bad)  # type: ignore[arg-type]
         assert aphases == []
         assert drv.preflight_calls == 0
+
+
+async def test_fl101_substrate_subclass_override_preflight_checks(fake_stack):
+    """FL-101: SubstrateBackendDriver subclasses overriding preflight_checks[_async] are called."""
+    client, fakes = fake_stack
+    _setup_domains(fakes)
+    _golden(fakes, IMG_A)
+    tasks = [Task(id="t1", image=IMG_A, metadata={"image_bytes_compressed": 100})]  # unpacked 250
+
+    class _SyncOverrideDriver(SubstrateBackendDriver):
+        def __init__(self, *args: Any, call_super: bool = False, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.call_super = call_super
+            self.seen: list[list[str]] = []
+
+        def preflight_checks(self, images: Sequence[str]) -> list[PreflightCheck]:
+            self.seen.append(list(images))
+            base = super().preflight_checks(images) if self.call_super else []
+            return [*base, PreflightCheck("custom-sync", "ok", "from override")]
+
+    class _AsyncOverrideDriver(SubstrateBackendDriver):
+        def __init__(self, *args: Any, call_super: bool = False, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.call_super = call_super
+            self.seen: list[list[str]] = []
+
+        async def preflight_checks_async(self, images: Sequence[str]) -> list[PreflightCheck]:
+            self.seen.append(list(images))
+            base = await super().preflight_checks_async(images) if self.call_super else []
+            return [*base, PreflightCheck("custom-async", "ok", "from async override")]
+
+    # Sync subclass override without calling super(): override runs, no ListPlacementDomains RPC,
+    # disk follows domains-unavailable rules.
+    def _run_sync_override(call_super: bool, budget: Any) -> tuple[PreflightReport, list[list[str]]]:
+        drv = _SyncOverrideDriver(
+            api_endpoint=client.endpoint,
+            default_template=BASE,
+            call_super=call_super,
+        )
+        fleet = SandboxFleet(_cfg(client), driver=drv)
+        try:
+            fleet.load_tasks(tasks)
+            return fleet.preflight_report(node_disk_budget_bytes=budget), drv.seen
+        finally:
+            fleet.close()
+
+    fakes.environments.list_domains_calls = 0
+    rep_sync_only, seen_sync = await asyncio.to_thread(_run_sync_override, False, 1000)
+    assert seen_sync == [[IMG_A]]
+    assert fakes.environments.list_domains_calls == 0
+    assert rep_sync_only.check("custom-sync") == PreflightCheck(
+        "custom-sync", "ok", "from override"
+    )
+    assert rep_sync_only.check("placement") is None
+    assert rep_sync_only.check("disk").status == "ok"
+
+    # Sync subclass override calling super(): override runs AND domains from the single
+    # ListPlacementDomains RPC are reused for per-domain disk checks.
+    fakes.environments.list_domains_calls = 0
+    rep_sync_super, seen_sync_super = await asyncio.to_thread(
+        _run_sync_override, True, {"pool-d0": 1000}
+    )
+    assert seen_sync_super == [[IMG_A]]
+    assert fakes.environments.list_domains_calls == 1
+    assert rep_sync_super.check("placement").status == "ok"
+    assert rep_sync_super.check("custom-sync").status == "ok"
+    assert rep_sync_super.check("disk:pool-d0").status == "ok"
+
+    # Async subclass override without calling super() on AsyncSandboxFleet and SandboxFleet.
+    fakes.environments.list_domains_calls = 0
+    adrv_only = _AsyncOverrideDriver(
+        api_endpoint=client.endpoint,
+        default_template=BASE,
+        call_super=False,
+    )
+    afleet_only = AsyncSandboxFleet(_cfg(client), driver=adrv_only)
+    try:
+        afleet_only.load_tasks(tasks)
+        rep_async_only = await afleet_only.preflight_report(node_disk_budget_bytes=1000)
+    finally:
+        await afleet_only.close_async()
+    assert adrv_only.seen == [[IMG_A]]
+    assert fakes.environments.list_domains_calls == 0
+    assert rep_async_only.check("custom-async") == PreflightCheck(
+        "custom-async", "ok", "from async override"
+    )
+    assert rep_async_only.check("placement") is None
+    assert rep_async_only.check("disk").status == "ok"
+
+    def _run_sync_on_async_override() -> tuple[PreflightReport, list[list[str]]]:
+        drv = _AsyncOverrideDriver(
+            api_endpoint=client.endpoint,
+            default_template=BASE,
+            call_super=False,
+        )
+        fleet = SandboxFleet(_cfg(client), driver=drv)
+        try:
+            fleet.load_tasks(tasks)
+            return fleet.preflight_report(), drv.seen
+        finally:
+            fleet.close()
+
+    fakes.environments.list_domains_calls = 0
+    rep_sync_via_async, seen_via_async = await asyncio.to_thread(_run_sync_on_async_override)
+    assert seen_via_async == [[IMG_A]]
+    assert fakes.environments.list_domains_calls == 0
+    assert rep_sync_via_async.check("custom-async").status == "ok"
+    assert rep_sync_via_async.check("disk").status == "skipped"
+
+    # Async subclass override calling super() reuses the single ListPlacementDomains RPC.
+    fakes.environments.list_domains_calls = 0
+    adrv_super = _AsyncOverrideDriver(
+        api_endpoint=client.endpoint,
+        default_template=BASE,
+        call_super=True,
+    )
+    afleet_super = AsyncSandboxFleet(_cfg(client), driver=adrv_super)
+    try:
+        afleet_super.load_tasks(tasks)
+        rep_async_super = await afleet_super.preflight_report(
+            node_disk_budget_bytes={"pool-d0": 1000}
+        )
+    finally:
+        await afleet_super.close_async()
+    assert adrv_super.seen == [[IMG_A]]
+    assert fakes.environments.list_domains_calls == 1
+    assert rep_async_super.check("placement").status == "ok"
+    assert rep_async_super.check("custom-async").status == "ok"
+    assert rep_async_super.check("disk:pool-d0").status == "ok"
+
+    # Concurrent AsyncSandboxFleet.preflight_report() calls on one shared driver keep per-call
+    # domain capture isolated even while both calls overlap inside preflight_checks_async.
+    _golden(fakes, IMG_B)
+    call1_recorded = asyncio.Event()
+    call2_done = asyncio.Event()
+
+    class _OverlappingOverrideDriver(SubstrateBackendDriver):
+        async def preflight_checks_async(self, images: Sequence[str]) -> list[PreflightCheck]:
+            if IMG_A in images:
+                checks = await super().preflight_checks_async(images)
+                call1_recorded.set()
+                await call2_done.wait()
+                return checks
+            await call1_recorded.wait()
+            try:
+                return [PreflightCheck("custom-no-domains", "ok", "skipped super")]
+            finally:
+                call2_done.set()
+
+    adrv_conc = _OverlappingOverrideDriver(
+        api_endpoint=client.endpoint,
+        default_template=BASE,
+    )
+    afleet_with = AsyncSandboxFleet(_cfg(client), driver=adrv_conc)
+    afleet_without = AsyncSandboxFleet(_cfg(client), driver=adrv_conc)
+    try:
+        afleet_with.load_tasks(tasks)
+        afleet_without.load_tasks(
+            [Task(id="t2", image=IMG_B, metadata={"image_bytes_compressed": 100})]
+        )
+        rep_with_domains, rep_without_domains = await asyncio.gather(
+            afleet_with.preflight_report(node_disk_budget_bytes={"pool-d0": 1000}),
+            afleet_without.preflight_report(node_disk_budget_bytes=1000),
+        )
+    finally:
+        await afleet_with.close_async()
+        await afleet_without.close_async()
+    assert rep_with_domains.check("disk:pool-d0").status == "ok"
+    assert rep_without_domains.check("custom-no-domains").status == "ok"
+    assert rep_without_domains.check("disk").status == "ok"
+    assert rep_without_domains.check("disk:pool-d0") is None
 
 
 # ---------------------------------------------------------------------------

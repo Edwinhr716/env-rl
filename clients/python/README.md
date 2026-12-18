@@ -1208,8 +1208,9 @@ checks, and optional pull-permission probes (`pull:<scope>`) last:
   `CheckImagePull` RPC per unique repository scope (`<host>/<project>/<repo>`
   for `*.pkg.dev` Artifact Registry repositories with at least three non-empty
   path segments, normalized registry host otherwise) and worker selector, capped
-  at 4 in flight
-  with a 210 s per-call timeout. Each probe tests one representative image under
+  at 4 in flight with a 210 s per-call timeout (so a report with `N` probes can
+  take up to `ceil(N / 4) * 210 s` when the server does not answer). Each probe
+  tests one representative image under
   `atelet`'s credential provider using an ephemeral disabled-golden template
   without starting a golden snapshot bake. Because `atelet` caches unpacked
   layers by digest, a node that already holds that digest skips the registry and

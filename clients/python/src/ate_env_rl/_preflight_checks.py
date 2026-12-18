@@ -20,8 +20,10 @@ Implements ``FL-101`` through ``FL-108`` of ``docs/plans/fleet-sdk/acceptance-cr
 from __future__ import annotations
 
 import collections
+import contextlib
+import contextvars
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -73,6 +75,35 @@ class PullTarget:
     image: str
     scope: str
     worker_selector: dict[str, str]
+
+
+@dataclass
+class _DomainCapture:
+    driver: object
+    domains: list[PlacementDomain] | None = None
+
+
+_PREFLIGHT_DOMAINS_CAPTURE: contextvars.ContextVar[_DomainCapture | None] = contextvars.ContextVar(
+    "ate_env_rl_preflight_domains_capture", default=None
+)
+
+
+@contextlib.contextmanager
+def capture_preflight_domains(driver: object) -> Iterator[_DomainCapture]:
+    """Scope a per-call sink so ``preflight_checks`` can share its domains with the fleet."""
+    sink = _DomainCapture(driver=driver)
+    token = _PREFLIGHT_DOMAINS_CAPTURE.set(sink)
+    try:
+        yield sink
+    finally:
+        _PREFLIGHT_DOMAINS_CAPTURE.reset(token)
+
+
+def record_preflight_domains(driver: object, domains: list[PlacementDomain] | None) -> None:
+    """Publish ``ListPlacementDomains`` results for the enclosing ``preflight_report()`` call."""
+    sink = _PREFLIGHT_DOMAINS_CAPTURE.get()
+    if sink is not None and sink.driver is driver:
+        sink.domains = domains
 
 
 def _validate_positive_int(name: str, value: Any) -> int:
@@ -471,13 +502,10 @@ def build_disk_checks(
 
     id_to_idx = {id(d): idx for idx, d in enumerate(domains)}
     domain_images: dict[int, list[str]] = {}
-    for img in derived_images:
+    for img in dict.fromkeys(derived_images):
         sel = selector_for_image(driver, img)
         for pool in pools_with_nodes(domains, sel):
-            idx = id_to_idx[id(pool)]
-            imgs = domain_images.setdefault(idx, [])
-            if img not in imgs:
-                imgs.append(img)
+            domain_images.setdefault(id_to_idx[id(pool)], []).append(img)
 
     checks: list[PreflightCheck] = []
     if not domain_images:
@@ -490,6 +518,9 @@ def build_disk_checks(
         for idx in sorted(domain_images):
             d = domains[idx]
             imgs = domain_images[idx]
+            # ListPlacementDomains groups workers by (worker_namespace, name),
+            # so the server never returns two domains with the same name and an
+            # empty worker_namespace.
             label = (
                 f"{d.worker_namespace}/{d.name}"
                 if (name_counts[d.name] > 1 and d.worker_namespace)

@@ -37,6 +37,7 @@ from ._preflight_checks import (
     DEFAULT_UNPACK_FACTOR,
     build_disk_checks,
     build_pull_targets,
+    capture_preflight_domains,
     filter_derived_images,
     validate_preflight_report_options,
 )
@@ -610,7 +611,12 @@ class AsyncSandboxFleet:
         unpack_factor: int | float = DEFAULT_UNPACK_FACTOR,
         disk_headroom_fraction: int | float | None = None,
     ) -> PreflightReport:
-        """As SandboxFleet.preflight_report, on the event loop (FL-4, FL-108)."""
+        """As SandboxFleet.preflight_report, on the event loop (FL-4, FL-108).
+
+        Uses ``preflight_checks_async`` and ``preflight_pull_checks_async``
+        when defined on the backend, falling back to ``preflight_checks`` and
+        ``preflight_pull_checks`` in a worker thread.
+        """
         opts = validate_preflight_report_options(
             check_pull=check_pull,
             node_disk_budget_bytes=node_disk_budget_bytes,
@@ -634,20 +640,14 @@ class AsyncSandboxFleet:
             domains = None
             if not connectivity_ok:
                 checks += _skipped_checks(images, "the connectivity check failed")
-            elif hasattr(self.backend, "_preflight_checks_with_domains_async"):
-                backend_checks, domains = await self.backend._preflight_checks_with_domains_async(
-                    images
-                )
-                checks += backend_checks
-            elif hasattr(self.backend, "_preflight_checks_with_domains"):
-                backend_checks, domains = await asyncio.to_thread(
-                    self.backend._preflight_checks_with_domains, images
-                )
-                checks += backend_checks
             elif hasattr(self.backend, "preflight_checks_async"):
-                checks += await self.backend.preflight_checks_async(images)
+                with capture_preflight_domains(self.backend) as captured:
+                    checks += await self.backend.preflight_checks_async(images)
+                domains = captured.domains
             elif hasattr(self.backend, "preflight_checks"):
-                checks += await asyncio.to_thread(self.backend.preflight_checks, images)
+                with capture_preflight_domains(self.backend) as captured:
+                    checks += await asyncio.to_thread(self.backend.preflight_checks, images)
+                domains = captured.domains
             checks += await self._server_feature_preflight_checks_async(
                 connectivity_ok=connectivity_ok
             )
