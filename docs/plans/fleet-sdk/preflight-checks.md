@@ -1,11 +1,12 @@
 # Plan: preflight pull-permission and disk-headroom checks
 
-Status: proposal, 2026-12-17, checked against `main` at `431c96d`. The criteria are `AE-34` to
-`AE-39` in [ate-env-api/acceptance-criteria.md](../ate-env-api/acceptance-criteria.md), `PW-53` to
-`PW-55` in [preflight-warmer/acceptance-criteria.md](../preflight-warmer/acceptance-criteria.md),
-and `FL-101` to `FL-109` in [acceptance-criteria.md](./acceptance-criteria.md). Decisions `PC-A` to
-`PC-E` are proposals until review. Issue: #230. Part 1 of #230 (the OpenHands setup script, `OH-32`
-to `OH-36`) is tracked separately in #259.
+Status: proposal, 2026-12-18, checked against `main` at `3fef899f`. The criteria are `AE-34` to
+`AE-39` and `AE-44` (`AE-40` to `AE-43` stay free for #275) in
+[ate-env-api/acceptance-criteria.md](../ate-env-api/acceptance-criteria.md), `PW-53` to `PW-55` in
+[preflight-warmer/acceptance-criteria.md](../preflight-warmer/acceptance-criteria.md), and `FL-101`
+to `FL-109` in [acceptance-criteria.md](./acceptance-criteria.md). Decisions `PC-A` to `PC-E` are
+proposals until review. Issue: #230. Part 1 of #230 (the OpenHands setup script, `OH-32` to `OH-36`)
+is met by #259.
 
 ## Goal
 
@@ -59,7 +60,8 @@ and overflowed the first pool's node disks during warming.
   `ate-env-api` cannot dial `atelet` directly.
 - `atelet` pulls images via `--image-credential-provider-config` exec plugins (anonymous if unset).
 - `DeleteActor` in `substrate` `v1.1.0` accepts `ACTOR_STATE_CRASHED` actors. Older control planes
-  may still refuse deleting one.
+  may still refuse deleting one. The comments on `WarmImage` and `deleteWarmProbe` in
+  `internal/apiservice/placement.go` still describe that older refusal; pull request 1 updates them.
 - `WorkerResources` reports only `cpu_millicores`, `memory_bytes`, and `actors`. `WorkerStatus`
   exposes no disk or image-cache capacity.
 - `atelet` caches unpacked layers in `--image-cache-dir` (may be a dedicated disk) and evicts from
@@ -104,7 +106,7 @@ ate-env-api --CheckImagePull--> ateapi --CheckImageAccess--> atelet --HEAD--> re
 Example of `EphemeralProbe` option:
 
 ```text
-ate-env-api --> CreateActorTemplate(pull-probe-<hex>, GOLDEN_SNAPSHOT_MODE_DISABLED)
+ate-env-api --> CreateActorTemplate(pull-probe-<16 hex>, GOLDEN_SNAPSHOT_MODE_DISABLED)
             --> CreateActor(no egress policy) --> ResumeActor --> atelet pulls image
             --> DeleteActor --> DeleteActorTemplate(by UID)
 ```
@@ -143,8 +145,10 @@ A single child context `pctx` bounded by `probe_timeout` wraps `slots.acquire` a
 so a stuck `WarmImage` round cannot hang a probe indefinitely when the caller sets no gRPC deadline.
 `CheckImagePull` acquires one slot from `warmSlots` using key `selectorKey(mergedSelector)` and
 limit `capNodes * s.warmMaxProbesPerNode()` (default 2 per node). It generates one shared name
-`pull-probe-<12 hex>` for both the ephemeral template and the probe actor (independent of base
-template length, within 63 characters). On the derived template copy, it sets
+`pull-probe-<16 hex>` (27 characters, independent of base template length and within 63 characters)
+for both the ephemeral template and the probe actor. Using 16 hex digits avoids the `-<12 hex>`
+suffix shape of `<base>-<digest12>` that `internal/reporter` (`templateOf`) and #222 (`TG-A`) use to
+recognize derived templates. On the derived template copy, it sets
 `snapshot_config.golden_snapshot_config.mode` to `GOLDEN_SNAPSHOT_MODE_DISABLED`, sets
 `preferred_fidelity` to `SNAPSHOT_FIDELITY_MEMORY` whenever it is `SNAPSHOT_FIDELITY_UNSPECIFIED`
 (including when `snapshot_config` is nil, for compatibility with fakes and older servers;
@@ -153,23 +157,32 @@ template length, within 63 characters). On the derived template copy, it sets
 After `CreateActorTemplate` succeeds (other errors propagate via `toGRPCError`), `CheckImagePull`
 creates the probe actor with no egress policy (omitting `-default-egress-policy-file`, matching
 `WarmImage`), calls `Resume`, and calls `waitRunning` whenever `Resume` returns a non-`RUNNING`
-actor or an empty `actorNode(st)`.
+actor or an empty `actorNode(st)`. Both `CreateActor` and `Resume` run under `warmRetry` inside
+`pctx`, matching `warmProbe` in `internal/apiservice/placement.go`. `CreateActor` uses
+`warmCreateAttemptTimeout` (30 s) per attempt, retries `warmRetryable` errors (`Unavailable`,
+`DeadlineExceeded`, and `FailedPrecondition` whose lowercased message contains `"template"` and
+`"not found"`, which Substrate can return for a few seconds right after `CreateActorTemplate`), and
+treats `AlreadyExists` after a cut-off attempt as created. `Resume` runs under `warmRetry` with no
+per-attempt cap inside `pctx`.
 
 On `substrate` `v1.1.0`, `ateapi` returns `atelet` pull failures as `Internal` with the text in the
 error and `crash.message`. By contrast, gRPC `PermissionDenied` and `Unauthenticated` come from
 `ateapi` authorization on `ate-env-api`'s own identity, and `CreateActor` never pulls an image.
 Therefore, gRPC `PermissionDenied` and `Unauthenticated` from `ateapi` propagate via `toGRPCError`
-and are never reported as `PULL_CHECK_STATUS_DENIED`. Pull classification runs only on `Resume`,
-`waitRunning`, and `actor.status.crash.message` (fetched via `Get` before cleanup on a non-timeout
-`Resume` failure when the returned actor lacks `crash.message`):
+and are never reported as `PULL_CHECK_STATUS_DENIED`. Pull classification (`AE-44`) runs only on
+`Resume`, `waitRunning`, and `actor.status.crash.message` (fetched via `Get` before cleanup on a
+non-timeout `Resume` failure when the returned actor lacks `crash.message`). Rules apply in
+precedence order: `PULL_CHECK_STATUS_DENIED` first, then `PULL_CHECK_STATUS_NOT_FOUND`, then
+`PULL_CHECK_STATUS_ERROR`, because a missing pull grant is the failure of #230 (so a joined error
+carrying tokens of both `DENIED` and `NOT_FOUND` returns `PULL_CHECK_STATUS_DENIED`):
 
-- `PULL_CHECK_STATUS_OK`: actor reaches `RUNNING`.
-- `PULL_CHECK_STATUS_DENIED`: `UNAUTHORIZED`, `DENIED` (case-sensitive), `downloadArtifacts`, or
-  `status code 401`/`403` / `HTTP 401`/`403`.
-- `PULL_CHECK_STATUS_NOT_FOUND`: `MANIFEST_UNKNOWN`, `NAME_UNKNOWN` (case-sensitive), or
-  `status code 404` / `HTTP 404`.
-- `PULL_CHECK_STATUS_ERROR`: any other `CreateActor`, `Resume`, crash, or `probe_timeout` failure,
-  with `detail` truncated to 4,096 bytes on a valid UTF-8 boundary.
+- `PULL_CHECK_STATUS_OK`: actor reaches `RUNNING` (`detail` is empty).
+- `PULL_CHECK_STATUS_DENIED` (checked first): `UNAUTHORIZED`, `DENIED` (case-sensitive),
+  `downloadArtifacts`, or `status code 401`/`403` / `HTTP 401`/`403`.
+- `PULL_CHECK_STATUS_NOT_FOUND` (checked second): `MANIFEST_UNKNOWN`, `NAME_UNKNOWN`
+  (case-sensitive), or `status code 404` / `HTTP 404`.
+- `PULL_CHECK_STATUS_ERROR` (fallback): any other `CreateActor`, `Resume`, crash, or `probe_timeout`
+  failure, with `detail` truncated to 4,096 bytes on a valid UTF-8 boundary.
 
 If the caller's `ctx` ends first, `CheckImagePull` still runs cleanup and returns
 `status.FromContextError(ctx.Err()).Err()`, matching `WarmImage`.
@@ -235,9 +248,11 @@ string has no `/`, set `host = "docker.io"` (so `ubuntu:22.04@sha256:...` stays 
 Otherwise split on the first `/` into `(first, rest)` and lowercase `first`. If `first` contains `.`
 or `:`, or equals `"localhost"` exactly, set `host = first` and `path = rest`; otherwise set
 `host = "docker.io"` and `path = f"{first}/{rest}"`. Strip any `:tag` from the final segment of
-`path`. Map `index.docker.io` and `registry-1.docker.io` to `docker.io`. If `host` ends with
-`".pkg.dev"` with a non-empty subdomain and `path` splits into at least three non-empty segments,
-set `repo_scope = f"{host}/{p0.lower()}/{p1.lower()}"`; otherwise set `repo_scope = host`.
+`path`. Map `index.docker.io` and `registry-1.docker.io` to `docker.io`. For the Artifact Registry
+suffix test, strip any `:port` from `host` when `host` does not start with `[` (so
+`us-docker.pkg.dev:443` tests `us-docker.pkg.dev`). If that hostname ends with `".pkg.dev"` with a
+non-empty subdomain and `path` splits into at least three non-empty segments, set
+`repo_scope = f"{host}/{p0.lower()}/{p1.lower()}"`; otherwise set `repo_scope = host`.
 
 In `preflight_report()`, the client deduplicates digest-pinned derived images by
 `(repo_scope, worker_selector)` so a grant on one worker pool does not mask a missing grant on
@@ -347,10 +362,14 @@ emits `pull:<scope>` (or `pull:<scope>[k=v,...]` with sorted keys, using `[]` fo
 when mixed with non-empty selectors) and sends zero RPCs if connectivity failed.
 
 When calling `Client.check_image_pull`, `preflight_report(check_pull=True)` omits `probe_timeout`
-(using the server's 2-minute default) and omits the gRPC `timeout` so the server's probe budget plus
-60-second cleanup budget can return `undeleted_*` instead of racing into `DEADLINE_EXCEEDED`. Once
-an upstream manifest-only Substrate RPC replaces `EphemeralProbe`, a follow-up PR can revisit
-changing the default to `True`.
+(using the server's 2-minute default) and sets a per-call gRPC `timeout` of `210.0` seconds (120 s
+default `probe_timeout` + 60 s `warmDeleteTimeout` cleanup budget + 30 s margin). That gives a
+responsive server room to finish cleanup and return `undeleted_*` instead of racing into
+`DEADLINE_EXCEEDED`, while preventing an unresponsive server from hanging `preflight_report`
+indefinitely. On `PULL_CHECK_STATUS_OK`, the `ok` check's `detail` names the probed image and node
+and notes that an already-cached digest on the node skips the registry (`FL-103`). Once an upstream
+manifest-only Substrate RPC replaces `EphemeralProbe`, a follow-up PR can revisit changing the
+default to `True`.
 
 ### Node image-cache capacity source (`PC-D`)
 
@@ -421,11 +440,13 @@ Substrate exposing worker image-cache capacity.
 `plan-placement -domains` callers. In order to preserve compatibility,
 `ate-env placement-domains --json` will marshal a dedicated CLI JSON DTO struct using
 `encoding/json` (avoiding `schema.PlacementDomain`, whose `assigned_bytes` and `image_count` default
-`protojson.Unmarshal` rejects, and avoiding `map[string]any` `float64` rounding). It keeps
-`node_cache_bytes` as a JSON integer (exact up to `2^53 - 1` bytes in IEEE-754 parsers) with no
-`omitempty`, plus non-nil `domains` (`[]`) and `selector` (`{}`). Human-readable output adds a
-`CACHE` column between `SLOTS` and `SELECTOR`, printing `-` when `0` and a compact IEC string
-without spaces (e.g., `192.0GiB`) when positive.
+`protojson.Unmarshal` rejects, and avoiding `map[string]any` `float64` rounding). Each existing key
+keeps its exact name and JSON type with no `omitempty` (`name` and `worker_namespace` as JSON
+strings, `selector` as a non-nil JSON object `{}` of string values, `nodes`, `workers`, and
+`node_slots` as JSON integers), `node_cache_bytes` is a JSON integer (exact up to `2^53 - 1` bytes
+in IEEE-754 parsers) with no `omitempty`, and `domains` is a non-nil JSON array (`[]`).
+Human-readable output adds a `CACHE` column between `SLOTS` and `SELECTOR`, printing `-` when `0`
+and a compact IEC string without spaces (e.g., `192.0GiB`) when positive.
 
 In Python, `PlacementDomain` gains `node_cache_bytes: int = 0` (staying frozen and hashable),
 `Client.list_placement_domains` reads it, and `ImagePlacement.from_dict` parses the optional field
@@ -548,7 +569,8 @@ configured `labels`/`time_to_live`), followed by `disk` / `disk:*`, then `pull` 
 ## Known limitations
 
 - `substrate` `imagecache.Store.EnsureImage` caches by digest alone. A node holding that digest from
-  any repository skips the registry and can return `PULL_CHECK_STATUS_OK`.
+  any repository skips the registry and can return `PULL_CHECK_STATUS_OK` (`FL-103` surfaces this
+  caveat in the `ok` check's `detail`).
 - `EphemeralProbe` pulls, unpacks, and boots one full image per deduplicated target.
 - Base template guest or extra image volumes are also pulled during the probe. A pull error on those
   fails the probe with that error.
@@ -569,9 +591,9 @@ configured `labels`/`time_to_live`), followed by `disk` / `disk:*`, then `pull` 
 
 ## Pull requests
 
-| Pull request | Content                                                                                                         | Criteria                                      | After                    |
-| ------------ | --------------------------------------------------------------------------------------------------------------- | --------------------------------------------- | ------------------------ |
-| this         | This plan and the `AE`, `PW`, and `FL` criteria                                                                 | `AE-34`..`39`, `PW-53`..`55`, `FL-101`..`109` |                          |
-| 1            | Proto, `CheckImagePull`, `PlacementDomain.node_cache_bytes`, Go/Python clients, CLI, parity files, threat model | `AE-34` to `AE-39`, `PW-53`, `PW-54`          | this                     |
-| 2            | Python fleet `preflight_report()` pull and disk checks, async parity, mock driver, `clients/python/README.md`   | `FL-101` to `FL-109`                          | 1                        |
-| 3            | Populate `PlacementDomain.node_cache_bytes` from `Worker.status` with smallest-positive aggregation             | `PW-55`                                       | 1 and upstream Substrate |
+| Pull request | Content                                                                                                                                                                                             | Criteria                                               | After                    |
+| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------ | ------------------------ |
+| this         | This plan and the `AE`, `PW`, and `FL` criteria                                                                                                                                                     | `AE-34`..`39`, `AE-44`, `PW-53`..`55`, `FL-101`..`109` |                          |
+| 1            | Proto, `CheckImagePull`, `PlacementDomain.node_cache_bytes`, Go/Python clients, CLI, parity files, threat model, stale `CRASHED`-delete comments in `placement.go` (`WarmImage`, `deleteWarmProbe`) | `AE-34` to `AE-39`, `AE-44`, `PW-53`, `PW-54`          | this                     |
+| 2            | Python fleet `preflight_report()` pull and disk checks, async parity, mock driver, `clients/python/README.md`                                                                                       | `FL-101` to `FL-109`                                   | 1                        |
+| 3            | Populate `PlacementDomain.node_cache_bytes` from `Worker.status` with smallest-positive aggregation                                                                                                 | `PW-55`                                                | 1 and upstream Substrate |

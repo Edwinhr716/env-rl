@@ -41,7 +41,7 @@ exists on `SandboxFleet` and `AsyncSandboxFleet`, so only `wait_pools_ready` is 
 Out of scope: the server rows of #123 (#22, #23, #26). Fleet time to live builds on the server time
 to live (#36) in [time-to-live.md](./time-to-live.md), and fleet reap and verify by label build on
 server-side labels (#29, merged in #144) in [reap-by-label.md](./reap-by-label.md). Preflight
-pull-permission and disk-headroom checks build on `CheckImagePull` (`AE-34` to `AE-39`) and
+pull-permission and disk-headroom checks build on `CheckImagePull` (`AE-34` to `AE-39`, `AE-44`) and
 `PlacementDomain.node_cache_bytes` (`PW-53` to `PW-55`) in
 [preflight-checks.md](./preflight-checks.md).
 
