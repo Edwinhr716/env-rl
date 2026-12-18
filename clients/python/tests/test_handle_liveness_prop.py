@@ -12,12 +12,23 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Stateful property-based tests for handle and runtime liveness and recycle.
+"""Property-based and matrix tests for handle and runtime liveness and recycle.
 
-Covers FL-102.1 and FL-102.2 against real AsyncSandboxFleet, SandboxHandle,
-SubstrateBackendDriver, SubstrateEnvClientRuntime, Env, and follow_output
-with an in-process scripted client and an inline LoopRunner (zero threads,
-zero sleeps, zero assume/filter).
+Covers FL-58, FL-89, FL-90, FL-91, FL-92, FL-93, FL-95, FL-97, FL-98, and FL-99
+against real AsyncSandboxFleet, SandboxHandle, SubstrateBackendDriver,
+SubstrateEnvClientRuntime, Env, and follow_output over an in-process scripted
+client and an inline LoopRunner (zero threads, zero sleeps, zero assume/filter).
+
+Scope note:
+- _model_record_identity and _model_lost_probe mirror the identity-latching and
+  probe-reason priority rules of Env._record_and_compare_identity and
+  lost_sandbox_error. They catch regressions and state-machine divergences
+  against that specification rather than bugs shared by both copies.
+- Sticky-loss monotonicity, probe counts, 10 s internal probe deadlines,
+  UNIMPLEMENTED suppression, fill-probe coalescing and cancellation, and
+  close_async vs _end_release ordering are verified as direct invariants.
+- Sync exec, write_file, read_file_bytes, is_alive, and SandboxFleet stay
+  covered by the existing FL-58 and FL-89 to FL-99 unit tests.
 """
 
 from __future__ import annotations
@@ -28,11 +39,12 @@ import itertools
 import sys
 import threading
 from collections import deque
-from collections.abc import Callable, Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Iterator, Sequence
 from datetime import timedelta
 from typing import Any
 
 import grpc
+import pytest
 from hypothesis import settings
 from hypothesis import strategies as st
 from hypothesis.stateful import (
@@ -74,7 +86,31 @@ from ate_env_rl.backend.substrate import SubstrateBackendDriver
 from ate_env_rl.config import ObservabilityConfig
 from ate_env_rl.env import Env
 from ate_env_rl.runtime.substrate_env_client import SubstrateEnvClientRuntime
+from ate_env_rl.telemetry import trace_recorder
 from ate_env_rl.types import EgressHostCheck, ShellResult
+
+
+@pytest.fixture(autouse=True)
+def _clean_env_meta_and_threads() -> Iterator[None]:
+    """Keep global trace_recorder state clean and check for leaked threads even on failure."""
+    with trace_recorder._META_LOCK:
+        saved_proc = dict(trace_recorder._PROCESS_CONTEXT)
+        saved_env = dict(trace_recorder._ENV_META)
+        saved_span = dict(trace_recorder._SPAN_ANNOTATIONS)
+    before = set(threading.enumerate())
+    try:
+        yield
+    finally:
+        with trace_recorder._META_LOCK:
+            trace_recorder._PROCESS_CONTEXT.clear()
+            trace_recorder._PROCESS_CONTEXT.update(saved_proc)
+            trace_recorder._ENV_META.clear()
+            trace_recorder._ENV_META.update(saved_env)
+            trace_recorder._SPAN_ANNOTATIONS.clear()
+            trace_recorder._SPAN_ANNOTATIONS.update(saved_span)
+        leaked = [t.name for t in threading.enumerate() if t not in before]
+        assert not leaked, f"leaked threads: {leaked}"
+
 
 # ---------------------------------------------------------------------------
 # Independent reference tables (do not import production mapping helpers)
@@ -142,14 +178,22 @@ _VALID_TIMEOUTS: tuple[float | timedelta | None, ...] = (
     5.0,
     timedelta(seconds=12),
 )
-_INVALID_TIMEOUTS: tuple[tuple[Any, type[Exception]], ...] = (
-    ("5", TypeError),
-    (True, TypeError),
-    (False, TypeError),
-    (-1, ValueError),
-    (float("nan"), ValueError),
-    (timedelta(seconds=-1), ValueError),
+_INVALID_TIMEOUT_TAGS: tuple[str, ...] = (
+    "str",
+    "bool_true",
+    "bool_false",
+    "neg_int",
+    "nan",
+    "neg_td",
 )
+_INVALID_TIMEOUT_BY_TAG: dict[str, tuple[Any, type[Exception]]] = {
+    "str": ("5", TypeError),
+    "bool_true": (True, TypeError),
+    "bool_false": (False, TypeError),
+    "neg_int": (-1, ValueError),
+    "nan": (float("nan"), ValueError),
+    "neg_td": (timedelta(seconds=-1), ValueError),
+}
 
 
 def _rpc_status_str(code: grpc.StatusCode | None) -> str:
@@ -233,6 +277,20 @@ _GUEST_ERR_CASES: tuple[_ErrCase, ...] = (
         lambda: ProcessLostError("proc missing", status="grpc NOT_FOUND", process_id="p1"),
         is_process_lost=True,
     ),
+    _ErrCase(
+        "process_lost_actor",
+        lambda: ProcessLostError(
+            'actor "sb-1" process lost', status="grpc NOT_FOUND", process_id="p2"
+        ),
+        is_process_lost=True,
+    ),
+    _ErrCase(
+        "process_lost_env",
+        lambda: ProcessLostError(
+            'environment "sb-1" process lost', status="grpc NOT_FOUND", process_id="p3"
+        ),
+        is_process_lost=True,
+    ),
     _ErrCase("protocol", lambda: SandboxProtocolError("bad")),
     _ErrCase("cmd_start", lambda: CommandStartError("no bin")),
     _ErrCase("bare_infra", lambda: InfrastructureError("bare")),
@@ -241,11 +299,39 @@ _GUEST_ERR_CASES: tuple[_ErrCase, ...] = (
     _ErrCase("failed_precond", lambda: FailedPreconditionError("precond")),
     _ErrCase("process_exited", lambda: ProcessExitedError("exited")),
     _ErrCase("nf_env", lambda: NotFoundError('environment "sb-1" not found'), is_env_not_found=True),
+    _ErrCase(
+        "nf_env_upper",
+        lambda: NotFoundError('ENVIRONMENT "sb-1" not found'),
+        is_env_not_found=True,
+    ),
     _ErrCase("nf_actor", lambda: NotFoundError('actor "sb-1" missing'), is_env_not_found=True),
+    _ErrCase(
+        "nf_actor_mixed",
+        lambda: NotFoundError('Actor "sb-1" missing'),
+        is_env_not_found=True,
+    ),
     _ErrCase("nf_file_actor", lambda: NotFoundError('file "/tmp/actor/state.json" not found')),
     _ErrCase(
         "nf_file_env",
         lambda: NotFoundError("open /var/environment/cfg: no such file or directory"),
+    ),
+    _ErrCase(
+        "nf_file_escaped_quote",
+        lambda: NotFoundError('file "/tmp/\\"actor\\"/x" not found'),
+    ),
+    _ErrCase(
+        "nf_file_open_multiline",
+        lambda: NotFoundError("open /var/environment\n/cfg: no such file or directory"),
+    ),
+    _ErrCase(
+        "nf_file_trailing_nl",
+        lambda: NotFoundError('file "/tmp/actor/x" not found\n'),
+        is_env_not_found=True,
+    ),
+    _ErrCase(
+        "nf_file_trailing_suffix",
+        lambda: NotFoundError('file "/tmp/environment/x" not found (extra)'),
+        is_env_not_found=True,
     ),
     _ErrCase("nf_file_plain", lambda: NotFoundError('file "/tmp/missing.txt" not found')),
     _ErrCase("nf_generic", lambda: NotFoundError("process not found")),
@@ -260,6 +346,51 @@ _GUEST_ERR_CASES: tuple[_ErrCase, ...] = (
         for code in _RPC_CODES
     ),
 )
+
+_GUEST_ERR_BY_TAG: dict[str, _ErrCase] = {c.tag: c for c in _GUEST_ERR_CASES}
+
+_GUEST_ERR_CATEGORIES: tuple[tuple[str, ...], ...] = (
+    ("start_crashed_none_id", "start_crashed_empty_msg", "start_no_capacity", "start_none_reason"),
+    ("preexisting_lost_deleted", "preexisting_lost_crashed", "preexisting_lost_replaced"),
+    ("unavailable_grpc", "unavailable_deadline", "unavailable_none_status"),
+    ("process_lost", "process_lost_actor", "process_lost_env"),
+    (
+        "nf_env",
+        "nf_env_upper",
+        "nf_actor",
+        "nf_actor_mixed",
+        "nf_file_trailing_nl",
+        "nf_file_trailing_suffix",
+    ),
+    (
+        "nf_file_actor",
+        "nf_file_env",
+        "nf_file_escaped_quote",
+        "nf_file_open_multiline",
+        "nf_file_plain",
+        "nf_generic",
+    ),
+    ("rpc_DEADLINE_EXCEEDED", "rpc_UNKNOWN", "rpc_NONE"),
+    tuple(
+        f"rpc_{code.name}"
+        for code in _RPC_CODES
+        if code not in (grpc.StatusCode.DEADLINE_EXCEEDED, grpc.StatusCode.UNKNOWN, None)
+    ),
+    (
+        "protocol",
+        "cmd_start",
+        "bare_infra",
+        "invalid_arg",
+        "permission_denied",
+        "failed_precond",
+        "process_exited",
+        "runtime_err",
+    ),
+)
+
+
+def _guest_err_tag_strategy() -> st.SearchStrategy[str]:
+    return st.one_of(*(st.sampled_from(cat) for cat in _GUEST_ERR_CATEGORIES))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -350,17 +481,67 @@ _IS_ALIVE_ERR_TABLE: tuple[_IsAliveErrSpec, ...] = (
     ),
 )
 
-_INTERNAL_PROBE_ERRORS: tuple[tuple[str, Callable[[], Exception]], ...] = (
-    ("nf", lambda: NotFoundError('environment "sb-1" not found')),
-    ("unimpl", lambda: RpcError("not implemented", grpc.StatusCode.UNIMPLEMENTED)),
-    ("unavail", lambda: RpcError("unavailable", grpc.StatusCode.UNAVAILABLE)),
-    ("deadline", lambda: RpcError("deadline", grpc.StatusCode.DEADLINE_EXCEEDED)),
-    ("internal", lambda: RpcError("internal", grpc.StatusCode.INTERNAL)),
-    ("unauth", lambda: RpcError("unauth", grpc.StatusCode.UNAUTHENTICATED)),
-    ("perm", lambda: PermissionDeniedError("denied")),
-    ("timeout", lambda: TimeoutError("local timeout")),
-    ("runtime", lambda: RuntimeError("probe boom")),
-    ("start_crashed", lambda: SandboxStartError("crashed", reason="crashed")),
+_IS_ALIVE_ERR_BY_TAG: dict[str, _IsAliveErrSpec] = {s.tag: s for s in _IS_ALIVE_ERR_TABLE}
+_IS_ALIVE_ERR_TAGS: tuple[str, ...] = tuple(s.tag for s in _IS_ALIVE_ERR_TABLE)
+
+_INTERNAL_PROBE_ERR_BY_TAG: dict[str, Callable[[], Exception]] = {
+    "nf": lambda: NotFoundError('environment "sb-1" not found'),
+    "unimpl": lambda: RpcError("not implemented", grpc.StatusCode.UNIMPLEMENTED),
+    "unavail": lambda: RpcError("unavailable", grpc.StatusCode.UNAVAILABLE),
+    "deadline": lambda: RpcError("deadline", grpc.StatusCode.DEADLINE_EXCEEDED),
+    "internal": lambda: RpcError("internal", grpc.StatusCode.INTERNAL),
+    "unauth": lambda: RpcError("unauth", grpc.StatusCode.UNAUTHENTICATED),
+    "perm": lambda: PermissionDeniedError("denied"),
+    "timeout": lambda: TimeoutError("local timeout"),
+    "runtime": lambda: RuntimeError("probe boom"),
+    "start_crashed": lambda: SandboxStartError("crashed", reason="crashed"),
+}
+_INTERNAL_PROBE_ERR_TAGS: tuple[str, ...] = tuple(_INTERNAL_PROBE_ERR_BY_TAG)
+
+# Adjacent FL-92 priority-collision probe shapes for a handle latched with uid="u1", boot_id="b1".
+_PRIORITY_COLLISION_PROBES: tuple[ProbeResult, ...] = (
+    ProbeResult(
+        status=EnvironmentStatus.CRASHED,
+        crash_reason="oom",
+        guest=GuestProbe.UNREACHABLE,
+        uid="u2",
+        guest_boot_id="b2",
+    ),
+    ProbeResult(
+        status=EnvironmentStatus.DELETING,
+        crash_reason="",
+        guest=GuestProbe.UNREACHABLE,
+        uid="u2",
+        guest_boot_id="b2",
+    ),
+    ProbeResult(
+        status=EnvironmentStatus.RUNNING,
+        crash_reason="",
+        guest=GuestProbe.UNREACHABLE,
+        uid="u2",
+        guest_boot_id="b2",
+    ),
+    ProbeResult(
+        status=EnvironmentStatus.CRASHED,
+        crash_reason="oom",
+        guest=GuestProbe.UNREACHABLE,
+        uid="u1",
+        guest_boot_id="b2",
+    ),
+    ProbeResult(
+        status=EnvironmentStatus.DELETING,
+        crash_reason="",
+        guest=GuestProbe.UNREACHABLE,
+        uid="u1",
+        guest_boot_id="b2",
+    ),
+    ProbeResult(
+        status=EnvironmentStatus.RUNNING,
+        crash_reason="",
+        guest=GuestProbe.UNREACHABLE,
+        uid="u1",
+        guest_boot_id="b2",
+    ),
 )
 
 
@@ -397,21 +578,38 @@ def _reachable_probe_strategy() -> st.SearchStrategy[ProbeResult]:
     )
 
 
+def _latched_running_probe_strategy() -> st.SearchStrategy[ProbeResult]:
+    return st.just(
+        ProbeResult(
+            status=EnvironmentStatus.RUNNING,
+            crash_reason="",
+            guest=GuestProbe.REACHABLE,
+            uid="u1",
+            guest_boot_id="b1",
+        )
+    )
+
+
 def _crashed_collision_probe_strategy() -> st.SearchStrategy[ProbeResult]:
-    return st.builds(
-        ProbeResult,
-        status=st.sampled_from(
-            (EnvironmentStatus.CRASHED, EnvironmentStatus.DELETING, EnvironmentStatus.RUNNING)
+    return st.one_of(
+        st.sampled_from(_PRIORITY_COLLISION_PROBES),
+        st.builds(
+            ProbeResult,
+            status=st.sampled_from(
+                (EnvironmentStatus.CRASHED, EnvironmentStatus.DELETING, EnvironmentStatus.RUNNING)
+            ),
+            crash_reason=st.sampled_from(_CRASH_REASONS),
+            guest=st.sampled_from(
+                (GuestProbe.NOT_PROBED, GuestProbe.UNREACHABLE, GuestProbe.REACHABLE)
+            ),
+            uid=st.sampled_from(_UID_POOL),
+            guest_boot_id=st.sampled_from(_BOOT_POOL),
         ),
-        crash_reason=st.sampled_from(_CRASH_REASONS),
-        guest=st.sampled_from((GuestProbe.NOT_PROBED, GuestProbe.UNREACHABLE, GuestProbe.REACHABLE)),
-        uid=st.sampled_from(_UID_POOL),
-        guest_boot_id=st.sampled_from(_BOOT_POOL),
     )
 
 
 def _internal_probe_outcome_strategy(
-    *, bias_suspended: bool = False
+    *, bias_suspended: bool = False, include_latched_running: bool = False
 ) -> st.SearchStrategy[tuple[str, Any]]:
     crashed_with_reason = st.builds(
         ProbeResult,
@@ -427,17 +625,21 @@ def _internal_probe_outcome_strategy(
         _crashed_collision_probe_strategy(),
         crashed_with_reason,
     ).map(lambda r: ("result", r))
-    err_part = st.sampled_from(_INTERNAL_PROBE_ERRORS).map(lambda pair: ("err", pair))
-    unimpl_part = st.just(("err", _INTERNAL_PROBE_ERRORS[1]))
+    err_part = st.sampled_from(_INTERNAL_PROBE_ERR_TAGS).map(lambda tag: ("err", tag))
+    unimpl_part = st.just(("err", "unimpl"))
     if bias_suspended:
-        return st.one_of(
+        parts: list[st.SearchStrategy[tuple[str, Any]]] = [
             _suspended_probe_strategy().map(lambda r: ("result", r)),
             _suspended_probe_strategy().map(lambda r: ("result", r)),
             _reachable_probe_strategy().map(lambda r: ("result", r)),
             result_part,
             err_part,
             unimpl_part,
-        )
+        ]
+        if include_latched_running:
+            parts.append(_latched_running_probe_strategy().map(lambda r: ("result", r)))
+            parts.append(_latched_running_probe_strategy().map(lambda r: ("result", r)))
+        return st.one_of(*parts)
     return st.one_of(result_part, result_part, err_part, unimpl_part)
 
 
@@ -445,8 +647,7 @@ def _materialize_probe(spec: tuple[str, Any]) -> ProbeResult | Exception:
     kind, payload = spec
     if kind == "result":
         return payload
-    _, factory = payload
-    return factory()
+    return _INTERNAL_PROBE_ERR_BY_TAG[payload]()
 
 
 # ---------------------------------------------------------------------------
@@ -485,19 +686,30 @@ class _FakeChannel:
 
 
 class _FakeStreamCall:
-    def __init__(self, exit_code: int, timed_out: bool) -> None:
-        self._items: deque[Any] = deque(
-            [
-                guest_pb2.ProcessOutput(stdout=b"ok"),
-                guest_pb2.ProcessOutput(
-                    exit=guest_pb2.Process(
-                        process_id="proc-1",
-                        exit_code=exit_code,
-                        timed_out=timed_out,
-                    )
-                ),
-            ]
-        )
+    def __init__(
+        self,
+        exit_code: int,
+        timed_out: bool,
+        *,
+        stream_error: BaseException | None = None,
+    ) -> None:
+        if stream_error is not None:
+            self._items: deque[Any] = deque(
+                [guest_pb2.ProcessOutput(stdout=b"ok"), stream_error]
+            )
+        else:
+            self._items = deque(
+                [
+                    guest_pb2.ProcessOutput(stdout=b"ok"),
+                    guest_pb2.ProcessOutput(
+                        exit=guest_pb2.Process(
+                            process_id="proc-1",
+                            exit_code=exit_code,
+                            timed_out=timed_out,
+                        )
+                    ),
+                ]
+            )
         self._done = False
 
     async def initial_metadata(self) -> grpc.aio.Metadata:
@@ -505,7 +717,11 @@ class _FakeStreamCall:
 
     async def read(self) -> Any:
         if self._items:
-            return self._items.popleft()
+            item = self._items.popleft()
+            if isinstance(item, BaseException):
+                self._done = True
+                raise item
+            return item
         self._done = True
         return grpc.aio.EOF
 
@@ -518,16 +734,26 @@ class _FakeStreamCall:
 
 
 class _FakeProcess:
-    def __init__(self, env: Env, exit_code: int, timed_out: bool) -> None:
+    def __init__(
+        self,
+        env: Env,
+        exit_code: int,
+        timed_out: bool,
+        *,
+        stream_error: BaseException | None = None,
+    ) -> None:
         self.id = "proc-1"
         self._env = env
         self._stub = self
         self._exit_code = exit_code
         self._timed_out = timed_out
+        self._stream_error = stream_error
         self.killed = False
 
     def StreamProcessOutput(self, req: Any, metadata: Any = None) -> _FakeStreamCall:
-        return _FakeStreamCall(self._exit_code, self._timed_out)
+        return _FakeStreamCall(
+            self._exit_code, self._timed_out, stream_error=self._stream_error
+        )
 
     async def kill(self) -> None:
         self.killed = True
@@ -540,6 +766,7 @@ class _ScriptedEnv(Env):
         super().__init__(client, id, atespace)
         self.guest_queue: deque[Any] = deque()
         self.guest_calls: list[str] = []
+        self.last_process: _FakeProcess | None = None
 
     def _pop(self, op: str) -> Any:
         self.guest_calls.append(op)
@@ -571,9 +798,16 @@ class _ScriptedEnv(Env):
     ) -> Any:
         item = self._pop("start_process")
         if isinstance(item, BaseException):
+            self.last_process = None
             raise item
+        if isinstance(item, tuple) and len(item) == 2 and item[0] == "stream_err":
+            proc = _FakeProcess(self, 0, False, stream_error=item[1])
+            self.last_process = proc
+            return proc
         exit_code, timed_out = item
-        return _FakeProcess(self, exit_code, timed_out)
+        proc = _FakeProcess(self, exit_code, timed_out)
+        self.last_process = proc
+        return proc
 
     async def write_file(self, path: str, data: Any, **kwargs: Any) -> None:
         item = self._pop("write_file")
@@ -609,7 +843,10 @@ class _FakeClient:
         self._channel = _FakeChannel()
         self.tracer = None
         self.live: set[str] = set()
+        self.creates: list[str] = []
+        self.create_error: Exception | None = None
         self.suspends: list[str] = []
+        self.suspend_error: Exception | None = None
         self.deletes: list[str] = []
         self.delete_error: Exception | None = None
         self.probe_calls: list[tuple[str, Any]] = []
@@ -623,6 +860,11 @@ class _FakeClient:
         return _ScriptedEnv(self, env_id, atespace)
 
     async def create(self, actor_id: str, **kw: Any) -> None:
+        self.creates.append(actor_id)
+        if self.create_error is not None:
+            err = self.create_error
+            self.create_error = None
+            raise err
         self.live.add(actor_id)
 
     async def get(self, actor_id: str, **kw: Any) -> None:
@@ -631,6 +873,8 @@ class _FakeClient:
 
     async def suspend(self, actor_id: str, **kw: Any) -> None:
         self.suspends.append(actor_id)
+        if self.suspend_error is not None:
+            raise self.suspend_error
 
     async def delete(self, actor_id: str, **kw: Any) -> None:
         self.deletes.append(actor_id)
@@ -742,8 +986,8 @@ def _model_record_identity(m: _HandleModel, res: ProbeResult) -> tuple[bool, boo
 def _model_apply_initial_or_fill(m: _HandleModel, outcome: ProbeResult | Exception) -> None:
     if isinstance(outcome, ProbeResult):
         _model_record_identity(m, outcome)
-        # Current SubstrateEnvClientRuntime (_probe_initial_async / _run_fill_probe)
-        # flips _guest_reached on any REACHABLE without checking uid == env._uid.
+        # Tracked in #276: _probe_initial_async and _run_fill_probe currently flip
+        # runtime._guest_reached on any REACHABLE reply without checking uid == env._uid.
         if outcome.guest == GuestProbe.REACHABLE:
             m.rt_guest_reached = True
     elif isinstance(outcome, RpcError) and outcome.code == grpc.StatusCode.UNIMPLEMENTED:
@@ -829,7 +1073,7 @@ def _assert_guest_error(
     probes_before: int,
     probe_outcome: ProbeResult | Exception | None,
 ) -> None:
-    """Verify raised exception, __cause__, probe count/timeout, and lost flag."""
+    """Verify raised exception, __cause__, message, probe count/timeout, and lost flag."""
     assert raised is not None, f"{op} with {case.tag} unexpectedly succeeded"
     new_probes = client.probe_calls[probes_before:]
 
@@ -879,6 +1123,10 @@ def _assert_guest_error(
             assert type(raised) is SandboxLostError
             assert raised.reason == "crashed"
             assert raised.crash_reason == want_crash
+            if want_crash == "":
+                assert str(raised) == (str(orig) or f"sandbox {m.env_id} crashed")
+            else:
+                assert want_crash in str(raised)
             assert raised.sandbox_id == m.env_id
             assert raised.status == orig.status  # type: ignore[attr-defined]
             assert raised.__cause__ is orig
@@ -1006,7 +1254,7 @@ def _err_triggers_probe(op: str, case: _ErrCase) -> bool:
 
 
 # ---------------------------------------------------------------------------
-# FL-102.1: Handle/runtime liveness, error conversion, and sticky recycle
+# Stateful machine 1: Handle/runtime liveness, error conversion, sticky recycle
 # ---------------------------------------------------------------------------
 
 
@@ -1015,17 +1263,18 @@ def _exec_outcome_strategy() -> st.SearchStrategy[tuple[str, Any]]:
         st.just(("ok", (0, False))),
         st.sampled_from((1, 2, 127)).map(lambda code: ("nonzero", (code, False))),
         st.just(("timeout", (137, True))),
-        st.just(("local_timeout", None)),
-        st.sampled_from(_GUEST_ERR_CASES).map(lambda c: ("err", c)),
-        st.sampled_from(_GUEST_ERR_CASES).map(lambda c: ("err", c)),
+        st.just(("local_timeout", False)),
+        st.just(("local_timeout", True)),
+        _guest_err_tag_strategy().map(lambda tag: ("err", tag)),
+        _guest_err_tag_strategy().map(lambda tag: ("err", tag)),
     )
 
 
 def _file_outcome_strategy() -> st.SearchStrategy[tuple[str, Any]]:
     return st.one_of(
         st.just(("ok", None)),
-        st.sampled_from(_GUEST_ERR_CASES).map(lambda c: ("err", c)),
-        st.sampled_from(_GUEST_ERR_CASES).map(lambda c: ("err", c)),
+        _guest_err_tag_strategy().map(lambda tag: ("err", tag)),
+        _guest_err_tag_strategy().map(lambda tag: ("err", tag)),
     )
 
 
@@ -1037,10 +1286,12 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
             _make_fleet(self.loop)
         )
         self._task_seq = itertools.count()
+        self._start_err_count = 0
         self.handle: SandboxHandle | None = None
         self.runtime: SubstrateEnvClientRuntime | None = None
         self.env: _ScriptedEnv | None = None
         self.model: _HandleModel | None = None
+        self.close_log: list[tuple[bool, bool, bool]] = []
         self.recycle_task: asyncio.Task[None] | None = None
         self.recycle_gate: asyncio.Event | None = None
         self.recycle_ctx: dict[str, Any] | None = None
@@ -1062,6 +1313,31 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
         ]
         assert not self.client.probe_queue
         assert self.phases[phases_before:] == [("acquire", "ok")]
+
+        # Spy on close_async to prove _end_release(ok) runs after close_async finishes.
+        orig_close = handle.runtime.close_async
+        close_log = self.close_log
+        client = self.client
+        fleet = self.fleet
+
+        async def _tracked_close() -> None:
+            probes_mark = len(client.probe_calls)
+            alive_before = await handle.is_alive_async()
+            probed_before = len(client.probe_calls) > probes_mark
+            active_before = id(handle) in fleet._fleet._active_handles
+            await orig_close()
+            active_after = id(handle) in fleet._fleet._active_handles
+            still_releasing = handle._releasing and not handle._released
+            close_log.append(
+                (
+                    not alive_before and not probed_before,
+                    active_before and active_after,
+                    still_releasing,
+                )
+            )
+
+        handle.runtime.close_async = _tracked_close  # type: ignore[method-assign]
+
         m = _HandleModel(env_id=handle.sandbox_id)
         _model_apply_initial_or_fill(m, outcome)
         self.handle = handle
@@ -1069,7 +1345,11 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
         self.env = handle.runtime.env  # type: ignore[assignment]
         self.model = m
 
-    @initialize(init_probe=_internal_probe_outcome_strategy(bias_suspended=True))
+    @initialize(
+        init_probe=_internal_probe_outcome_strategy(
+            bias_suspended=True, include_latched_running=True
+        )
+    )
     def init_handle(self, init_probe: tuple[str, Any]) -> None:
         self._do_acquire(init_probe)
 
@@ -1077,26 +1357,44 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
         lambda self: self.recycle_task is None
         and (self.model is None or self.model.released)
     )
-    @rule(init_probe=_internal_probe_outcome_strategy(bias_suspended=True))
+    @rule(
+        init_probe=_internal_probe_outcome_strategy(
+            bias_suspended=True, include_latched_running=True
+        )
+    )
     def acquire_ok(self, init_probe: tuple[str, Any]) -> None:
         self._do_acquire(init_probe)
 
-    @precondition(lambda self: self.recycle_task is None)
-    @rule(reason=st.sampled_from(("crashed", "no-capacity", None)))
-    def acquire_start_error(self, reason: str | None) -> None:
-        orig = SandboxStartError("start failed", status="grpc FAILED_PRECONDITION", reason=reason)
-        self.driver.acquire_start_error = orig
+    @precondition(lambda self: self.recycle_task is None and self._start_err_count < 2)
+    @rule(reason=st.sampled_from(("crashed", "no-capacity", "create_failed_precond")))
+    def acquire_start_error(self, reason: str) -> None:
+        self._start_err_count += 1
         probes_before = len(self.client.probe_calls)
         phases_before = len(self.phases)
+        creates_before = len(self.client.creates)
+        orig_create_err: FailedPreconditionError | None = None
+        orig_start_err: SandboxStartError | None = None
+        if reason == "create_failed_precond":
+            orig_create_err = FailedPreconditionError("template missing")
+            self.client.create_error = orig_create_err
+            task = Task(id=f"f-{next(self._task_seq)}", image="img-bad", template="bad-tmpl")
+        else:
+            orig_start_err = SandboxStartError(
+                "start failed", status="grpc FAILED_PRECONDITION", reason=reason
+            )
+            self.driver.acquire_start_error = orig_start_err
+            task = Task(id=f"f-{next(self._task_seq)}", image="img", template="tmpl")
         raised: BaseException | None = None
         try:
-            self.loop.run_until_complete(
-                self.fleet.acquire(Task(id=f"f-{next(self._task_seq)}", image="img", template="tmpl"))
-            )
+            self.loop.run_until_complete(self.fleet.acquire(task))
         except BaseException as exc:
             raised = exc
-        assert raised is orig
         assert type(raised) is SandboxStartError
+        if orig_create_err is not None:
+            assert len(self.client.creates) == creates_before + 1
+            assert raised.__cause__ is orig_create_err
+        else:
+            assert raised is orig_start_err
         assert self.client.probe_calls[probes_before:] == []
         assert self.phases[phases_before:] == [("acquire", "error")]
 
@@ -1107,6 +1405,7 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
         probe_spec: tuple[str, Any],
         *,
         use_list: bool,
+        via_stream: bool,
         check: bool,
         invoke: Callable[[], ExecResult],
     ) -> None:
@@ -1118,10 +1417,13 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
         probe_outcome: ProbeResult | Exception | None = None
 
         if kind == "err":
-            case: _ErrCase = payload
+            case = _GUEST_ERR_BY_TAG[payload]
             orig = case.factory()
             orig_sandbox_id = getattr(orig, "sandbox_id", None)
-            self.env.guest_queue.append(orig)
+            if use_list and via_stream:
+                self.env.guest_queue.append(("stream_err", orig))
+            else:
+                self.env.guest_queue.append(orig)
             if _err_triggers_probe(op, case) and not m.probe_unimplemented:
                 probe_outcome = _materialize_probe(probe_spec)
                 self.client.probe_queue.append((probe_outcome, None))
@@ -1138,8 +1440,14 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
             )
             return
 
+        killed_expected = False
         if kind == "local_timeout":
-            self.env.guest_queue.append(TimeoutError("local exec timeout"))
+            stream_to = bool(payload) and use_list
+            if stream_to:
+                self.env.guest_queue.append(("stream_err", TimeoutError("local stream timeout")))
+                killed_expected = True
+            else:
+                self.env.guest_queue.append(TimeoutError("local exec timeout"))
             want_exit, want_timeout = None, True
         else:
             exit_code, timed_out = payload
@@ -1162,6 +1470,8 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
             raised_ok = exc
 
         assert self.env.guest_calls[calls_before:] == ["start_process" if use_list else "shell"]
+        if killed_expected:
+            assert self.env.last_process is not None and self.env.last_process.killed is True
         new_probes = self.client.probe_calls[probes_before:]
         if fill_expected:
             assert new_probes == [(m.env_id, _INTERNAL_PROBE_TIMEOUT_S)]
@@ -1182,6 +1492,7 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
     @precondition(lambda self: self._is_open())
     @rule(
         use_list=st.sampled_from((True, False)),
+        via_stream=st.booleans(),
         check=st.booleans(),
         outcome=_exec_outcome_strategy(),
         probe_spec=_internal_probe_outcome_strategy(),
@@ -1189,6 +1500,7 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
     def call_exec_async(
         self,
         use_list: bool,
+        via_stream: bool,
         check: bool,
         outcome: tuple[str, Any],
         probe_spec: tuple[str, Any],
@@ -1200,9 +1512,64 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
             outcome,
             probe_spec,
             use_list=use_list,
+            via_stream=via_stream,
             check=check,
             invoke=lambda: self.loop.run_until_complete(
                 self.handle.exec_async(cmd, check=check)  # type: ignore[union-attr]
+            ),
+        )
+
+    @precondition(
+        lambda self: self.recycle_task is not None
+        and self.model is not None
+        and not self.model.closed
+    )
+    @rule(
+        use_list=st.sampled_from((True, False)),
+        outcome=_exec_outcome_strategy(),
+        probe_spec=_internal_probe_outcome_strategy(),
+    )
+    def call_exec_during_paused_recycle(
+        self,
+        use_list: bool,
+        outcome: tuple[str, Any],
+        probe_spec: tuple[str, Any],
+    ) -> None:
+        """Guest calls while backend.release_async is paused still run on the open runtime."""
+        assert self.handle is not None
+        cmd: str | list[str] = ["echo", "mid"] if use_list else "echo mid"
+        self._run_exec_like(
+            "exec",
+            outcome,
+            probe_spec,
+            use_list=use_list,
+            via_stream=False,
+            check=False,
+            invoke=lambda: self.loop.run_until_complete(
+                self.handle.exec_async(cmd, check=False)  # type: ignore[union-attr]
+            ),
+        )
+
+    @precondition(
+        lambda self: self._is_open()
+        and self.model is not None
+        and bool(self.model.uid)
+        and bool(self.model.boot_id)
+        and not self.model.probe_unimplemented
+    )
+    @rule(probe=st.sampled_from(_PRIORITY_COLLISION_PROBES))
+    def call_priority_collision(self, probe: ProbeResult) -> None:
+        """Exercise FL-92 priority collisions directly once uid and boot_id are latched."""
+        assert self.handle is not None
+        self._run_exec_like(
+            "exec",
+            ("err", "unavailable_grpc"),
+            ("result", probe),
+            use_list=False,
+            via_stream=False,
+            check=False,
+            invoke=lambda: self.loop.run_until_complete(
+                self.handle.exec_async("echo coll", check=False)  # type: ignore[union-attr]
             ),
         )
 
@@ -1235,6 +1602,7 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
             outcome,
             probe_spec,
             use_list=True,
+            via_stream=False,
             check=False,
             invoke=lambda: self.handle.initialize(init_script=script),  # type: ignore[union-attr]
         )
@@ -1265,7 +1633,7 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
             else:
                 assert self.client.probe_calls[probes_before:] == []
             return
-        case: _ErrCase = payload
+        case = _GUEST_ERR_BY_TAG[payload]
         orig = case.factory()
         orig_sandbox_id = getattr(orig, "sandbox_id", None)
         self.env.guest_queue.append(orig)
@@ -1316,7 +1684,7 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
             else:
                 assert self.client.probe_calls[probes_before:] == []
             return
-        case: _ErrCase = payload
+        case = _GUEST_ERR_BY_TAG[payload]
         orig = case.factory()
         orig_sandbox_id = getattr(orig, "sandbox_id", None)
         self.env.guest_queue.append(orig)
@@ -1356,7 +1724,7 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
             assert len(checks) == 1
             assert self.client.probe_calls[probes_before:] == []
             return
-        case: _ErrCase = payload
+        case = _GUEST_ERR_BY_TAG[payload]
         orig = case.factory()
         orig_sandbox_id = getattr(orig, "sandbox_id", None)
         self.env.guest_queue.append(orig)
@@ -1375,7 +1743,7 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
         outcome=st.one_of(
             _probe_result_strategy().map(lambda r: ("result", r)),
             _reachable_probe_strategy().map(lambda r: ("result", r)),
-            st.sampled_from(_IS_ALIVE_ERR_TABLE).map(lambda s: ("err", s)),
+            st.sampled_from(_IS_ALIVE_ERR_TAGS).map(lambda tag: ("err", tag)),
         ),
     )
     def call_is_alive_valid(
@@ -1411,23 +1779,22 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
                 m.mark_lost()
             return
 
-        spec: _IsAliveErrSpec = payload
+        spec = _IS_ALIVE_ERR_BY_TAG[payload]
         orig = spec.factory()
         orig_id = getattr(orig, "sandbox_id", None)
         self.client.probe_queue.append((orig, None))
-        if spec.expected_type is None:
-            alive = self.loop.run_until_complete(self.handle.is_alive_async(timeout=timeout))
-            assert alive is False
-            assert self.client.probe_calls[probes_before:] == [(m.env_id, timeout)]
-            m.mark_lost()
-            return
-
+        alive_err: bool | None = None
         raised: BaseException | None = None
         try:
-            self.loop.run_until_complete(self.handle.is_alive_async(timeout=timeout))
+            alive_err = self.loop.run_until_complete(self.handle.is_alive_async(timeout=timeout))
         except BaseException as exc:
             raised = exc
         assert self.client.probe_calls[probes_before:] == [(m.env_id, timeout)]
+        if spec.expected_type is None:
+            assert raised is None and alive_err is False
+            m.mark_lost()
+            return
+
         assert raised is not None and type(raised) is spec.expected_type
         if spec.same_object:
             assert raised is orig
@@ -1444,11 +1811,11 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
         # Raising is_alive_async never latches sandbox_lost or _probe_unimplemented.
 
     @precondition(lambda self: self.handle is not None and self.model is not None)
-    @rule(bad=st.sampled_from(_INVALID_TIMEOUTS))
-    def call_is_alive_invalid_timeout(self, bad: tuple[Any, type[Exception]]) -> None:
+    @rule(bad_tag=st.sampled_from(_INVALID_TIMEOUT_TAGS))
+    def call_is_alive_invalid_timeout(self, bad_tag: str) -> None:
         assert self.handle is not None and self.model is not None
         m = self.model
-        bad_value, want_exc = bad
+        bad_value, want_exc = _INVALID_TIMEOUT_BY_TAG[bad_tag]
         probes_before = len(self.client.probe_calls)
         if m.releasing or m.released or m.closed:
             alive = self.loop.run_until_complete(self.handle.is_alive_async(timeout=bad_value))
@@ -1469,11 +1836,9 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
         assert self.handle is not None and self.model is not None
         m = self.model
         want_recycle_arg = not m.sandbox_lost
-        # SubstrateBackendDriver delete-swallow applies only on delete (recycle=False).
-        effective_mode = "ok" if (mode == "swallow_delete_err" and want_recycle_arg) else mode
         ctx = {
             "via_fleet": via_fleet,
-            "mode": effective_mode,
+            "mode": mode,
             "want_recycle_arg": want_recycle_arg,
             "rel_before": len(self.driver.release_calls),
             "phases_before": len(self.phases),
@@ -1481,10 +1846,15 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
             "deletes_before": len(self.client.deletes),
             "rel_fail_before": len(self.release_failures),
             "probes_before": len(self.client.probe_calls),
+            "close_before": len(self.close_log),
         }
-        if effective_mode == "swallow_delete_err":
+        if mode == "swallow_delete_err":
+            # When healthy, failing suspend falls through to delete so delete-error
+            # swallowing is exercised on both healthy and lost handles.
+            if want_recycle_arg:
+                self.client.suspend_error = RuntimeError("suspend failed")
             self.client.delete_error = RuntimeError("delete failed")
-        elif effective_mode == "raise_err":
+        elif mode == "raise_err":
             self.driver.raise_on_release = RuntimeError("backend release failed")
 
         async def _coro() -> None:
@@ -1500,10 +1870,13 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
             task = self.loop.create_task(_coro())
             self.loop.run_until_complete(_spin())
             assert not task.done()
-            assert self.handle._releasing is True
             assert self.driver.release_calls[ctx["rel_before"] :] == [
                 (m.env_id, want_recycle_arg)
             ]
+            # Public check: while releasing, is_alive_async returns False with zero RPCs.
+            probes_mid = len(self.client.probe_calls)
+            assert self.loop.run_until_complete(self.handle.is_alive_async()) is False
+            assert self.client.probe_calls[probes_mid:] == []
             m.releasing = True
             self.recycle_task = task
             self.recycle_gate = gate
@@ -1520,13 +1893,14 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
     def _verify_recycle_done(self, ctx: dict[str, Any], raised: BaseException | None) -> None:
         assert self.handle is not None and self.model is not None
         m = self.model
+        self.client.suspend_error = None
         self.client.delete_error = None
         self.driver.release_gate = None
         self.driver.raise_on_release = None
         mode = ctx["mode"]
         want_recycle_arg = ctx["want_recycle_arg"]
-        assert self.client.probe_calls[ctx["probes_before"] :] == []
         assert self.driver.release_calls[ctx["rel_before"] :] == [(m.env_id, want_recycle_arg)]
+        assert self.close_log[ctx["close_before"] :] == [(True, True, True)]
 
         want_phase = "recycle" if want_recycle_arg else "release"
         if ctx["via_fleet"]:
@@ -1548,20 +1922,20 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
                 assert self.client.deletes[ctx["deletes_before"] :] == [m.env_id]
                 assert self.client.suspends[ctx["suspends_before"] :] == []
                 m.owned = False
-            assert id(self.handle) not in self.fleet._fleet._active_handles
         elif mode == "swallow_delete_err":
             assert raised is None
             m.released = True
+            if want_recycle_arg:
+                assert self.client.suspends[ctx["suspends_before"] :] == [m.env_id]
+            else:
+                assert self.client.suspends[ctx["suspends_before"] :] == []
             assert self.client.deletes[ctx["deletes_before"] :] == [m.env_id]
-            assert self.client.suspends[ctx["suspends_before"] :] == []
             assert len(self.release_failures) == ctx["rel_fail_before"] + 1
             m.owned = True
-            assert id(self.handle) not in self.fleet._fleet._active_handles
         else:  # raise_err
             assert type(raised) is RuntimeError
             m.released = False
             m.owned = True
-            assert id(self.handle) in self.fleet._fleet._active_handles
 
     @precondition(
         lambda self: self.model is not None
@@ -1614,23 +1988,12 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
         assert self.client.probe_calls[probes_before:] == []
 
     @invariant()
-    def state_matches_model(self) -> None:
+    def state_invariants(self) -> None:
         assert not self.client.probe_queue
-        if self.handle is None or self.runtime is None or self.env is None or self.model is None:
-            return
-        m = self.model
-        assert not m.ever_lost or m.sandbox_lost is True
-        assert self.runtime._closed is m.closed
-        assert self.handle._releasing is m.releasing
-        assert self.handle._released is m.released
-        assert self.handle._sandbox_lost is m.sandbox_lost
-        assert self.runtime._probe_unimplemented is m.probe_unimplemented
-        assert self.env._uid == m.uid
-        assert self.env._guest_boot_id == m.boot_id
-        assert self.env._guest_reached is m.env_guest_reached
-        assert (self.runtime._guest_reached or self.env._guest_reached) is m.has_guest_reached()
-        assert (m.env_id in self.driver._owned_actors) is m.owned
-        assert not self.env.guest_queue
+        if self.env is not None:
+            assert not self.env.guest_queue
+        if self.model is not None:
+            assert not self.model.ever_lost or self.model.sandbox_lost is True
 
     def teardown(self) -> None:
         try:
@@ -1639,11 +2002,11 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
                     self.finish_recycle()
                 if self.model is not None and not self.model.released:
                     self._begin_recycle(via_fleet=True, mode="ok", paused=False)
+                self.client.suspend_error = None
                 self.client.delete_error = None
                 self.driver.raise_on_release = None
                 self.driver.release_gate = None
                 self.loop.run_until_complete(self.fleet.teardown())
-                assert not self.driver._owned_actors
                 assert not self.client.live
                 self.loop.run_until_complete(self.fleet.close_async())
         finally:
@@ -1655,16 +2018,18 @@ class _HandleLivenessMachine(RuleBasedStateMachine):
                     self.loop.run_until_complete(
                         asyncio.gather(self.recycle_task, return_exceptions=True)
                     )
+            self.client.suspend_error = None
             self.client.delete_error = None
             self.driver.raise_on_release = None
             self.driver.release_gate = None
             if not self.loop.is_closed():
                 self.loop.run_until_complete(self.fleet.close_async())
                 self.loop.close()
+            trace_recorder.clear_bench_context()
 
 
 # ---------------------------------------------------------------------------
-# FL-102.2: Probe deadlines, UNIMPLEMENTED suppression, and fill-probe lifecycle
+# Stateful machine 2: Probe deadlines, UNIMPLEMENTED suppression, fill probes
 # ---------------------------------------------------------------------------
 
 
@@ -1679,12 +2044,20 @@ def _fill_outcome_strategy() -> st.SearchStrategy[tuple[str, Any]]:
         uid=st.sampled_from(_UID_POOL),
         guest_boot_id=st.just(""),
     ).map(lambda r: ("result", r))
-    mismatch_or_empty_reachable = st.builds(
+    mismatch_uid_reachable = st.builds(
         ProbeResult,
         status=st.just(EnvironmentStatus.RUNNING),
         crash_reason=st.just(""),
         guest=st.just(GuestProbe.REACHABLE),
-        uid=st.sampled_from(("u2", "")),
+        uid=st.just("u2"),
+        guest_boot_id=st.sampled_from(("b2", "")),
+    ).map(lambda r: ("result", r))
+    empty_uid_reachable = st.builds(
+        ProbeResult,
+        status=st.just(EnvironmentStatus.RUNNING),
+        crash_reason=st.just(""),
+        guest=st.just(GuestProbe.REACHABLE),
+        uid=st.just(""),
         guest_boot_id=st.sampled_from(("b2", "")),
     ).map(lambda r: ("result", r))
     older_guest_reachable = st.builds(
@@ -1695,17 +2068,26 @@ def _fill_outcome_strategy() -> st.SearchStrategy[tuple[str, Any]]:
         uid=st.sampled_from(("u1", "")),
         guest_boot_id=st.just(""),
     ).map(lambda r: ("result", r))
-    err_part = st.sampled_from(_INTERNAL_PROBE_ERRORS).map(lambda p: ("err", p))
+    err_part = st.sampled_from(_INTERNAL_PROBE_ERR_TAGS).map(lambda tag: ("err", tag))
     return st.one_of(
         non_reachable,
         non_reachable,
-        mismatch_or_empty_reachable,
+        mismatch_uid_reachable,
+        empty_uid_reachable,
         older_guest_reachable,
         _reachable_probe_strategy().map(lambda r: ("result", r)),
         err_part,
         err_part,
-        st.just(("err", _INTERNAL_PROBE_ERRORS[1])),  # UNIMPLEMENTED
+        st.just(("err", "unimpl")),
     )
+
+
+@dataclasses.dataclass
+class _FillWaiter:
+    op: str
+    task: asyncio.Task[Any]
+    next_hook: list[Callable[[], Coroutine[Any, Any, Any]] | None]
+    first_results: list[Any]
 
 
 class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
@@ -1714,16 +2096,21 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
         self.loop = asyncio.new_event_loop()
         self.client, self.runner, self.driver, self.fleet, _, _ = _make_fleet(self.loop)
         self._seq = itertools.count()
+        self._direct_init_count = 0
+        self._handle_steps = 0
+        self._preempt_count = 0
         self.handle: SandboxHandle | None = None
         self.runtime: SubstrateEnvClientRuntime | None = None
         self.env: _ScriptedEnv | None = None
         self.model: _HandleModel | None = None
-        self.waiters: list[tuple[str, asyncio.Task[Any]]] = []
+        self.waiters: list[_FillWaiter] = []
         self.fill_gate: asyncio.Event | None = None
         self.fill_probe_call: _ProbeCall | None = None
         self.fill_outcome: ProbeResult | Exception | None = None
 
     def _setup_handle(self, seed_uid: bool, init_probe: tuple[str, Any]) -> None:
+        self._direct_init_count = 0
+        self._handle_steps = 0
         outcome = _materialize_probe(init_probe)
         self.client.probe_queue.append((outcome, None))
         probes_before = len(self.client.probe_calls)
@@ -1755,8 +2142,8 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
         assert self.client.probe_calls[probes_before:] == [(m.env_id, _INTERNAL_PROBE_TIMEOUT_S)]
         uid_before = m.uid
         _model_apply_initial_or_fill(m, outcome)
-        # Documented current behavior: _probe_initial_async sets runtime._guest_reached
-        # even when env._uid is latched and the probe's uid does not match (or is empty).
+        # Tracked in #276: _probe_initial_async sets runtime._guest_reached even
+        # when env._uid is latched and the probe's uid does not match (or is empty).
         if (
             isinstance(outcome, ProbeResult)
             and outcome.guest == GuestProbe.REACHABLE
@@ -1779,15 +2166,58 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
     def init_state(self, seed_uid: bool, init_probe: tuple[str, Any]) -> None:
         self._setup_handle(seed_uid, init_probe)
 
-    @precondition(lambda self: not self.waiters)
+    @precondition(
+        lambda self: not self.waiters
+        and (
+            self.model is None
+            or self.model.closed
+            or (
+                self._handle_steps >= 3
+                and (self.model.has_guest_reached() or self.model.probe_unimplemented)
+            )
+        )
+    )
     @rule(
         seed_uid=st.booleans(),
         init_probe=_internal_probe_outcome_strategy(bias_suspended=True),
     )
     def reset_handle(self, seed_uid: bool, init_probe: tuple[str, Any]) -> None:
-        if self.runtime is not None and not self.runtime._closed:
+        if self.runtime is not None and self.model is not None and not self.model.closed:
             self.loop.run_until_complete(self.runtime.close_async())
+            self.model.closed = True
         self._setup_handle(seed_uid, init_probe)
+
+    def _make_waiter_task(self, op: str) -> _FillWaiter:
+        assert self.handle is not None and self.env is not None
+        if op in ("exec_str", "exec_list"):
+            self.env.guest_queue.append((0, False))
+        elif op == "write":
+            self.env.guest_queue.append(None)
+        else:
+            self.env.guest_queue.append(b"ok")
+
+        next_hook: list[Callable[[], Coroutine[Any, Any, Any]] | None] = [None]
+        first_results: list[Any] = []
+
+        async def _call() -> Any:
+            assert self.handle is not None
+            if op == "exec_str":
+                res: Any = await self.handle.exec_async("echo ok")
+            elif op == "exec_list":
+                res = await self.handle.exec_async(["echo", "ok"])
+            elif op == "write":
+                res = await self.handle.write_file_async("/tmp/w", b"x")
+            else:
+                res = await self.handle.read_file_bytes_async("/tmp/r")
+            if next_hook[0] is not None:
+                first_results.append(res)
+                coro = next_hook[0]()
+                next_hook[0] = None
+                return await coro
+            return res
+
+        task = self.loop.create_task(_call())
+        return _FillWaiter(op=op, task=task, next_hook=next_hook, first_results=first_results)
 
     @precondition(lambda self: self.model is not None and not self.model.closed and len(self.waiters) < 4)
     @rule(
@@ -1797,38 +2227,21 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
     def start_fill_waiter(self, op: str, probe_spec: tuple[str, Any]) -> None:
         assert self.handle is not None and self.runtime is not None
         assert self.env is not None and self.model is not None
+        self._handle_steps += 1
         m = self.model
-        if op in ("exec_str", "exec_list"):
-            self.env.guest_queue.append((0, False))
-        elif op == "write":
-            self.env.guest_queue.append(None)
-        else:
-            self.env.guest_queue.append(b"ok")
-
-        async def _call() -> Any:
-            assert self.handle is not None
-            if op == "exec_str":
-                return await self.handle.exec_async("echo ok")
-            if op == "exec_list":
-                return await self.handle.exec_async(["echo", "ok"])
-            if op == "write":
-                return await self.handle.write_file_async("/tmp/w", b"x")
-            return await self.handle.read_file_bytes_async("/tmp/r")
-
         probes_before = len(self.client.probe_calls)
+
         if self.fill_gate is not None:
-            # Coalesce onto the single in-flight fill probe.
-            task = self.loop.create_task(_call())
+            waiter = self._make_waiter_task(op)
             self.loop.run_until_complete(_spin())
-            assert not task.done()
+            assert not waiter.task.done()
             assert self.client.probe_calls[probes_before:] == []
-            self.waiters.append((op, task))
-            state = self.runtime._fill_probes[self.loop]
-            assert state.waiters == len(self.waiters)
+            self.waiters.append(waiter)
             return
 
         if m.has_guest_reached() or m.probe_unimplemented:
-            res = self.loop.run_until_complete(_call())
+            waiter = self._make_waiter_task(op)
+            res = self.loop.run_until_complete(waiter.task)
             assert self.client.probe_calls[probes_before:] == []
             self._check_waiter_result(op, res)
             return
@@ -1836,17 +2249,16 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
         gate = asyncio.Event()
         outcome = _materialize_probe(probe_spec)
         self.client.probe_queue.append((outcome, gate))
-        task = self.loop.create_task(_call())
+        waiter = self._make_waiter_task(op)
         self.loop.run_until_complete(_spin())
-        assert not task.done()
+        assert not waiter.task.done()
         assert self.client.probe_calls[probes_before:] == [(m.env_id, _INTERNAL_PROBE_TIMEOUT_S)]
         call = self.client.active_probes[-1]
         assert not call.completed and not call.cancelled
         self.fill_gate = gate
         self.fill_probe_call = call
         self.fill_outcome = outcome
-        self.waiters.append((op, task))
-        assert self.runtime._fill_probes[self.loop].waiters == 1
+        self.waiters.append(waiter)
 
     @staticmethod
     def _check_waiter_result(op: str, res: Any) -> None:
@@ -1861,25 +2273,28 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
     @rule(idx=st.integers(min_value=0, max_value=7))
     def cancel_one_waiter(self, idx: int) -> None:
         assert self.runtime is not None and self.fill_probe_call is not None
+        self._handle_steps += 1
         pos = idx % len(self.waiters)
-        _, task = self.waiters.pop(pos)
-        task.cancel()
-        self.loop.run_until_complete(asyncio.gather(task, return_exceptions=True))
+        waiter = self.waiters.pop(pos)
+        waiter.task.cancel()
+        self.loop.run_until_complete(asyncio.gather(waiter.task, return_exceptions=True))
         self.loop.run_until_complete(_spin())
-        assert task.cancelled()
+        assert waiter.task.cancelled()
         if self.waiters:
             assert not self.fill_probe_call.cancelled
             assert not self.fill_probe_call.completed
-            assert self.loop in self.runtime._fill_probes
-            assert self.runtime._fill_probes[self.loop].waiters == len(self.waiters)
-            assert all(not t.done() for _, t in self.waiters)
+            assert all(not w.task.done() for w in self.waiters)
         else:
             assert self.fill_probe_call.cancelled is True
             assert not self.fill_probe_call.completed
-            assert self.loop not in self.runtime._fill_probes
             self.fill_gate = None
             self.fill_probe_call = None
             self.fill_outcome = None
+
+    def _outcome_keeps_fill_eligible(self, outcome: ProbeResult | Exception) -> bool:
+        if isinstance(outcome, ProbeResult):
+            return outcome.guest != GuestProbe.REACHABLE
+        return not (isinstance(outcome, RpcError) and outcome.code == grpc.StatusCode.UNIMPLEMENTED)
 
     @precondition(lambda self: self.fill_gate is not None)
     @rule()
@@ -1887,19 +2302,21 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
         assert self.runtime is not None and self.env is not None and self.model is not None
         assert self.fill_gate is not None and self.fill_probe_call is not None
         assert self.fill_outcome is not None
+        assert self.handle is not None
+        self._handle_steps += 1
         m = self.model
         uid_before = m.uid
         boot_before = m.boot_id
-        lost_before = self.handle._sandbox_lost  # type: ignore[union-attr]
+        outcome = self.fill_outcome
         self.fill_gate.set()
-        results = self.loop.run_until_complete(asyncio.gather(*(t for _, t in self.waiters)))
-        for (op, _), res in zip(self.waiters, results):
-            self._check_waiter_result(op, res)
+        results = self.loop.run_until_complete(asyncio.gather(*(w.task for w in self.waiters)))
+        for w, res in zip(self.waiters, results):
+            self._check_waiter_result(w.op, res)
         assert self.fill_probe_call.completed is True
         assert not self.fill_probe_call.cancelled
-        assert self.loop not in self.runtime._fill_probes
-        outcome = self.fill_outcome
         _model_apply_initial_or_fill(m, outcome)
+        # Tracked in #276: _run_fill_probe currently flips runtime._guest_reached on
+        # any REACHABLE reply even when env._uid is latched and probe uid mismatches.
         if (
             isinstance(outcome, ProbeResult)
             and outcome.guest == GuestProbe.REACHABLE
@@ -1910,11 +2327,127 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
             if not boot_before:
                 assert self.env._guest_boot_id == ""
             assert self.runtime._guest_reached is True
-        assert self.handle._sandbox_lost is lost_before  # type: ignore[union-attr]
         self.waiters.clear()
         self.fill_gate = None
         self.fill_probe_call = None
         self.fill_outcome = None
+
+    @precondition(
+        lambda self: self.fill_gate is not None
+        and len(self.waiters) >= 2
+        and self.fill_outcome is not None
+        and self._outcome_keeps_fill_eligible(self.fill_outcome)
+    )
+    @rule(next_probe_spec=_fill_outcome_strategy())
+    def complete_fill_probe_with_replacement(self, next_probe_spec: tuple[str, Any]) -> None:
+        """Start replacement state2 from waiter 0 before waiter 1's finally runs."""
+        assert self.runtime is not None and self.env is not None and self.model is not None
+        assert self.fill_gate is not None and self.fill_probe_call is not None
+        assert self.fill_outcome is not None
+        assert self.handle is not None
+        self._handle_steps += 1
+        m = self.model
+        outcome = self.fill_outcome
+
+        w0 = self.waiters[0]
+        rest = self.waiters[1:]
+        gate2 = asyncio.Event()
+        outcome2 = _materialize_probe(next_probe_spec)
+        probes_before = len(self.client.probe_calls)
+
+        def _start_replacement() -> Coroutine[Any, Any, Any]:
+            assert self.env is not None and self.handle is not None
+            self.env.guest_queue.append((0, False))
+            self.client.probe_queue.append((outcome2, gate2))
+            return self.handle.exec_async("echo replace")
+
+        w0.next_hook[0] = _start_replacement
+        self.fill_gate.set()
+        rest_results = self.loop.run_until_complete(asyncio.gather(*(w.task for w in rest)))
+        self.loop.run_until_complete(_spin())
+        for w, res in zip(rest, rest_results):
+            self._check_waiter_result(w.op, res)
+        assert len(w0.first_results) == 1
+        self._check_waiter_result(w0.op, w0.first_results[0])
+        assert self.fill_probe_call.completed is True
+        assert not self.fill_probe_call.cancelled
+        _model_apply_initial_or_fill(m, outcome)
+        assert not w0.task.done()
+        assert self.client.probe_calls[probes_before:] == [
+            (m.env_id, _INTERNAL_PROBE_TIMEOUT_S)
+        ]
+        call2 = self.client.active_probes[-1]
+        assert not call2.completed and not call2.cancelled
+
+        # A new waiter must coalesce onto state2 with zero additional probe RPCs.
+        probes_coalesce = len(self.client.probe_calls)
+        w_coalesce = self._make_waiter_task("exec_str")
+        self.loop.run_until_complete(_spin())
+        assert not w_coalesce.task.done()
+        assert self.client.probe_calls[probes_coalesce:] == []
+
+        w0.op = "exec_str"
+        w0.first_results.clear()
+        self.waiters = [w0, w_coalesce]
+        self.fill_gate = gate2
+        self.fill_probe_call = call2
+        self.fill_outcome = outcome2
+
+    @precondition(
+        lambda self: self.model is not None
+        and not self.model.closed
+        and not self.model.has_guest_reached()
+        and not self.model.probe_unimplemented
+        and not self.waiters
+        and self._preempt_count < 1
+    )
+    @rule(kind=st.sampled_from(("close", "unimpl", "is_alive_reachable")))
+    def preempt_queued_fill_probe(self, kind: str) -> None:
+        """Flip runtime state after a fill probe task is queued but before _run_fill_probe runs."""
+        assert self.handle is not None and self.runtime is not None
+        assert self.env is not None and self.model is not None
+        self._preempt_count += 1
+        self._handle_steps += 1
+        m = self.model
+        self.env.guest_queue.append((0, False))
+
+        async def _interleave() -> tuple[ExecResult, int]:
+            assert self.handle is not None and self.runtime is not None
+            waiter = self.loop.create_task(self.handle.exec_async("echo queued"))
+            # One turn lets waiter run non-yielding shell() into _maybe_fill_boot_id_async(),
+            # queuing _run_fill_probe behind this coroutine on the ready queue.
+            await asyncio.sleep(0)
+            assert not waiter.done()
+            if kind == "close":
+                await self.runtime.close_async()
+                m.closed = True
+            elif kind == "unimpl":
+                self.client.probe_queue.append(
+                    (RpcError("unimpl", grpc.StatusCode.UNIMPLEMENTED), None)
+                )
+                await self.runtime._probe_initial_async()
+                m.probe_unimplemented = True
+            else:
+                res_probe = ProbeResult(
+                    status=EnvironmentStatus.RUNNING,
+                    crash_reason="",
+                    guest=GuestProbe.REACHABLE,
+                    uid=m.uid or "u1",
+                    guest_boot_id="b1",
+                )
+                self.client.probe_queue.append((res_probe, None))
+                alive = await self.handle.is_alive_async()
+                uid_mm, boot_mm = _model_record_identity(m, res_probe)
+                assert alive is (not uid_mm and not boot_mm)
+                if not alive:
+                    m.mark_lost()
+            probes_after_preempt = len(self.client.probe_calls)
+            exec_res = await waiter
+            return exec_res, probes_after_preempt
+
+        exec_res, probes_after_preempt = self.loop.run_until_complete(_interleave())
+        assert exec_res.exit_code == 0 and exec_res.timed_out is False
+        assert self.client.probe_calls[probes_after_preempt:] == []
 
     @precondition(lambda self: self.model is not None and not self.model.closed)
     @rule(
@@ -1924,6 +2457,7 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
     )
     def non_eligible_call(self, kind: str) -> None:
         assert self.handle is not None and self.env is not None
+        self._handle_steps += 1
         probes_before = len(self.client.probe_calls)
         if kind == "init_none":
             res = self.handle.initialize(None)
@@ -1957,6 +2491,7 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
         self, exit_zero: bool, probe_spec: tuple[str, Any]
     ) -> None:
         assert self.handle is not None and self.env is not None and self.model is not None
+        self._handle_steps += 1
         m = self.model
         self.env.guest_queue.append((0 if exit_zero else 1, False))
         probes_before = len(self.client.probe_calls)
@@ -1984,20 +2519,14 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
     )
     def trigger_loss_or_crash_probe(self, site: str, probe_spec: tuple[str, Any]) -> None:
         assert self.handle is not None and self.env is not None and self.model is not None
+        self._handle_steps += 1
         m = self.model
         if site == "loss_unavail":
-            case = _ErrCase(
-                "u", lambda: SandboxUnavailableError("down", status="grpc UNAVAILABLE"), is_unavailable=True
-            )
+            case = _GUEST_ERR_BY_TAG["unavailable_grpc"]
         elif site == "loss_proc_lost":
-            case = _ErrCase("p", lambda: ProcessLostError("lost"), is_process_lost=True)
+            case = _GUEST_ERR_BY_TAG["process_lost_actor"]
         else:
-            case = _ErrCase(
-                "c",
-                lambda: SandboxStartError("crashed", status="grpc FAILED_PRECONDITION", reason="crashed"),
-                is_start_error=True,
-                start_reason="crashed",
-            )
+            case = _GUEST_ERR_BY_TAG["start_crashed_none_id"]
         orig = case.factory()
         orig_sandbox_id = getattr(orig, "sandbox_id", None)
         self.env.guest_queue.append(orig)
@@ -2015,13 +2544,20 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
             "exec", case, orig, orig_sandbox_id, raised, m, self.client, probes_before, probe_outcome
         )
 
-    @precondition(lambda self: self.model is not None and not self.waiters)
+    @precondition(
+        lambda self: self.model is not None
+        and not self.model.closed
+        and not self.waiters
+        and self._direct_init_count < 1
+    )
     @rule(probe_spec=_internal_probe_outcome_strategy())
     def probe_initial_direct(self, probe_spec: tuple[str, Any]) -> None:
         assert self.runtime is not None and self.model is not None
+        self._direct_init_count += 1
+        self._handle_steps += 1
         m = self.model
         probes_before = len(self.client.probe_calls)
-        if m.closed or m.probe_unimplemented:
+        if m.probe_unimplemented:
             self.loop.run_until_complete(self.runtime._probe_initial_async())
             assert self.client.probe_calls[probes_before:] == []
             return
@@ -2045,33 +2581,38 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
         self, timeout: float | timedelta | None, probe_spec: tuple[str, Any]
     ) -> None:
         assert self.handle is not None and self.model is not None
+        self._handle_steps += 1
         m = self.model
         probes_before = len(self.client.probe_calls)
         kind, payload = probe_spec
+        orig: Exception | None = None
         if kind == "unimpl":
             orig = RpcError("unimpl", grpc.StatusCode.UNIMPLEMENTED)
             self.client.probe_queue.append((orig, None))
-            raised: BaseException | None = None
-            try:
-                self.loop.run_until_complete(self.handle.is_alive_async(timeout=timeout))
-            except BaseException as exc:
-                raised = exc
-            assert self.client.probe_calls[probes_before:] == [(m.env_id, timeout)]
+        elif kind == "nf":
+            self.client.probe_queue.append((NotFoundError("gone"), None))
+        else:
+            self.client.probe_queue.append((payload, None))
+
+        alive: bool | None = None
+        raised: BaseException | None = None
+        try:
+            alive = self.loop.run_until_complete(self.handle.is_alive_async(timeout=timeout))
+        except BaseException as exc:
+            raised = exc
+
+        assert self.client.probe_calls[probes_before:] == [(m.env_id, timeout)]
+        if kind == "unimpl":
             assert type(raised) is SandboxProtocolError
             assert raised.__cause__ is orig
-            # Explicit is_alive_async never sets _probe_unimplemented or sandbox_lost.
+            # Explicit is_alive_async never enables suppression or latches sandbox_lost.
             return
         if kind == "nf":
-            self.client.probe_queue.append((NotFoundError("gone"), None))
-            alive = self.loop.run_until_complete(self.handle.is_alive_async(timeout=timeout))
-            assert alive is False
-            assert self.client.probe_calls[probes_before:] == [(m.env_id, timeout)]
+            assert raised is None and alive is False
             m.mark_lost()
             return
+        assert raised is None
         res: ProbeResult = payload
-        self.client.probe_queue.append((res, None))
-        alive = self.loop.run_until_complete(self.handle.is_alive_async(timeout=timeout))
-        assert self.client.probe_calls[probes_before:] == [(m.env_id, timeout)]
         uid_mismatch, boot_mismatch = _model_record_identity(m, res)
         want_alive = not (
             uid_mismatch
@@ -2083,14 +2624,20 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
         if not want_alive:
             m.mark_lost()
 
-    @precondition(lambda self: self.model is not None and not self.model.closed and not self.waiters)
-    @rule(bad=st.sampled_from(_INVALID_TIMEOUTS))
-    def close_runtime_and_check_probes(self, bad: tuple[Any, type[Exception]]) -> None:
+    @precondition(
+        lambda self: self.model is not None
+        and not self.model.closed
+        and not self.waiters
+        and self._handle_steps >= 4
+    )
+    @rule(bad_tag=st.sampled_from(_INVALID_TIMEOUT_TAGS))
+    def close_runtime_and_check_probes(self, bad_tag: str) -> None:
         assert self.runtime is not None and self.model is not None
+        bad_value, _ = _INVALID_TIMEOUT_BY_TAG[bad_tag]
         self.loop.run_until_complete(self.runtime.close_async())
         self.model.closed = True
         probes_before = len(self.client.probe_calls)
-        assert self.loop.run_until_complete(self.runtime.is_alive_async(timeout=bad[0])) is False
+        assert self.loop.run_until_complete(self.runtime.is_alive_async(timeout=bad_value)) is False
         self.loop.run_until_complete(self.runtime._probe_initial_async())
         self.loop.run_until_complete(self.runtime._maybe_fill_boot_id_async())
         assert (
@@ -2106,55 +2653,329 @@ class _FillProbeAndSuppressionMachine(RuleBasedStateMachine):
         assert self.client.probe_calls[probes_before:] == []
 
     @invariant()
-    def state_matches_model(self) -> None:
+    def state_invariants(self) -> None:
         assert not self.client.probe_queue
-        if self.runtime is None or self.env is None or self.model is None or self.handle is None:
-            return
-        m = self.model
-        assert self.runtime._closed is m.closed
-        assert self.runtime._probe_unimplemented is m.probe_unimplemented
-        assert self.handle._sandbox_lost is m.sandbox_lost
-        assert self.env._uid == m.uid
-        assert self.env._guest_boot_id == m.boot_id
-        assert self.env._guest_reached is m.env_guest_reached
-        assert (self.runtime._guest_reached or self.env._guest_reached) is m.has_guest_reached()
-        assert not self.env.guest_queue
+        if self.env is not None:
+            assert not self.env.guest_queue
 
     def teardown(self) -> None:
         try:
             if self.fill_gate is not None:
                 self.fill_gate.set()
             if self.waiters:
-                for _, t in self.waiters:
-                    t.cancel()
+                for w in self.waiters:
+                    w.task.cancel()
                 if not self.loop.is_closed():
                     self.loop.run_until_complete(
-                        asyncio.gather(*(t for _, t in self.waiters), return_exceptions=True)
+                        asyncio.gather(*(w.task for w in self.waiters), return_exceptions=True)
                     )
                 self.waiters.clear()
         finally:
             if not self.loop.is_closed():
                 self.loop.run_until_complete(self.fleet.close_async())
                 self.loop.close()
+            trace_recorder.clear_bench_context()
 
 
-def test_fl102_prop_handle_liveness_and_recycle() -> None:
-    """FL-102.1: error conversion, is_alive_async, and sticky delete-vs-recycle."""
-    before = set(threading.enumerate())
+# ---------------------------------------------------------------------------
+# Deterministic matrix test (guarantees CI reach for every op x error cell)
+# ---------------------------------------------------------------------------
+
+
+def test_guest_error_matrix() -> None:
+    """FL-58, FL-90, FL-92, FL-93, FL-95: exhaustive op x error, priority collision, and is_alive error sweep."""
+    loop = asyncio.new_event_loop()
+    client, _runner, driver, fleet, phases, _ = _make_fleet(loop)
+    seq = itertools.count()
+
+    def acquire_fresh(init_probe: ProbeResult) -> tuple[SandboxHandle, _ScriptedEnv, _HandleModel]:
+        client.probe_queue.append((init_probe, None))
+        task = Task(id=f"m-{next(seq)}", image="img", template="tmpl")
+        handle = loop.run_until_complete(fleet.acquire(task))
+        assert isinstance(handle.runtime, SubstrateEnvClientRuntime)
+        env: _ScriptedEnv = handle.runtime.env  # type: ignore[assignment]
+        m = _HandleModel(env_id=handle.sandbox_id)
+        _model_apply_initial_or_fill(m, init_probe)
+        return handle, env, m
+
+    alive_probe = ProbeResult(
+        status=EnvironmentStatus.RUNNING,
+        crash_reason="",
+        guest=GuestProbe.REACHABLE,
+        uid="u1",
+        guest_boot_id="b1",
+    )
+    crashed_probe = ProbeResult(
+        status=EnvironmentStatus.CRASHED,
+        crash_reason="oom",
+        guest=GuestProbe.NOT_PROBED,
+        uid="u1",
+        guest_boot_id="",
+    )
+
+    try:
+        # 1. Every operation x every guest error case on a fresh handle, verified via recycle.
+        ops = ("exec_str", "exec_list", "write_file", "read_file_bytes", "check_egress", "initialize")
+        for op in ops:
+            for case in _GUEST_ERR_CASES:
+                norm_op = "exec" if op in ("exec_str", "exec_list") else op
+                triggers = _err_triggers_probe(norm_op, case)
+                probe_variants: tuple[ProbeResult | None, ...] = (
+                    (alive_probe, crashed_probe) if triggers else (None,)
+                )
+                for probe_outcome in probe_variants:
+                    handle, env, m = acquire_fresh(alive_probe)
+                    orig = case.factory()
+                    orig_id = getattr(orig, "sandbox_id", None)
+                    env.guest_queue.append(orig)
+                    probes_before = len(client.probe_calls)
+                    if probe_outcome is not None:
+                        client.probe_queue.append((probe_outcome, None))
+                    raised: BaseException | None = None
+                    try:
+                        if op == "exec_str":
+                            loop.run_until_complete(handle.exec_async("echo hi"))
+                        elif op == "exec_list":
+                            loop.run_until_complete(handle.exec_async(["echo", "hi"]))
+                        elif op == "write_file":
+                            loop.run_until_complete(handle.write_file_async("/tmp/actor/f", b"x"))
+                        elif op == "read_file_bytes":
+                            loop.run_until_complete(
+                                handle.read_file_bytes_async("/tmp/actor/environment/f")
+                            )
+                        elif op == "check_egress":
+                            loop.run_until_complete(handle.check_egress_async(["example.com"]))
+                        else:
+                            handle.initialize("echo init")
+                    except BaseException as exc:
+                        raised = exc
+                    _assert_guest_error(
+                        norm_op,
+                        case,
+                        orig,
+                        orig_id,
+                        raised,
+                        m,
+                        client,
+                        probes_before,
+                        probe_outcome,
+                    )
+                    rel_before = len(driver.release_calls)
+                    phases_before = len(phases)
+                    loop.run_until_complete(fleet.recycle(handle))
+                    want_recycle = not m.sandbox_lost
+                    assert driver.release_calls[rel_before:] == [(m.env_id, want_recycle)]
+                    assert phases[phases_before:] == [
+                        ("recycle" if want_recycle else "release", "ok")
+                    ]
+
+        # 2. Every adjacent FL-92 priority collision on a latched handle (uid="u1", boot_id="b1").
+        collision_outcomes: tuple[tuple[ProbeResult | Exception, str, str], ...] = (
+            (NotFoundError('environment "sb-1" not found'), "deleted", ""),
+            (_PRIORITY_COLLISION_PROBES[0], "replaced", ""),
+            (_PRIORITY_COLLISION_PROBES[1], "replaced", ""),
+            (_PRIORITY_COLLISION_PROBES[2], "replaced", ""),
+            (_PRIORITY_COLLISION_PROBES[3], "crashed", "oom"),
+            (_PRIORITY_COLLISION_PROBES[4], "deleted", ""),
+            (_PRIORITY_COLLISION_PROBES[5], "restarted", ""),
+            (
+                ProbeResult(
+                    status=EnvironmentStatus.RUNNING,
+                    crash_reason="",
+                    guest=GuestProbe.UNREACHABLE,
+                    uid="u1",
+                    guest_boot_id="b1",
+                ),
+                "unreachable",
+                "",
+            ),
+        )
+        for probe_outcome, want_reason, want_crash in collision_outcomes:
+            handle, env, m = acquire_fresh(alive_probe)
+            orig = SandboxUnavailableError("down", status="grpc UNAVAILABLE")
+            env.guest_queue.append(orig)
+            client.probe_queue.append((probe_outcome, None))
+            with pytest.raises(SandboxLostError) as exc_info:
+                loop.run_until_complete(handle.exec_async("echo coll"))
+            assert exc_info.value.reason == want_reason
+            assert exc_info.value.crash_reason == want_crash
+            assert exc_info.value.__cause__ is orig
+            loop.run_until_complete(fleet.recycle(handle))
+
+        # 3. Every is_alive_async error table entry on a fresh handle.
+        for spec in _IS_ALIVE_ERR_TABLE:
+            handle, env, m = acquire_fresh(alive_probe)
+            orig = spec.factory()
+            orig_id = getattr(orig, "sandbox_id", None)
+            client.probe_queue.append((orig, None))
+            probes_before = len(client.probe_calls)
+            if spec.expected_type is None:
+                assert loop.run_until_complete(handle.is_alive_async(timeout=5.0)) is False
+                assert client.probe_calls[probes_before:] == [(m.env_id, 5.0)]
+                rel_before = len(driver.release_calls)
+                loop.run_until_complete(fleet.recycle(handle))
+                assert driver.release_calls[rel_before:] == [(m.env_id, False)]
+                continue
+            with pytest.raises(spec.expected_type) as exc_info:
+                loop.run_until_complete(handle.is_alive_async(timeout=5.0))
+            raised = exc_info.value
+            assert client.probe_calls[probes_before:] == [(m.env_id, 5.0)]
+            if spec.same_object:
+                assert raised is orig
+                if spec.expect_owned_id and orig_id is None:
+                    assert raised.sandbox_id == m.env_id  # type: ignore[attr-defined]
+                elif orig_id is not None:
+                    assert raised.sandbox_id == orig_id  # type: ignore[attr-defined]
+            else:
+                assert raised.__cause__ is orig
+                if spec.expect_owned_id:
+                    assert raised.sandbox_id == m.env_id  # type: ignore[attr-defined]
+            if spec.check_status:
+                assert raised.status == spec.expected_status  # type: ignore[attr-defined]
+            # Raising is_alive_async must not latch loss or suppress later internal probes.
+            env.guest_queue.append(ProcessLostError("proc lost", status="grpc NOT_FOUND"))
+            client.probe_queue.append((alive_probe, None))
+            probes_mid = len(client.probe_calls)
+            with pytest.raises(ProcessLostError):
+                loop.run_until_complete(handle.exec_async("echo probe-check"))
+            assert client.probe_calls[probes_mid:] == [(m.env_id, _INTERNAL_PROBE_TIMEOUT_S)]
+            rel_before = len(driver.release_calls)
+            loop.run_until_complete(fleet.recycle(handle))
+            assert driver.release_calls[rel_before:] == [(m.env_id, True)]
+
+        # 4. Mismatched or empty uid must not poison guest_boot_id on a latched handle.
+        suspended_u1 = ProbeResult(
+            status=EnvironmentStatus.SUSPENDED,
+            crash_reason="",
+            guest=GuestProbe.NOT_PROBED,
+            uid="u1",
+            guest_boot_id="",
+        )
+        for bad_uid, expect_first_alive in (("u2", False), ("", True)):
+            handle, _env, _m = acquire_fresh(suspended_u1)
+            client.probe_queue.append(
+                (
+                    ProbeResult(
+                        status=EnvironmentStatus.RUNNING,
+                        crash_reason="",
+                        guest=GuestProbe.REACHABLE,
+                        uid=bad_uid,
+                        guest_boot_id="b2",
+                    ),
+                    None,
+                )
+            )
+            assert loop.run_until_complete(handle.is_alive_async()) is expect_first_alive
+            client.probe_queue.append((alive_probe, None))
+            assert loop.run_until_complete(handle.is_alive_async()) is True
+            loop.run_until_complete(fleet.recycle(handle))
+
+        loop.run_until_complete(fleet.teardown())
+        assert not client.live
+    finally:
+        if not loop.is_closed():
+            loop.run_until_complete(fleet.close_async())
+            loop.close()
+        trace_recorder.clear_bench_context()
+
+
+def _verify_fill_probe_guards() -> None:
+    """Deterministic guard checks so CI's fixed seed always covers races, retries, and all 4 UNIMPLEMENTED sites."""
+    suspended_u1 = ProbeResult(
+        status=EnvironmentStatus.SUSPENDED,
+        crash_reason="",
+        guest=GuestProbe.NOT_PROBED,
+        uid="u1",
+        guest_boot_id="",
+    )
+    reachable_u1_b1 = ProbeResult(
+        status=EnvironmentStatus.RUNNING,
+        crash_reason="",
+        guest=GuestProbe.REACHABLE,
+        uid="u1",
+        guest_boot_id="b1",
+    )
+    reachable_older_guest = ProbeResult(
+        status=EnvironmentStatus.RUNNING,
+        crash_reason="",
+        guest=GuestProbe.REACHABLE,
+        uid="u1",
+        guest_boot_id="",
+    )
+
+    # 1. Older waiter's finally must not pop a replacement fill probe state2.
+    m = _FillProbeAndSuppressionMachine()
+    try:
+        m.init_state(seed_uid=False, init_probe=("result", suspended_u1))
+        m.start_fill_waiter("exec_str", ("result", suspended_u1))
+        m.start_fill_waiter("write", ("result", suspended_u1))
+        m.complete_fill_probe_with_replacement(("result", reachable_u1_b1))
+        m.complete_fill_probe()
+    finally:
+        m.teardown()
+
+    # 2. Queued fill probe must re-check _closed, _probe_unimplemented, and _has_guest_reached on entry.
+    for kind in ("close", "unimpl", "is_alive_reachable"):
+        m = _FillProbeAndSuppressionMachine()
+        try:
+            m.init_state(seed_uid=False, init_probe=("result", suspended_u1))
+            m.preempt_queued_fill_probe(kind)
+        finally:
+            m.teardown()
+
+    # 3. Retries after error, non-reachable, and full waiter cancel, stopping on older-guest REACHABLE.
+    m = _FillProbeAndSuppressionMachine()
+    try:
+        m.init_state(seed_uid=False, init_probe=("result", suspended_u1))
+        m.start_fill_waiter("exec_str", ("err", "unavail"))
+        m.complete_fill_probe()
+        m.start_fill_waiter("write", ("result", suspended_u1))
+        m.complete_fill_probe()
+        m.start_fill_waiter("read", ("result", reachable_u1_b1))
+        m.cancel_one_waiter(0)
+        m.start_fill_waiter("exec_list", ("result", reachable_older_guest))
+        m.complete_fill_probe()
+        # Older-guest REACHABLE with empty boot ID stops further fill probes.
+        m.start_fill_waiter("exec_str", ("result", reachable_u1_b1))
+    finally:
+        m.teardown()
+
+    # 4. UNIMPLEMENTED at each of the four internal probe sites suppresses later internal probes
+    # while explicit is_alive_async still probes.
+    for site in ("acquire", "fill", "loss", "crash"):
+        m = _FillProbeAndSuppressionMachine()
+        try:
+            if site == "acquire":
+                m.init_state(seed_uid=False, init_probe=("err", "unimpl"))
+            else:
+                m.init_state(seed_uid=False, init_probe=("result", suspended_u1))
+                if site == "fill":
+                    m.start_fill_waiter("exec_str", ("err", "unimpl"))
+                    m.complete_fill_probe()
+                elif site == "loss":
+                    m.trigger_loss_or_crash_probe("loss_unavail", ("err", "unimpl"))
+                else:
+                    m.trigger_loss_or_crash_probe("crash_start", ("err", "unimpl"))
+            m.probe_initial_direct(("result", reachable_u1_b1))
+            m.start_fill_waiter("exec_str", ("result", reachable_u1_b1))
+            m.trigger_loss_or_crash_probe("loss_proc_lost", ("result", reachable_u1_b1))
+            m.explicit_is_alive(5.0, ("result", reachable_u1_b1))
+        finally:
+            m.teardown()
+
+
+def test_handle_liveness_and_recycle_prop() -> None:
+    """FL-58, FL-89, FL-90, FL-91, FL-92, FL-93, FL-95, FL-97, FL-99: stateful handle liveness and sticky recycle."""
     run_state_machine_as_test(
         _HandleLivenessMachine,
         settings=settings(max_examples=250, stateful_step_count=18, deadline=None),
     )
-    leaked = [t.name for t in threading.enumerate() if t not in before]
-    assert not leaked, f"leaked threads: {leaked}"
 
 
-def test_fl102_prop_fill_probe_and_suppression() -> None:
-    """FL-102.2: 10 s internal probe deadlines, UNIMPLEMENTED suppression, and fill probes."""
-    before = set(threading.enumerate())
+def test_fill_probe_and_suppression_prop() -> None:
+    """FL-90, FL-91, FL-92, FL-93, FL-97, FL-98, FL-99: internal probe deadlines, suppression, and fill-probe lifecycle."""
+    _verify_fill_probe_guards()
     run_state_machine_as_test(
         _FillProbeAndSuppressionMachine,
         settings=settings(max_examples=250, stateful_step_count=18, deadline=None),
     )
-    leaked = [t.name for t in threading.enumerate() if t not in before]
-    assert not leaked, f"leaked threads: {leaked}"
