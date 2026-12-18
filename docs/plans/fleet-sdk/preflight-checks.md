@@ -188,13 +188,17 @@ If the caller's `ctx` ends first, `CheckImagePull` still runs cleanup and return
 `status.FromContextError(ctx.Err()).Err()`, matching `WarmImage`.
 
 Cleanup runs under one shared detached context bounded by `warmDeleteTimeout` (60 s), then releases
-the `warmSlots` slot. When the actor was created or its create was cut off, `CheckImagePull` calls
-`deleteWarmProbe` (including its late-create settle; `sweepWarmProbes` is not called). On definitive
-`CreateActor` refusal, it skips actor deletion. When no actor was created or actor deletion succeeds
-or returns `NotFound`, it calls `DeleteActorTemplate` using the template's UID precondition
-(treating `ate.ErrNotFound` as deleted and retrying transient `Aborted`, `Unavailable`, and
-`ResourceExhausted`). On a cut-off `CreateActorTemplate` with no UID yet, it attempts
-`DeleteActorTemplate` with an empty UID. Any leftover name is logged and returned in
+the `warmSlots` slot. Because `deleteWarmProbe` in `internal/apiservice/placement.go` wraps
+`context.WithoutCancel(ctx)` with a fresh `warmDeleteTimeout` (ignoring any deadline already on
+`ctx`), pull request 1 must either pass a shared-deadline helper or call `deleteWarmProbe` first
+with no earlier step on that cleanup context so total actor and template cleanup stays within one
+`warmDeleteTimeout` budget. When the actor was created or its create was cut off, `CheckImagePull`
+runs actor deletion with `deleteWarmProbe`'s retry and late-create settle logic (`sweepWarmProbes`
+is not called). On definitive `CreateActor` refusal, it skips actor deletion. When no actor was
+created or actor deletion succeeds or returns `NotFound`, it calls `DeleteActorTemplate` using the
+template's UID precondition (treating `ate.ErrNotFound` as deleted and retrying transient `Aborted`,
+`Unavailable`, and `ResourceExhausted`). On a cut-off `CreateActorTemplate` with no UID yet, it
+attempts `DeleteActorTemplate` with an empty UID. Any leftover name is logged and returned in
 `undeleted_actor` or `undeleted_template`.
 
 ### Pull-probe deduplication key and RPC shape (`PC-B`)
