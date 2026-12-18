@@ -7,6 +7,19 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `integrations/openhands`: add `AteEnvWorkspace.api_token_file` and
+  `ClusterConfig.auth_token_file` backed by `ate_env_rl.resolve_auth_token_source`,
+  with `SUBSTRATE_ENV_AUTH_TOKEN` and `SUBSTRATE_ENV_AUTH_TOKEN_FILE` fallback
+  (opt out with `api_token=""` or `ClusterConfig(auth_token=SecretStr(""))`) and
+  `CA-14` conflict checks against `SUBSTRATE_ENV_TLS_CLIENT_CERT`. HTTP requests
+  (via a per-request `httpx` hook, `proxy_headers()`, `_wait_for_health`, and
+  `alive`), shared gRPC clients (keyed by `(api_url, api_token, api_token_file,
+  SUBSTRATE_ENV_TLS_*)`), and `renew_ws_capability()` / `resume()` reload
+  atomically replaced token files without recreating the workspace or clients.
+  Fleet handle adapters forward `auth_token_file` and `auth_token=""` and drop
+  both handle auth defaults when callers pass either `api_token` or
+  `api_token_file`, and `FleetConfig.to_ate_env()` preserves file-backed auth
+  (`docs/plans/openhands/acceptance-criteria.md`, OH-37 to OH-42; Ref #226).
 - `integrations/uni-agent`: route `AteEnvSandbox` with the default
   `auth_token_env="SUBSTRATE_ENV_AUTH_TOKEN"` through
   `ate_env_rl.resolve_auth_token_source()` so `SUBSTRATE_ENV_AUTH_TOKEN_FILE`
