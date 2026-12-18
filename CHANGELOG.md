@@ -2001,6 +2001,22 @@ user needs to know across them.
   stays as a re-export of the new module, with the same names.
 
 ### Fixed
+- `ate-env-api`: on `SIGTERM` or an interrupt, the server lets the requests in
+  flight end before it exits. It closes the listener, sends GOAWAY on each
+  HTTP/2 connection and waits up to 20 s. After that it closes the connections
+  that are still open, and a gRPC call that is cut there ends with
+  `Unavailable`. A second signal during the wait ends the process at once,
+  with exit status 143 for `SIGTERM` and 130 for an interrupt.
+  Before, every gRPC call in flight failed at once, for example on each
+  rollout of the Deployment. A call that had no response headers yet got
+  `Unknown` (`unexpected HTTP status code received from server: 200 (OK);
+  malformed header: missing HTTP content-type`), and a stream that had them
+  got `Internal` (`server closed the stream without sending trailers`). The
+  20 s fit the 30 s that Kubernetes gives a pod by default, and the manifest
+  of `ate-env manifest` keeps that default. A pod with a
+  `terminationGracePeriodSeconds` below about 25 s can be killed before the
+  drain ends (docs/plans/ate-env-api/acceptance-criteria.md, AE-40 to AE-43,
+  #250).
 - `ate-env-api`: `ProbeEnvironment` now returns `RUNNING` and
   `GUEST_PROBE_UNREACHABLE` when a probe try returns `Canceled` at or after
   `ProbeRunningBudget` expiry while the caller context is live. Before, a try

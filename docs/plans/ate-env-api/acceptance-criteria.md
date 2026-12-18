@@ -26,7 +26,7 @@ manual cluster run) is met by #271, and `AE-33` (a Python helper that checks an 
 sandbox, #140) is met by #208 and #211. `WF-20` (a guest call to a dead guest fails before the
 running budget, #140) is open and waits for agent-substrate/substrate#2972. `AE-34` to `AE-38` and
 `AE-44` (`CheckImagePull`, clients, and threat model, #230) are met by #285, and `AE-39` is open
-(manual cluster run); `AE-40` to `AE-43` stay free for #275, and their plan is
+(manual cluster run); `AE-40` to `AE-43` are the shutdown criteria of #275, and their plan is
 [preflight-checks.md](../fleet-sdk/preflight-checks.md). `WF-21` (`ate-env manifest` renders the
 no-capacity grace, #217) is met by #233. Every criterion in this file is scoped Go `ate-env-api`
 server (with `WF-13` and `WF-14` also covering `guest/process` in `ate-env-guest`, `AE-21` and
@@ -36,7 +36,7 @@ the Go and Python clients, and `AE-17`, `EM-2`, `WF-18` and `WF-21` covering `at
 names the tests that check it on every pull request in the Go job (`go test -race ./...`), with
 Python client checks in the Python job. `AE-30`, `AE-39`, and `WF-20` are manual cluster runs.
 `WF-25` (an actor larger than every eligible worker counts as no-capacity, issue #255) is met by
-#273.
+#273. `AE-40` to `AE-43` (requests in flight when the server shuts down, #250) are met by #275.
 
 ## Derived image templates
 
@@ -310,15 +310,15 @@ by `TestCA8EveryMethodHasAuthzEntry`) and a note to
 ### Scope
 
 Status: `AE-34` to `AE-38` and `AE-44` are met by #285, and `AE-39` is open (manual cluster run;
-issue #230; `AE-40` to `AE-43` stay free for #275). The design and decisions `PC-A` to `PC-C` are in
-[preflight-checks.md](../fleet-sdk/preflight-checks.md). `CheckImagePull` tests whether a worker
-node can pull one digest-pinned `rootfs_image` under `atelet`'s actual credential provider without
-starting a golden snapshot bake or creating a `<base>-<digest12>` derived template. It uses an
-ephemeral template derived through `DeriveImageTemplate` with `GOLDEN_SNAPSHOT_MODE_DISABLED` and
-`golden_egress_policy` cleared, a single probe actor with no egress policy, and guaranteed cleanup
-under a detached context. `PlacementDomain.node_cache_bytes` is in
-[preflight-warmer/acceptance-criteria.md](../preflight-warmer/acceptance-criteria.md) (`PW-53` to
-`PW-55`), and `SandboxFleet.preflight_report()` is in
+issue #230; `AE-40` to `AE-43` are the shutdown criteria of #275). The design and decisions `PC-A`
+to `PC-C` are in [preflight-checks.md](../fleet-sdk/preflight-checks.md). `CheckImagePull` tests
+whether a worker node can pull one digest-pinned `rootfs_image` under `atelet`'s actual credential
+provider without starting a golden snapshot bake or creating a `<base>-<digest12>` derived template.
+It uses an ephemeral template derived through `DeriveImageTemplate` with
+`GOLDEN_SNAPSHOT_MODE_DISABLED` and `golden_egress_policy` cleared, a single probe actor with no
+egress policy, and guaranteed cleanup under a detached context. `PlacementDomain.node_cache_bytes`
+is in [preflight-warmer/acceptance-criteria.md](../preflight-warmer/acceptance-criteria.md) (`PW-53`
+to `PW-55`), and `SandboxFleet.preflight_report()` is in
 [fleet-sdk/acceptance-criteria.md](../fleet-sdk/acceptance-criteria.md) (`FL-101` to `FL-109`).
 
 ### Criteria
@@ -487,3 +487,35 @@ server before each delete by deadline.
 | EM-14 | A write of the object of an environment deletes no object. When the id has an object, the write returns that object as the API server has it, and only a write over it that names it, by uid and resource version, removes it; an object that was written again since stays. Thus a late write, for an environment that was deleted and created again with the same id while the write waited, does not remove the object of the new environment. The create path reads the actor again before it writes over an object of another actor, and drops a late write. This is the mirror of `EM-8`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | met by [0e73c34](https://github.com/gke-labs/env-rl/commit/0e73c34c718634076cd115c96dd0161641744ad3) (the store) and #36 (the create path) | `TestPutNeverDeletes`, `TestReplaceWritesOverTheObjectItWasGiven`, `TestReplaceLeavesAnObjectThatChanged`, `TestCreateWritesOverTheObjectOfAnEarlierEnvironment`, `TestCreateDropsALateWrite`                                                                                                                                                                                                                                                          |
 | EM-15 | A delete by deadline that Substrate refuses (`FailedPrecondition`) is tried again on each sweep, and the object counts the refused tries, thus the replicas share the count. A failure that is not a refusal (no answer, `Unavailable`, `ResourceExhausted`, `Internal`) is tried again and is not counted. After 5 counted tries the sweep stops for that environment: the object stays, marked as failed, the environment stays, and one log line and one metric report it (EM-I). The count is written in place with the verb `update`, and the Role of `ate-env manifest --environment-metadata` grants the verbs of `envstore.Verbs` and no other. A `SetEnvironmentTimeToLive` clears the count and the mark of the object, which stays. A caller's `DeleteEnvironment` that succeeds removes the object, and the mark with it; one that fails leaves the object as it is.                                                                                                                                                                                                                           | met by #36                                                                                                                                 | `TestDeadlineSweepStopsAfterFiveRefusals`, `TestDeadlineSweepThatRunsOutOfTime`. A refusal is `FailedPrecondition`; each other failure is tried again without a count                                                                                                                                                                                                                                                                                  |
 | EM-16 | With the time to live on, `GetServerInfo` says so, and an explicit `timeout`, a `set_timeout` or a `connect` of `ate_env_e2b` sets or extends it, and `pause` clears it (group T of the E2B criteria, E2B-51 to E2B-64 and E2B-83). `ate_env_e2b` gives a sandbox that names no `timeout` no deadline, on any server (EM-H as revised on #75). With the store off, a `timeout` argument and `set_timeout` warn.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | met by #36 (`GetServerInfo`) and #185 (`ate_env_e2b`)                                                                                      | `TestServerInfoReportsTimeToLive`, `TestTimeToLiveIsRefusedWithoutTheStore`; the `ate_env_e2b` half: the tests of E2B-51 to E2B-63 and E2B-83                                                                                                                                                                                                                                                                                                          |
+
+## Shutdown
+
+### Scope
+
+`ate-env-api` serves gRPC, MCP and the port proxy on one `net/http` server, and mounts the gRPC
+server on it with `ServeHTTP`. `serveAndDrain` in
+[cmd/ate-env-api/main.go](../../../cmd/ate-env-api/main.go) serves it and shuts it down on `SIGTERM`
+or an interrupt. `http.Server.Shutdown` closes the listener, sends GOAWAY on each HTTP/2 connection
+and waits for the open requests. The wait, the drain, is at most `shutdownDrainTimeout`, 20 s. The
+Deployment of `ate-env manifest` sets no `terminationGracePeriodSeconds`, so Kubernetes kills the
+pod 30 s after `SIGTERM`, and the 20 s leave time for the cleanup that follows the drain. The server
+has no flag for the wait. A signal during the shutdown ends the process at once, with exit status
+128 plus the signal number, 143 for `SIGTERM`. The status is the same when `ate-env-api` is PID 1 of
+its container, as it is in the pod.
+
+`main` calls neither `GracefulStop` nor `Stop` on the gRPC server. On a gRPC server mounted with
+`ServeHTTP`, each of them ends every open call at once. A call that sent no response headers gets
+`Unknown` (#250). A stream that sent headers gets `Internal`
+(`server closed the stream without sending trailers`).
+
+A connection that a handler hijacked, such as a WebSocket through the port proxy, is not part of the
+wait and ends when the process exits.
+
+### Criteria
+
+| ID    | Criterion                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   | Status      | Tests                                                                                                                                     |
+| ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| AE-40 | A gRPC call that is in its handler when `ate-env-api` gets `SIGTERM`, and that ends within the drain, gets its own response, over h2c and over TLS.                                                                                                                                                                                                                                                                                                                                                         | met by #275 | `TestAE40ShutdownLetsACallInFlightFinish`, `TestAE40MainDrainsOnSIGTERM` in `cmd/ate-env-api`                                             |
+| AE-41 | A request that is still open at the end of the drain (`shutdownDrainTimeout`) does not hold the shutdown: `serveAndDrain` closes its connection and returns. An open gRPC call ends with `Unavailable`, an open HTTP/1.1 response stream breaks, and both handlers see their context end, over h2c and over TLS. The metrics server stops inside the same deadline, and a scrape that does not end does not hold the shutdown: `serveAndDrain` closes its connection, and its handler sees its context end. | met by #275 | `TestAE41ShutdownClosesCallsThatOutliveTheDrain`, `TestAE41MetricsServerStopsWithinTheDrain` in `cmd/ate-env-api`, with a drain of 100 ms |
+| AE-42 | After a shutdown that a signal starts, `ate-env-api` exits with status 0. A failure of the listener is not a shutdown: `serveAndDrain` returns the error at once, with no drain.                                                                                                                                                                                                                                                                                                                            | met by #275 | `TestAE40MainDrainsOnSIGTERM`, `TestAE42ServeFailureIsReturned` in `cmd/ate-env-api`                                                      |
+| AE-43 | A second `SIGTERM` during the drain ends the process at once, with exit status 143. `main` reads the signals from one channel with room for two, thus a second signal that comes before `main` has handled the first also ends the process. A signal after a shutdown that started with no signal ends the process too.                                                                                                                                                                                     | met by #275 | `TestAE43SecondSignalEndsTheDrain`, `TestAE43ASignalDuringTheShutdownIsNotLost` in `cmd/ate-env-api`                                      |

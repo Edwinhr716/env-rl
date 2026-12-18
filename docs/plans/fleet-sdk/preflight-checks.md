@@ -1,7 +1,7 @@
 # Plan: preflight pull-permission and disk-headroom checks
 
 Status: proposal, 2026-12-18, checked against `main` at `3fef899f`. The criteria are `AE-34` to
-`AE-39` and `AE-44` (`AE-40` to `AE-43` stay free for #275) in
+`AE-39` and `AE-44` (`AE-40` to `AE-43` are the shutdown criteria of #275) in
 [ate-env-api/acceptance-criteria.md](../ate-env-api/acceptance-criteria.md), `PW-53` to `PW-55` in
 [preflight-warmer/acceptance-criteria.md](../preflight-warmer/acceptance-criteria.md), and `FL-101`
 to `FL-109` in [acceptance-criteria.md](./acceptance-criteria.md). Decisions `PC-A` to `PC-E` are
