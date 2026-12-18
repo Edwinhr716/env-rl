@@ -7,6 +7,15 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `clients/python`: `SandboxFleet.preflight_report()` and
+  `AsyncSandboxFleet.preflight_report()` add opt-in worker pull-permission
+  probes (`check_pull=True`, one representative image per unique repository
+  scope and worker selector, capped at 4 in flight) and node image-cache disk
+  headroom checks (`node_disk_budget_bytes`, `image_sizes` and
+  `Task.metadata["image_bytes_compressed"]`, `unpack_factor=2.5`,
+  `disk_headroom_fraction`, and `PlacementDomain.node_cache_bytes` when
+  reported by the server). `MockBackendDriver` gains `fail_pull=False` for
+  pull-check simulation (issue #230).
 - `EnvironmentService.CheckImagePull` RPC, Go client (`Client.CheckImagePull`),
   and Python client (`Client.check_image_pull`, `PullCheckStatus`,
   `PullCheckResult`) to verify worker-node registry pull access for a
