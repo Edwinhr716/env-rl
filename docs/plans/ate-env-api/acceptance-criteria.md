@@ -222,8 +222,9 @@ Its wait on a `RUNNING` guest that does not answer is `Server.ProbeRunningBudget
 (`DefaultProbeRunningBudget`, 3 s), with no flag. A liveness check must answer in seconds, so the
 budget is shorter than `WakeRunningBudget`. In 22 resumes of one environment on the same cluster, a
 guest call returned at most 0.10 s after `GetEnvironment` first reported `RUNNING` (median 0.08 s).
-That run was one small environment on an idle cluster. In the cluster run of `AE-30`, a probe sent
-when the status first read `RUNNING` answered within 0.04 s in each of 20 resumes.
+In the cluster run of `AE-30`, a probe sent when the status first read `RUNNING` answered in at most
+0.04 s (median 0.03 s) in each of 20 resumes. Both runs used one small environment on an idle
+cluster.
 
 The response carries an identity of two values. `uid` is the control plane's UID of the actor, which
 changes when an environment is deleted and created again under the same ID. `guest_boot_id` is a
