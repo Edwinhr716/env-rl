@@ -694,7 +694,11 @@ await env.delete()                         # remove permanently, in any state
 ```
 
 A suspended environment keeps its filesystem and can be woken again just
-by sending it guest traffic. `SuspendMode.LOCAL` returns once the snapshot is
+by sending it guest traffic. On a template registered with
+`ate-env manifest template --snapshot-fidelity rootfs`, it keeps the root
+filesystem only: the wake boots it again, without its processes or the files
+in `/tmp`, and `Env.is_alive()` then answers false on an `Env` that probed it
+before the suspend, because the guest boot ID is new. `SuspendMode.LOCAL` returns once the snapshot is
 on the worker's node and leaves the upload to object storage in the
 background: the environment resumes on that node until the upload lands, its
 status is `PAUSED` meanwhile, and a node lost before then takes the snapshot

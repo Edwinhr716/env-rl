@@ -28,15 +28,17 @@ running budget, #140) is open and waits for agent-substrate/substrate#2972. `AE-
 `AE-44` (`CheckImagePull`, clients, and threat model, #230) are met by #285, and `AE-39` is open
 (manual cluster run); `AE-40` to `AE-43` are the shutdown criteria of #275, and their plan is
 [preflight-checks.md](../fleet-sdk/preflight-checks.md). `WF-21` (`ate-env manifest` renders the
-no-capacity grace, #217) is met by #233. Every criterion in this file is scoped Go `ate-env-api`
-server (with `WF-13` and `WF-14` also covering `guest/process` in `ate-env-guest`, `AE-21` and
-`AE-22` covering the Go client, Python client, and CLI, `AE-27` covering `guest/process`, `AE-28`
-and `AE-29` covering the Go and Python clients, `AE-33` covering the Python client, `AE-37` covering
-the Go and Python clients, and `AE-17`, `EM-2`, `WF-18` and `WF-21` covering `ate-env manifest`) and
-names the tests that check it on every pull request in the Go job (`go test -race ./...`), with
-Python client checks in the Python job. `AE-30`, `AE-39`, and `WF-20` are manual cluster runs.
-`WF-25` (an actor larger than every eligible worker counts as no-capacity, issue #255) is met by
-#273. `AE-40` to `AE-43` (requests in flight when the server shuts down, #250) are met by #275.
+no-capacity grace, #217) is met by #233. `TS-1` to `TS-5` (the snapshot fidelity and the golden
+snapshot mode of a template in `ate-env manifest template`, #216) are met by #234. Every criterion
+in this file is scoped Go `ate-env-api` server (with `WF-13` and `WF-14` also covering
+`guest/process` in `ate-env-guest`, `AE-21` and `AE-22` covering the Go client, Python client, and
+CLI, `AE-27` covering `guest/process`, `AE-28` and `AE-29` covering the Go and Python clients,
+`AE-33` covering the Python client, `AE-37` covering the Go and Python clients, and `AE-17`, `EM-2`,
+`WF-18`, `WF-21` and `TS-1` to `TS-4` covering `ate-env manifest`) and names the tests that check it
+on every pull request in the Go job (`go test -race ./...`), with Python client checks in the Python
+job. `AE-30`, `AE-39`, `WF-20` and `TS-5` are manual cluster runs. `WF-25` (an actor larger than
+every eligible worker counts as no-capacity, issue #255) is met by #273. `AE-40` to `AE-43`
+(requests in flight when the server shuts down, #250) are met by #275.
 
 ## Derived image templates
 
@@ -446,6 +448,55 @@ is not in these criteria.
   the same ID, and transient router or control-plane faults. It checks first-attempt
   `FailedPrecondition` with `ate-env-start-failure: crashed`, zero backoff and no second probe
   (`WF-15`), and zero extra `GetActor` calls on healthy guest calls.
+
+## Snapshot settings of a template
+
+### Scope
+
+`ate-env manifest template` renders the ActorTemplate that environments run on
+([cmd/ate-env/manifest.go](../../../cmd/ate-env/manifest.go)). Until #234 it always rendered
+`snapshotConfig.preferredFidelity: SNAPSHOT_FIDELITY_MEMORY` and no golden snapshot mode. A workload
+that cannot take a memory checkpoint needs another fidelity (#216 reports a process that holds a GPU
+device; no GPU pool was tested). These criteria cover the two flags only. They do not change
+`ate-env-api`, which already works with both settings:
+
+- `DeriveImageTemplate` copies the `snapshotConfig` of the base when it creates a derived template
+  ([internal/apiservice/imagetemplate.go](../../../internal/apiservice/imagetemplate.go)). A derived
+  template that exists keeps its own.
+- `imageStatus` reports no golden snapshot for a template whose mode is `DISABLED`
+  ([internal/apiservice/server.go](../../../internal/apiservice/server.go)).
+- `ForkEnvironment` suspends the source and tags that snapshot. On a `rootfs` template the source
+  therefore boots again, and each copy starts from the files only (`TS-5`).
+
+Substrate has a third fidelity, `SNAPSHOT_FIDELITY_VOLUMES`. The rendered template has no durable
+volume, so the flag refuses it (`TS-3`). On GKE at Substrate `a66c590e7`, a suspend of an
+environment from such a template fails with `no durable-dir volumes found` and leaves the actor
+`CRASHED`, and with the golden snapshot enabled the template reports an error.
+
+The liveness check of #208 reads the boot of a `rootfs` environment as a lost sandbox. The guest
+picks a new guest boot ID each time it starts (`AE-27`), and `Env.is_alive` and `Env.IsAlive` answer
+false when the guest boot ID differs from the one the `Env` keeps (`AE-29`). An `Env` that recorded
+a guest boot ID before the suspend thus answers false on each probe while the environment runs after
+the wake, and `lost_sandbox_error` returns `SandboxLostError` with the reason `restarted` (`AE-33`).
+While the environment is suspended the answer is true (`AE-24`), also after such a wake: a probe of
+a suspended environment returns no guest boot ID, and the `Env` does not keep the mismatch. These
+criteria do not change the liveness check; `docs/deployment.md`, the flag help and the changelog
+state the limit. The statement comes from the client code and from `TestAE29IsAlive` in `clients/go`
+and `test_ae29_is_alive_identity` in `clients/python/tests/test_liveness.py`, which change the guest
+boot ID under one `uid`. It was not run on a cluster.
+
+Not covered: `SUSPEND_MODE_LOCAL` on a `rootfs` template, and a liveness check that accepts the boot
+of a `rootfs` environment.
+
+### Criteria
+
+| ID   | Criterion                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | Status      | Tests                                                                                                              |
+| ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- | ------------------------------------------------------------------------------------------------------------------ |
+| TS-1 | `ate-env manifest template --snapshot-fidelity=memory` or `rootfs` renders `snapshotConfig.preferredFidelity` as `SNAPSHOT_FIDELITY_MEMORY` or `SNAPSHOT_FIDELITY_ROOTFS`. Without the flag the template is `MEMORY` and equals the one for `--snapshot-fidelity=memory`.                                                                                                                                                                                                                                                                                                                                                                                                                                         | met by #234 | `TestTS1ManifestTemplateSnapshotFidelity` in `cmd/ate-env`                                                         |
+| TS-2 | `--golden-snapshot=enabled` or `disabled` renders `snapshotConfig.goldenSnapshotConfig.mode` as `GOLDEN_SNAPSHOT_MODE_ENABLED` or `GOLDEN_SNAPSHOT_MODE_DISABLED`, with either fidelity. Without the flag the template has no `goldenSnapshotConfig`.                                                                                                                                                                                                                                                                                                                                                                                                                                                             | met by #234 | `TestTS2ManifestTemplateGoldenSnapshot` in `cmd/ate-env`                                                           |
+| TS-3 | `--snapshot-fidelity=volumes` fails the command with an error that names the flag and the missing durable volume. No template is printed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         | met by #234 | `TestTS3TS4ManifestTemplateRejectsBadSnapshotFlags` in `cmd/ate-env`                                               |
+| TS-4 | A value of either flag that is not one of its accepted words in lower case, or that is empty, fails the command with an error that names the flag. No template is printed.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | met by #234 | `TestTS3TS4ManifestTemplateRejectsBadSnapshotFlags`, `TestTS4BuildTemplateRejectsUnknownFidelity` in `cmd/ate-env` |
+| TS-5 | Live, on a GKE cluster with gVisor. An environment from a `rootfs` template that wrote a file in `/` and a file in `/tmp` and started a background process is suspended and then called: the file in `/` is there, the file in `/tmp` and the process are gone, `/proc/uptime` starts again, the actor uid is the same, and `ate-env get` reports `running`. After `ate-env fork`, the source and the copy are both in that state. An environment from a template derived for a `rootfs_image` behaves the same, and the derived template has the fidelity and the golden snapshot mode of its base. The same steps on a `memory` template keep the file in `/tmp` and the process, and `/proc/uptime` continues. | met by #234 | Manual cluster run, recorded in #234                                                                               |
 
 ## Labels and a time to live on an environment
 

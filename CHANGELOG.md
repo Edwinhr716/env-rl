@@ -7,6 +7,19 @@ user needs to know across them.
 ## Unreleased
 
 ### Added
+- `ate-env manifest template` takes `--snapshot-fidelity memory|rootfs` and
+  `--golden-snapshot enabled|disabled`, and renders the template's
+  `snapshotConfig.preferredFidelity` and `goldenSnapshotConfig.mode` from
+  them. With `rootfs`, an environment boots again on the first call after a
+  suspend, with the files of its root filesystem and without its processes or
+  the files in `/tmp`; a fork does the same to its source and its copies. Use
+  it for a workload that cannot take a memory checkpoint. With `rootfs`, each
+  such boot gives the guest a new guest boot ID, so `Env.is_alive` (Python) and
+  `Env.IsAlive` (Go) on an `Env` that probed the environment before the suspend
+  answer false while it runs after the wake, `lost_sandbox_error` returns
+  `SandboxLostError` with the reason `restarted`, and the Python fleet deletes
+  the sandbox on recycle. The liveness check is unchanged: do not use it across a suspend of a
+  `rootfs` environment. Without the flags the template is unchanged (#216).
 - `clients/python`: `SandboxFleet.preflight_report()` and
   `AsyncSandboxFleet.preflight_report()` add opt-in worker pull-permission
   probes (`check_pull=True`, one representative image per unique repository
