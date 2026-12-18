@@ -26,6 +26,7 @@ import sys
 import threading
 import time
 import uuid
+import warnings
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
@@ -2948,6 +2949,17 @@ def test_oh17_short_timeout_leader_does_not_poison_long_waiters(stack, tmp_path,
             assert seq_err.value.reason == START_FAILURE_CRASHED
             assert state.probes == probes_before + 2
 
+            # 3b) Direct gRPC DEADLINE_EXCEEDED on a short caller also leaves the throttle off.
+            transport._final_state = None
+            transport._last_non_final_check = None
+            state.probe_delay = 0.0
+            state.probe_code = grpc.StatusCode.DEADLINE_EXCEEDED
+            probes_before = state.probes
+            assert ws.client.get("/health", timeout=0.05).status_code == 503
+            assert transport._last_non_final_check is None
+            assert state.probes == probes_before + 1
+            state.probe_code = None
+
             # 4) Non-timeout RPC error (UNAVAILABLE) on a short caller DOES arm the throttle.
             transport._final_state = None
             transport._last_non_final_check = None
@@ -2984,7 +2996,7 @@ def test_oh28_alive_needs_probe_and_health(stack, tmp_path):
         assert len(state.received) == received_before + 1
         assert state.received[-1]["path"].endswith("/health")
         dl = state.probe_deadlines[-1]
-        assert dl is not None and 2.0 < dl <= 5.5
+        assert dl is not None and 4.0 < dl <= 5.5
 
         # Healthy probe + failing /health -> False.
         state.refuse = (503, "agent-server down")
@@ -3166,13 +3178,21 @@ def test_oh28_alive_false_on_probe_error(stack, tmp_path, monkeypatch):
                 assert ws.alive is False
             assert len(state.received) == received_before
 
-            # Calling alive on the shared loop thread raises RuntimeError (OH-28).
+            # Calling alive on the shared loop thread raises RuntimeError (OH-28)
+            # without leaving the Client.probe coroutine unawaited.
 
             async def _read_alive() -> bool:
                 return ws.alive
 
-            with pytest.raises(RuntimeError):
-                wsmod._runtime.submit(_read_alive()).result(timeout=5.0)
+            with warnings.catch_warnings(record=True) as caught_warnings:
+                warnings.simplefilter("always", RuntimeWarning)
+                with pytest.raises(RuntimeError):
+                    wsmod._runtime.submit(_read_alive()).result(timeout=5.0)
+                gc.collect()
+            runtime_warnings = [
+                w for w in caught_warnings if issubclass(w.category, RuntimeWarning)
+            ]
+            assert runtime_warnings == []
         finally:
             state.probe_code = None
             state.probe_delay = 0.0
@@ -3207,7 +3227,7 @@ def test_oh29_start_records_identity(stack, tmp_path):
     with make(api_url, state, tmp_path) as ws:
         assert state.probes == 1
         dl = state.probe_deadlines[-1]
-        assert dl is not None and 5.0 < dl <= 10.5
+        assert dl is not None and 9.0 < dl <= 10.5
         assert ws._uid == state.envs[ws.env_id]["uid"]
         assert ws._guest_boot_id == state.envs[ws.env_id]["guest_boot_id"]
         assert ws._uid and ws._guest_boot_id
@@ -3225,7 +3245,7 @@ def test_oh29_start_records_identity(stack, tmp_path):
         ) as attached:
             assert state.probes == probes_before + 1
             dl_attach = state.probe_deadlines[-1]
-            assert dl_attach is not None and 5.0 < dl_attach <= 10.5
+            assert dl_attach is not None and 9.0 < dl_attach <= 10.5
             assert attached._uid == ws._uid
             assert attached._guest_boot_id == ws._guest_boot_id
 
@@ -3408,7 +3428,7 @@ def test_oh30_dead_guest_behind_running_raises_lost(stack, tmp_path):
                 assert caught.value.status == f"HTTP {refuse[0]}"
                 assert ws.client._transport._final_state == "unreachable"
                 dl = state.probe_deadlines[-1]
-                assert dl is not None and 3.0 < dl <= wsmod.STATE_READ_TIMEOUT + 0.5
+                assert dl is not None and 4.0 < dl <= wsmod.STATE_READ_TIMEOUT + 0.5
 
             # Propagates out of _get_secret_value and is suppressed by release_runtime.
             state.refuse = ROUTER_503

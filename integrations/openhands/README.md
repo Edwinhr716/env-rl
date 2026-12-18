@@ -328,11 +328,12 @@ caller, unless `delete_on_exit=False`: then the environment stays, and the calle
   workspace probes once (10 s deadline) to record its initial `uid` and first non-empty
   `guest_boot_id`. It records `guest_boot_id` only when no `uid` is kept yet or `uid` matches the
   kept one. Both `model_copy()` and `model_copy(deep=True)` keep those values. If the start probe
-  fails, construction still succeeds and the first later probe records the identity. `resume()` does
-  not probe or record identity again, so a cold boot during resume shows in `alive`. For fleet
-  callers, `alive` does not mark a `SandboxHandle` for deletion on recycle. Call `handle.is_alive()`
-  or `handle.is_alive_async()` to mark an unhealthy handle so `fleet.recycle(handle)` deletes it
-  instead of pooling it.
+  fails, construction still succeeds and the first later probe records the identity. A copy made
+  before the workspace records an identity records its own identity on its first later probe.
+  `resume()` does not probe or record identity again, so a cold boot during resume shows in `alive`.
+  For fleet callers, `alive` does not mark a `SandboxHandle` for deletion on recycle. Call
+  `handle.is_alive()` or `handle.is_alive_async()` to mark an unhealthy handle so
+  `fleet.recycle(handle)` deletes it instead of pooling it.
 - Requests through `workspace.client` classify a lost sandbox with zero retries. A crashed
   environment (`410`, `X-Env-State: CRASHED`, or control-plane state `CRASHED`) raises
   `SandboxStartError` (`reason == "crashed"`, `retryable=True`). A deleting or deleted environment
