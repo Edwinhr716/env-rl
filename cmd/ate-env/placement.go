@@ -43,13 +43,13 @@ func newPlacementDomainsCommand() *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "placement-domains",
-		Short: "List the worker pools a worker selector can address: labels, nodes, slots per node",
+		Short: "List the worker pools a worker selector can address: labels, nodes, slots, cache",
 		Long: "List the placement domains: each worker pool with the labels its workers carry (the selector a\n" +
 			"create --worker-selector or a placement plan uses to keep environments in it), its nodes, its\n" +
-			"workers and the environments one node runs at once. With --template, only the pools that\n" +
-			"template's own worker selector matches: the ones a worker selector for it can address.\n" +
-			"ate-env-api reads them from Substrate's workers, which takes the global viewer role\n" +
-			"(ate-env manifest access-policy --global), with or without a template.",
+			"workers, the environments one node runs at once, and its per-node image-cache capacity. With\n" +
+			"--template, only the pools that template's own worker selector matches: the ones a worker selector\n" +
+			"for it can address. ate-env-api reads them from Substrate's workers, which takes the global viewer\n" +
+			"role (ate-env manifest access-policy --global), with or without a template.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			client, err := auth.newClient(cmd, endpoint)

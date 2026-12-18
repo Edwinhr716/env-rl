@@ -547,8 +547,8 @@ class WarmImageCoverage:
     ``complete`` is True when ``nodes`` reached ``wanted``; ``error`` is the
     last probe error when the call stopped short. ``undeleted_probes`` are the
     probe environments the server could not delete (the delete failed after
-    its retries, or the probe ended CRASHED, which Substrate cannot delete
-    today): ids in the call's atespace, for the caller to sweep with
+    its retries, or an older control plane refused deleting a CRASHED probe):
+    ids in the call's atespace, for the caller to sweep with
     ``delete()``. ``waited`` is the time, in seconds, the rounds waited for
     probe slots on the worker selector held by other ``warm_image`` calls.
     """

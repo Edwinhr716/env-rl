@@ -853,13 +853,28 @@ func withAttempts(err error, attempts int) error {
 
 // waitRunning polls the actor until the control plane reports it RUNNING on
 // a node, it crashes or ends up in a state a fresh actor never reaches, or
-// ctx ends. A failed read is retried until then.
+// ctx ends. Transient reads are retried until then; control-plane auth errors
+// (PermissionDenied, Unauthenticated) fail immediately.
 func (s *Server) waitRunning(ctx context.Context, atespace, id string, timeout time.Duration) (string, error) {
+	node, err := s.waitRunningActor(ctx, atespace, id, timeout)
+	if err != nil {
+		return "", err
+	}
+	return node, nil
+}
+
+// waitRunningActor is waitRunning returning the actor's placed node on crash
+// (when available) so CheckImagePull can report the node a crashed probe ran on.
+func (s *Server) waitRunningActor(ctx context.Context, atespace, id string, timeout time.Duration) (string, error) {
 	wait := warmPollInitial
 	last := "unread"
 	for {
 		actor, err := s.client.Get(ctx, atespace, id)
-		if err == nil {
+		if err != nil {
+			if isAuthGRPCError(err) {
+				return "", err
+			}
+		} else {
 			st := actor.GetStatus()
 			last = st.GetState().String()
 			switch st.GetState() {
@@ -869,9 +884,9 @@ func (s *Server) waitRunning(ctx context.Context, atespace, id string, timeout t
 				}
 				last = "RUNNING without a node"
 			case ateapipb.ActorState_ACTOR_STATE_CRASHED:
-				return "", fmt.Errorf("crashed: %s", st.GetCrash().GetMessage())
+				return actorNode(st), fmt.Errorf("crashed: %s", st.GetCrash().GetMessage())
 			case ateapipb.ActorState_ACTOR_STATE_SUSPENDING, ateapipb.ActorState_ACTOR_STATE_SUSPENDED, ateapipb.ActorState_ACTOR_STATE_DELETING:
-				return "", fmt.Errorf("unexpected state %s", st.GetState())
+				return actorNode(st), fmt.Errorf("unexpected state %s", st.GetState())
 			}
 		}
 		select {

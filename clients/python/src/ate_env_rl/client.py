@@ -1709,14 +1709,20 @@ class Client:
         if worker_selector:
             req.worker_selector.update(worker_selector)
         if probe_timeout is not None:
-            if isinstance(probe_timeout, bool):
-                raise TypeError(
-                    "ate_env_rl: probe_timeout takes seconds or a timedelta, not bool"
-                )
             if isinstance(probe_timeout, timedelta):
                 req.probe_timeout.FromTimedelta(probe_timeout)
+            elif isinstance(probe_timeout, numbers.Real) and not isinstance(probe_timeout, bool):
+                sec = float(probe_timeout)
+                if not math.isfinite(sec):
+                    raise ValueError(
+                        f"ate_env_rl: probe_timeout must be finite, not {probe_timeout!r}"
+                    )
+                req.probe_timeout.FromTimedelta(_as_timedelta(sec))
             else:
-                req.probe_timeout.FromTimedelta(timedelta(seconds=probe_timeout))
+                raise TypeError(
+                    "ate_env_rl: probe_timeout takes seconds or a timedelta, "
+                    f"not {type(probe_timeout).__name__}"
+                )
         with self._rpc_span(
             "check_image_pull",
             "CheckImagePull",

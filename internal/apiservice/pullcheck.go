@@ -48,8 +48,8 @@ const (
 )
 
 var (
-	pullDeniedHTTPPattern   = regexp.MustCompile(`(?i)(?:status code:?|http)\s+(?:401|403)\b`)
-	pullNotFoundHTTPPattern = regexp.MustCompile(`(?i)(?:status code:?|http)\s+404\b`)
+	pullDeniedHTTPPattern   = regexp.MustCompile(`(?i)\b(?:status code:?|http)\s+(?:401|403)\b`)
+	pullNotFoundHTTPPattern = regexp.MustCompile(`(?i)\b(?:status code:?|http)\s+404\b`)
 )
 
 // newPullProbeName returns a random 27-character name "pull-probe-<16 hex>"
@@ -187,7 +187,10 @@ func (s *Server) CheckImagePull(ctx context.Context, req *ateenvv1alpha.CheckIma
 		if cerr := callerContextErr(ctx); cerr != nil {
 			return nil, cerr
 		}
-		if pctx.Err() != nil {
+		if isAuthGRPCError(err) {
+			return nil, toGRPCError(err)
+		}
+		if callerContextErr(pctx) != nil && mayHaveLanded(err) {
 			return &ateenvv1alpha.CheckImagePullResponse{
 				Status:   ateenvv1alpha.PullCheckStatus_PULL_CHECK_STATUS_ERROR,
 				Detail:   truncateUTF8(fmt.Sprintf("create template: %v", err), pullProbeDetailMaxBytes),
@@ -243,8 +246,7 @@ func (s *Server) CheckImagePull(ctx context.Context, req *ateenvv1alpha.CheckIma
 		if isAuthGRPCError(resumeErr) {
 			return nil, toGRPCError(resumeErr)
 		}
-		resumeCode := grpcStatus(resumeErr).Code()
-		resumeTimedOut := pctx.Err() != nil && (resumeCode == codes.DeadlineExceeded || resumeCode == codes.Unavailable || errors.Is(resumeErr, context.DeadlineExceeded))
+		resumeTimedOut := callerContextErr(pctx) != nil && (warmRetryable(resumeErr) || errors.Is(resumeErr, context.DeadlineExceeded) || errors.Is(resumeErr, context.Canceled))
 		if resumeTimedOut {
 			return &ateenvv1alpha.CheckImagePullResponse{
 				Status:   ateenvv1alpha.PullCheckStatus_PULL_CHECK_STATUS_ERROR,
@@ -254,7 +256,7 @@ func (s *Server) CheckImagePull(ctx context.Context, req *ateenvv1alpha.CheckIma
 		}
 		crashMsg := actor.GetStatus().GetCrash().GetMessage()
 		node := actorNode(actor.GetStatus())
-		if crashMsg == "" && pctx.Err() == nil {
+		if crashMsg == "" && callerContextErr(pctx) == nil {
 			fetched, gerr := s.client.Get(pctx, atespace, probeName)
 			if cerr := callerContextErr(ctx); cerr != nil {
 				return nil, cerr
@@ -286,22 +288,29 @@ func (s *Server) CheckImagePull(ctx context.Context, req *ateenvv1alpha.CheckIma
 		node = actorNode(st)
 	}
 	if node == "" {
-		var waitErr error
-		node, waitErr = s.waitRunning(pctx, atespace, probeName, probeTimeout)
+		waitNode, waitErr := s.waitRunningActor(pctx, atespace, probeName, probeTimeout)
 		if waitErr != nil {
 			if cerr := callerContextErr(ctx); cerr != nil {
 				return nil, cerr
 			}
+			if isAuthGRPCError(waitErr) {
+				return nil, toGRPCError(waitErr)
+			}
+			if waitNode == "" {
+				waitNode = actorNode(actor.GetStatus())
+			}
 			st := ateenvv1alpha.PullCheckStatus_PULL_CHECK_STATUS_ERROR
-			if pctx.Err() == nil || strings.HasPrefix(waitErr.Error(), "crashed: ") {
+			if callerContextErr(pctx) == nil || strings.HasPrefix(waitErr.Error(), "crashed: ") {
 				st = classifyPullFailure(waitErr.Error())
 			}
 			return &ateenvv1alpha.CheckImagePullResponse{
 				Status:   st,
 				Detail:   truncateUTF8(waitErr.Error(), pullProbeDetailMaxBytes),
+				Node:     waitNode,
 				Duration: durationpb.New(time.Since(start)),
 			}, nil
 		}
+		node = waitNode
 	}
 
 	return &ateenvv1alpha.CheckImagePullResponse{

@@ -369,7 +369,7 @@ func TestAE34CheckImagePullSetupErrors(t *testing.T) {
 	})
 
 	t.Run("CreateActorTemplate error propagates", func(t *testing.T) {
-		for _, code := range []codes.Code{codes.PermissionDenied, codes.Unauthenticated, codes.Internal} {
+		for _, code := range []codes.Code{codes.PermissionDenied, codes.Unauthenticated, codes.Internal, codes.InvalidArgument, codes.FailedPrecondition} {
 			control := newPullHookControl()
 			seedPullBase(control.Server)
 			control.onCreateTemplate = func(context.Context, *ateapipb.CreateActorTemplateRequest) (*ateapipb.ActorTemplate, error, bool) {
@@ -387,7 +387,7 @@ func TestAE34CheckImagePullSetupErrors(t *testing.T) {
 	})
 
 	t.Run("ListWorkers non-PermissionDenied error propagates", func(t *testing.T) {
-		for _, code := range []codes.Code{codes.Unauthenticated, codes.Unavailable} {
+		for _, code := range []codes.Code{codes.Unauthenticated, codes.Unavailable, codes.InvalidArgument, codes.FailedPrecondition} {
 			control := newPullHookControl()
 			seedPullBase(control.Server)
 			control.onListWorkers = func(context.Context, *ateapipb.ListWorkersRequest) (*ateapipb.ListWorkersResponse, error, bool) {
@@ -401,7 +401,7 @@ func TestAE34CheckImagePullSetupErrors(t *testing.T) {
 		}
 	})
 
-	t.Run("ateapi auth errors on CreateActor and Resume propagate and clean up", func(t *testing.T) {
+	t.Run("ateapi auth errors on CreateActor, Resume, and GetActor propagate and clean up", func(t *testing.T) {
 		for _, code := range []codes.Code{codes.PermissionDenied, codes.Unauthenticated} {
 			control := newPullHookControl()
 			seedPullBase(control.Server)
@@ -426,6 +426,49 @@ func TestAE34CheckImagePullSetupErrors(t *testing.T) {
 			}
 			if control.TemplateCount() != 1 || control.ActorCount() != 0 || srv.WarmProbesInFlight() != 0 {
 				t.Errorf("ResumeActor %v left resources: templates=%d actors=%d slots=%d",
+					code, control.TemplateCount(), control.ActorCount(), srv.WarmProbesInFlight())
+			}
+
+			// GetActor inside Resume-failure crash.message read.
+			control = newPullHookControl()
+			seedPullBase(control.Server)
+			control.onResumeActor = func(context.Context, *ateapipb.ResumeActorRequest) (*ateapipb.ResumeActorResponse, error, bool) {
+				return nil, status.Error(codes.Internal, "actor crashed during resume"), true
+			}
+			control.onGetActor = func(context.Context, *ateapipb.GetActorRequest) (*ateapipb.Actor, error, bool) {
+				return nil, status.Error(code, "ateapi denied get"), true
+			}
+			client, srv = newPullCheckEnv(t, control)
+			_, err = client.CheckImagePull(ctx, &ateenvv1alpha.CheckImagePullRequest{RootfsImage: testRootfsImage})
+			if status.Code(err) != code {
+				t.Errorf("GetActor (crash fallback) %v: got %v (%v)", code, status.Code(err), err)
+			}
+			if control.TemplateCount() != 1 || control.ActorCount() != 0 || srv.WarmProbesInFlight() != 0 {
+				t.Errorf("GetActor (crash fallback) %v left resources: templates=%d actors=%d slots=%d",
+					code, control.TemplateCount(), control.ActorCount(), srv.WarmProbesInFlight())
+			}
+
+			// GetActor inside waitRunning must fail fast and propagate (never stall until probe_timeout).
+			control = newPullHookControl()
+			seedPullBase(control.Server)
+			control.PendingGets = 2
+			control.onGetActor = func(context.Context, *ateapipb.GetActorRequest) (*ateapipb.Actor, error, bool) {
+				return nil, status.Error(code, "ateapi denied waitRunning get"), true
+			}
+			client, srv = newPullCheckEnv(t, control)
+			start := time.Now()
+			_, err = client.CheckImagePull(ctx, &ateenvv1alpha.CheckImagePullRequest{
+				RootfsImage:  testRootfsImage,
+				ProbeTimeout: durationpb.New(30 * time.Second),
+			})
+			if status.Code(err) != code {
+				t.Errorf("GetActor (waitRunning) %v: got %v (%v)", code, status.Code(err), err)
+			}
+			if elapsed := time.Since(start); elapsed > 5*time.Second {
+				t.Errorf("GetActor (waitRunning) %v stalled for %v, want fast fail", code, elapsed)
+			}
+			if control.TemplateCount() != 1 || control.ActorCount() != 0 || srv.WarmProbesInFlight() != 0 {
+				t.Errorf("GetActor (waitRunning) %v left resources: templates=%d actors=%d slots=%d",
 					code, control.TemplateCount(), control.ActorCount(), srv.WarmProbesInFlight())
 			}
 		}
@@ -476,6 +519,9 @@ func TestAE35CheckImagePullOK(t *testing.T) {
 	if created[0].GetMetadata().GetName() != probeName || created[0].GetActorTemplate().GetName() != probeName {
 		t.Errorf("actor name/template = %s/%s, want shared %s", created[0].GetMetadata().GetName(), created[0].GetActorTemplate().GetName(), probeName)
 	}
+	if gotSel := created[0].GetWorkerSelector().GetMatchLabels(); len(gotSel) != 1 || gotSel["ate-env/domain"] != "d0" {
+		t.Errorf("actor worker_selector = %v, want {ate-env/domain: d0}", gotSel)
+	}
 	if tmpl.GetSnapshotConfig().GetGoldenSnapshotConfig().GetMode() != ateapipb.GoldenSnapshotMode_GOLDEN_SNAPSHOT_MODE_DISABLED {
 		t.Errorf("golden mode = %v, want DISABLED", tmpl.GetSnapshotConfig().GetGoldenSnapshotConfig().GetMode())
 	}
@@ -511,6 +557,26 @@ func TestAE35CheckImagePullOK(t *testing.T) {
 	if control.Gets() <= getsBefore {
 		t.Errorf("waitRunning did not poll when Resume returned RUNNING with empty node")
 	}
+
+	// Base template near 63-char limit still succeeds with pull-probe-<16 hex> (27 chars),
+	// whereas <base>-<digest12> would exceed 63 characters.
+	control.onResumeActor = nil
+	longBase := "base-" + strings.Repeat("a", 55) // 60 chars
+	control.AddTemplate(&ateapipb.ActorTemplate{
+		Metadata:       &ateapipb.ResourceMetadata{Atespace: "ate-env", Name: longBase},
+		WorkerSelector: &ateapipb.Selector{MatchLabels: map[string]string{"workload": "default-env"}},
+		Containers:     []*ateapipb.Container{{Name: "guest", Image: testGuestImage, Command: []string{"/ko-app/ate-env-guest"}}},
+	})
+	resp, err = client.CheckImagePull(context.Background(), &ateenvv1alpha.CheckImagePullRequest{
+		RootfsImage: testRootfsImage,
+		Template:    &ateenvv1alpha.Template{Name: longBase},
+	})
+	if err != nil || resp.GetStatus() != ateenvv1alpha.PullCheckStatus_PULL_CHECK_STATUS_OK {
+		t.Fatalf("60-char base template: resp=%v err=%v, want OK", resp, err)
+	}
+	if gotName := control.lastCreatedTemplate().GetMetadata().GetName(); !pullProbeNamePattern.MatchString(gotName) || len(gotName) != 27 {
+		t.Errorf("60-char base probe name = %q, want 27-char pull-probe-<16 hex>", gotName)
+	}
 }
 
 // TestAE35CheckImagePullRetriesTemplateNotFound verifies warmRetry retries
@@ -518,6 +584,7 @@ func TestAE35CheckImagePullOK(t *testing.T) {
 // AlreadyExists after a cut-off CreateActor attempt as created.
 func TestAE35CheckImagePullRetriesTemplateNotFound(t *testing.T) {
 	apiservice.SetWarmTimings(t, time.Millisecond, 5*time.Millisecond, 5*time.Second)
+	apiservice.SetWarmLateCreateSettle(t, 20*time.Millisecond)
 
 	control := newPullHookControl()
 	seedPullBase(control.Server)
@@ -706,6 +773,7 @@ func TestAE35CheckImagePullWithoutGlobalViewerRole(t *testing.T) {
 // returns status.FromContextError(ctx.Err()).Err() after running cleanup.
 func TestAE35CheckImagePullCallerCancelVsProbeTimeout(t *testing.T) {
 	apiservice.SetWarmTimings(t, time.Millisecond, 5*time.Millisecond, 5*time.Second)
+	apiservice.SetWarmLateCreateSettle(t, 20*time.Millisecond)
 
 	t.Run("probe_timeout expires with live caller context", func(t *testing.T) {
 		control := newPullHookControl()
@@ -790,6 +858,89 @@ func TestAE35CheckImagePullCallerCancelVsProbeTimeout(t *testing.T) {
 			time.Sleep(5 * time.Millisecond)
 		}
 	})
+
+	t.Run("probe_timeout expires during CreateActor and waitRunning", func(t *testing.T) {
+		// During CreateActor.
+		control := newPullHookControl()
+		seedPullBase(control.Server)
+		control.onCreateActor = func(ctx context.Context, _ *ateapipb.CreateActorRequest) (*ateapipb.Actor, error, bool) {
+			<-ctx.Done()
+			return nil, status.FromContextError(ctx.Err()).Err(), true
+		}
+		client, srv := newPullCheckEnv(t, control)
+		resp, err := client.CheckImagePull(context.Background(), &ateenvv1alpha.CheckImagePullRequest{
+			RootfsImage:  testRootfsImage,
+			ProbeTimeout: durationpb.New(60 * time.Millisecond),
+		})
+		if err != nil || resp.GetStatus() != ateenvv1alpha.PullCheckStatus_PULL_CHECK_STATUS_ERROR {
+			t.Fatalf("CreateActor probe_timeout: resp=%v err=%v, want PULL_CHECK_STATUS_ERROR", resp, err)
+		}
+		if control.ActorCount() != 0 || control.TemplateCount() != 1 || srv.WarmProbesInFlight() != 0 {
+			t.Errorf("CreateActor timeout leftovers: actors=%d templates=%d slots=%d",
+				control.ActorCount(), control.TemplateCount(), srv.WarmProbesInFlight())
+		}
+
+		// During waitRunning.
+		control = newPullHookControl()
+		seedPullBase(control.Server)
+		control.PendingGets = 100
+		client, srv = newPullCheckEnv(t, control)
+		resp, err = client.CheckImagePull(context.Background(), &ateenvv1alpha.CheckImagePullRequest{
+			RootfsImage:  testRootfsImage,
+			ProbeTimeout: durationpb.New(60 * time.Millisecond),
+		})
+		if err != nil || resp.GetStatus() != ateenvv1alpha.PullCheckStatus_PULL_CHECK_STATUS_ERROR {
+			t.Fatalf("waitRunning probe_timeout: resp=%v err=%v, want PULL_CHECK_STATUS_ERROR", resp, err)
+		}
+		if control.ActorCount() != 0 || control.TemplateCount() != 1 || srv.WarmProbesInFlight() != 0 {
+			t.Errorf("waitRunning timeout leftovers: actors=%d templates=%d slots=%d",
+				control.ActorCount(), control.TemplateCount(), srv.WarmProbesInFlight())
+		}
+	})
+
+	t.Run("caller cancel while blocked in slots.acquire returns Canceled", func(t *testing.T) {
+		control := newPullHookControl()
+		control.AddWorker(fakecontrol.Worker("ate-system", "pool-d0", "node-d0-1", d0Labels, 8))
+		control.AddTemplate(&ateapipb.ActorTemplate{
+			Metadata:       &ateapipb.ResourceMetadata{Atespace: "ate-env", Name: "default-template"},
+			WorkerSelector: &ateapipb.Selector{MatchLabels: map[string]string{"workload": "default-env"}},
+			Containers:     []*ateapipb.Container{{Name: "guest", Image: testGuestImage}},
+		})
+		started := make(chan struct{})
+		release := make(chan struct{})
+		var first atomic.Bool
+		control.onResumeActor = func(_ context.Context, _ *ateapipb.ResumeActorRequest) (*ateapipb.ResumeActorResponse, error, bool) {
+			if first.CompareAndSwap(false, true) {
+				close(started)
+				<-release
+			}
+			return nil, nil, false
+		}
+		client, srv := newPullCheckEnv(t, control)
+		srv.WarmMaxProbesPerNode = 1
+		done1 := make(chan error, 1)
+		go func() {
+			_, err := client.CheckImagePull(context.Background(), &ateenvv1alpha.CheckImagePullRequest{RootfsImage: testRootfsImage})
+			done1 <- err
+		}()
+		<-started
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		_, err := client.CheckImagePull(ctx, &ateenvv1alpha.CheckImagePullRequest{
+			RootfsImage:  testRootfsImage,
+			ProbeTimeout: durationpb.New(30 * time.Second),
+		})
+		if status.Code(err) != codes.DeadlineExceeded {
+			t.Errorf("caller cancel in slots.acquire: err = %v, want DeadlineExceeded", err)
+		}
+		close(release)
+		if err1 := <-done1; err1 != nil {
+			t.Errorf("first call: %v", err1)
+		}
+		if srv.WarmProbesInFlight() != 0 {
+			t.Errorf("leaked warm slot: %d", srv.WarmProbesInFlight())
+		}
+	})
 }
 
 // TestAE44CheckImagePullClassification verifies AE-44 classification rules,
@@ -822,6 +973,7 @@ func TestAE44CheckImagePullClassification(t *testing.T) {
 		{"lowercase name_unknown is ERROR", "name_unknown in app log", ateenvv1alpha.PullCheckStatus_PULL_CHECK_STATUS_ERROR},
 		{"status code 4010 is ERROR", "unexpected status code 4010", ateenvv1alpha.PullCheckStatus_PULL_CHECK_STATUS_ERROR},
 		{"HTTP 4041 is ERROR", "HTTP 4041 custom error", ateenvv1alpha.PullCheckStatus_PULL_CHECK_STATUS_ERROR},
+		{"myhttp 403 is ERROR", "myhttp 403 unrelated token", ateenvv1alpha.PullCheckStatus_PULL_CHECK_STATUS_ERROR},
 		{"HTTP 500 is ERROR", "unexpected status code 500 Internal Server Error", ateenvv1alpha.PullCheckStatus_PULL_CHECK_STATUS_ERROR},
 		{"generic crash is ERROR", "container exited with status 1", ateenvv1alpha.PullCheckStatus_PULL_CHECK_STATUS_ERROR},
 	}
@@ -869,7 +1021,7 @@ func TestAE44CheckImagePullClassification(t *testing.T) {
 		}
 	})
 
-	t.Run("waitRunning crash classified", func(t *testing.T) {
+	t.Run("waitRunning crash classified and preserves placed node", func(t *testing.T) {
 		c := newPullHookControl()
 		seedPullBase(c.Server)
 		c.PendingGets = 1
@@ -884,6 +1036,9 @@ func TestAE44CheckImagePullClassification(t *testing.T) {
 		}
 		if resp.GetStatus() != ateenvv1alpha.PullCheckStatus_PULL_CHECK_STATUS_NOT_FOUND {
 			t.Errorf("waitRunning crash: status = %v, want NOT_FOUND (detail=%q)", resp.GetStatus(), resp.GetDetail())
+		}
+		if resp.GetNode() == "" {
+			t.Errorf("waitRunning crash: node = %q, want placed node preserved", resp.GetNode())
 		}
 	})
 
@@ -1053,6 +1208,56 @@ func TestAE36CheckImagePullCleansUpOnSuccessFailureAndCancel(t *testing.T) {
 		if diff := tmplDeadline.Sub(actorDeadline); diff > 15*time.Millisecond || diff < -15*time.Millisecond {
 			t.Errorf("actor deadline %v vs template deadline %v (diff %v), want one shared warmDeleteTimeout",
 				actorDeadline, tmplDeadline, diff)
+		}
+	})
+
+	t.Run("cut-off CreateActor runs late-create settle without sweepWarmProbes", func(t *testing.T) {
+		apiservice.SetWarmTimings(t, time.Millisecond, 5*time.Millisecond, 5*time.Second)
+		apiservice.SetWarmLateCreateSettle(t, 40*time.Millisecond)
+		control := newPullHookControl()
+		seedPullBase(control.Server)
+		var capturedReq *ateapipb.CreateActorRequest
+		var mu sync.Mutex
+		control.onCreateActor = func(_ context.Context, req *ateapipb.CreateActorRequest) (*ateapipb.Actor, error, bool) {
+			mu.Lock()
+			capturedReq = proto.Clone(req).(*ateapipb.CreateActorRequest)
+			mu.Unlock()
+			return nil, status.Error(codes.Unavailable, "create cut off"), true
+		}
+		var delCalls atomic.Int32
+		control.onDeleteActor = func(ctx context.Context, req *ateapipb.DeleteActorRequest) (*ateapipb.Actor, error, bool) {
+			n := delCalls.Add(1)
+			if n == 1 {
+				// First delete finds nothing; late commit lands before settle recheck.
+				go func() {
+					time.Sleep(5 * time.Millisecond)
+					mu.Lock()
+					creq := capturedReq
+					mu.Unlock()
+					if creq != nil {
+						_, _ = control.Server.CreateActor(context.Background(), creq)
+					}
+				}()
+			}
+			return nil, nil, false
+		}
+		client, srv := newPullCheckEnv(t, control)
+		resp, err := client.CheckImagePull(context.Background(), &ateenvv1alpha.CheckImagePullRequest{
+			RootfsImage:  testRootfsImage,
+			ProbeTimeout: durationpb.New(40 * time.Millisecond),
+		})
+		if err != nil || resp.GetStatus() != ateenvv1alpha.PullCheckStatus_PULL_CHECK_STATUS_ERROR {
+			t.Fatalf("cut-off CreateActor: resp=%v err=%v, want PULL_CHECK_STATUS_ERROR", resp, err)
+		}
+		if delCalls.Load() < 2 {
+			t.Errorf("DeleteActor calls = %d, want >= 2 (late-create settle recheck)", delCalls.Load())
+		}
+		if control.ListCalls() != 0 {
+			t.Errorf("ListActors calls = %d, want 0 (sweepWarmProbes must not be called)", control.ListCalls())
+		}
+		if control.ActorCount() != 0 || control.TemplateCount() != 1 || srv.WarmProbesInFlight() != 0 {
+			t.Errorf("leftovers after late-create settle: actors=%d templates=%d slots=%d",
+				control.ActorCount(), control.TemplateCount(), srv.WarmProbesInFlight())
 		}
 	})
 }

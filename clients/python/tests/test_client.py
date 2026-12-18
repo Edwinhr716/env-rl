@@ -1054,6 +1054,13 @@ async def test_ae37_check_image_pull_result(fake_stack):
     assert res.duration == pytest.approx(0.05)
     assert res.undeleted_actor == ""
     assert res.undeleted_template == ""
+    assert hash(res) == hash(
+        PullCheckResult(
+            status=PullCheckStatus.OK,
+            node="node-1",
+            duration=res.duration,
+        )
+    )
     with pytest.raises(FrozenInstanceError):
         res.node = "mutated"  # type: ignore[misc]
 
@@ -1089,11 +1096,27 @@ async def test_ae37_check_image_pull_result(fake_stack):
         assert got.undeleted_template == "pull-probe-0123456789abcdef"
         assert fakes.environments.pull_requests[-1].probe_timeout.ToTimedelta() == timedelta(seconds=30)
 
-    # bool probe_timeout is rejected locally before any RPC.
+    # Invalid probe_timeout values are rejected locally before any RPC.
     before = len(fakes.environments.pull_requests)
-    with pytest.raises(TypeError, match="probe_timeout"):
-        await client.check_image_pull(img, probe_timeout=True)  # type: ignore[arg-type]
+    for bad, exc_type in (
+        (True, TypeError),
+        ("10", TypeError),
+        (float("inf"), ValueError),
+        (float("nan"), ValueError),
+        (1e-9, ValueError),
+    ):
+        with pytest.raises(exc_type):
+            await client.check_image_pull(img, probe_timeout=bad)  # type: ignore[arg-type]
     assert len(fakes.environments.pull_requests) == before
+
+    # gRPC error mapping (InvalidArgument, FailedPrecondition).
+    fakes.environments.pull_fail = (grpc.StatusCode.INVALID_ARGUMENT, "bad image")
+    with pytest.raises(InvalidArgumentError, match="bad image"):
+        await client.check_image_pull(img)
+    fakes.environments.pull_fail = (grpc.StatusCode.FAILED_PRECONDITION, "no active worker")
+    with pytest.raises(FailedPreconditionError, match="no active worker"):
+        await client.check_image_pull(img)
+    fakes.environments.pull_fail = None
 
 
 async def test_ae37_check_image_pull_timeout(fake_stack):
