@@ -1125,6 +1125,17 @@ class _TtlRenewalController:
                 self._set_state_on_loop(actor_id, state, run_id)
                 self._maybe_recover_injected_loop()
 
+    async def is_tracked_async(self, actor_id: str) -> bool:
+        """Whether ``actor_id`` is renewed, after the calls queued before this one ran.
+
+        Returns ``False`` once shutdown begins (``begin_close`` / ``close_async``).
+        """
+        loop = self._loop
+        if self._is_dead_injected_loop(loop):
+            self._maybe_recover_injected_loop()
+            return not self._closing and actor_id in self._entries
+        return bool(await self._call_on_loop(lambda: actor_id in self._entries))
+
     def _cancel_task_if_empty_on_loop(self) -> asyncio.Task[None] | None:
         if self._entries:
             return None
